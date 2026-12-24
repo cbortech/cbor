@@ -1414,9 +1414,9 @@ export class Tokenizer {
         // +Infinity[_N]
         const posInf = this._readSignedInfinity('+', line, col);
         if (posInf !== null) return posInf;
-        // Numeric literal with explicit positive sign
-        const afterPlus = this.input[this.pos + 1] ?? '';
-        if ((afterPlus >= '0' && afterPlus <= '9') || afterPlus === '.') {
+        // Numeric literal with explicit positive sign.  A dot counts only
+        // when a digit follows it: `"a"+...` is a concatenation.
+        if (/^\.?[0-9]/.test(this.input.slice(this.pos + 1, this.pos + 3))) {
           this._advance(); // consume '+'
           return this._readNumber(line, col);
         }
@@ -1573,6 +1573,12 @@ export class Tokenizer {
       start === this._tokStart
         ? this._tokV(type, consumed(), line, col)
         : this._tok(type, consumed(), line, col);
+    const noDigits = (): never =>
+      this._fail(
+        `number has no digits: ${JSON.stringify(consumed())}`,
+        line,
+        col
+      );
     if (this._ch() === '-') this._advance();
 
     // Alternative bases: 0x 0o 0b
@@ -1623,6 +1629,7 @@ export class Tokenizer {
             col
           );
         }
+        if (!hasIntDigits && !isHexFloat) noDigits();
         if (isHexFloat) {
           // Encoding-indicator suffix _0/_1/_2/_3/_4/_5/_6/_7/_i for hex floats
           this._tryConsumeEncodingSuffix();
@@ -1633,28 +1640,37 @@ export class Tokenizer {
       if (next === 'o' || next === 'O') {
         this._advance();
         this._advance();
+        const digitsStart = this.pos;
         while (!this._eof() && this._ch() >= '0' && this._ch() <= '7')
           this._advance();
+        if (this.pos === digitsStart) noDigits();
         return numTok('INTEGER');
       }
       if (next === 'b' || next === 'B') {
         this._advance();
         this._advance();
+        const digitsStart = this.pos;
         while (!this._eof() && (this._ch() === '0' || this._ch() === '1'))
           this._advance();
+        if (this.pos === digitsStart) noDigits();
         return numTok('INTEGER');
       }
     }
 
-    // Decimal digits
+    // Decimal digits — at least one is required before or after the dot
+    const intStart = this.pos;
     this._skipDecimalDigits();
+    let hasDigits = this.pos > intStart;
 
     let isFloat = false;
     if (!this._eof() && this._ch() === '.') {
       isFloat = true;
       this._advance();
+      const fracStart = this.pos;
       this._skipDecimalDigits();
+      if (this.pos > fracStart) hasDigits = true;
     }
+    if (!hasDigits) noDigits();
     if (!this._eof() && (this._ch() === 'e' || this._ch() === 'E')) {
       isFloat = true;
       this._advance();
