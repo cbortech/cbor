@@ -2,6 +2,8 @@ import { describe, test, expect } from 'vitest';
 import type { ToCDNOptions, FromCDNOptions } from '../types';
 import { toCDN } from './serializer';
 import { parseCDN } from './parser';
+import { tokenizeLenient } from './index';
+import { convertCommentText } from './serialize-utils';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -1541,4 +1543,45 @@ describe('preserveComments — same-line leading comments', () => {
     const src = '99(\n  / note / 42\n)';
     expect(fmt(src)).toBe(src);
   });
+});
+
+describe('convertCommentText', () => {
+  test.each(['cdn-style', 'c-style'] as const)(
+    '%s: every short comment is still exactly one comment afterwards',
+    (style) => {
+      // Exhaustive over the characters that matter to where a comment ends.
+      const alphabet = ['\\', '/', '*', '#', ' ', 'a', '\n'];
+      const broken: string[] = [];
+      let checked = 0;
+      let bodies = [''];
+      for (let length = 0; length <= 4; length++) {
+        for (const body of bodies) {
+          for (const source of [
+            `/*${body}*/`,
+            `/${body}/`,
+            `//${body}`,
+            `#${body}`,
+          ]) {
+            const [comment, ...rest] = tokenizeLenient(source).comments;
+            if (rest.length > 0 || comment?.text !== source) continue;
+            checked++;
+            const text = convertCommentText(comment, style);
+            // Followed by a token on the next line, and by another comment.
+            const after = tokenizeLenient(`${text}\n1 /*#*/`);
+            if (
+              after.error !== undefined ||
+              after.tokens.length !== 1 ||
+              after.comments.length !== 2 ||
+              after.comments[0]!.text !== text ||
+              after.comments[0]!.kind !== comment.kind
+            )
+              broken.push(source);
+          }
+        }
+        bodies = bodies.flatMap((body) => alphabet.map((ch) => body + ch));
+      }
+      expect(broken).toEqual([]);
+      expect(checked).toBeGreaterThan(1000);
+    }
+  );
 });
