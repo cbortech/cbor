@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'vitest';
 import { CBOR } from './cbor';
 import { CdnSyntaxError } from './cdn/errors';
+import type { ParseWarning } from './types';
 import { CborUint } from './ast/CborUint';
 import { CborMap } from './ast/CborMap';
 
@@ -799,6 +800,25 @@ describe('CBOR.validate', () => {
   test('valid CDN text', () => {
     const result = CBOR.validate('{"a": 1}', { type: 'cdn' });
     expect(result).toEqual({ valid: true, count: 1, warnings: [], hints: [] });
+  });
+
+  test.each([
+    ['[1] -', 4, 5],
+    ['[1] 0x', 4, 6],
+    ['[1] simple(300)', 11, 14],
+  ])('fromCDNSeq() reports the malformed number in %s', (text, start, end) => {
+    const position = { offset: start, endOffset: end };
+    expect(() => [...CBOR.fromCDNSeq(text)]).toThrow(
+      expect.objectContaining({ name: 'CdnSyntaxError', ...position })
+    );
+    const warnings: ParseWarning[] = [];
+    [
+      ...CBOR.fromCDNSeq(text, {
+        strict: false,
+        onWarning: (w) => warnings.push(w),
+      }),
+    ];
+    expect(warnings).toMatchObject([{ fatal: true, ...position }]);
   });
 
   test('malformed CDN text promotes the fatal syntax warning to error', () => {

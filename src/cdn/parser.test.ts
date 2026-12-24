@@ -1,6 +1,7 @@
 import { describe, test, expect, vi } from 'vitest';
 import { parseCDN } from './parser';
-import type { ParseWarning } from '../types';
+import { CdnSyntaxError } from './errors';
+import type { FromCDNOptions, ParseWarning } from '../types';
 import { toCDN } from './serializer';
 import { decodeCBOR } from '../cbor/decoder';
 import { CborUint } from '../ast/CborUint';
@@ -250,6 +251,84 @@ describe('parseCDN — floats', () => {
     expect(() => parseCDN('0x.p+1')).toThrow(SyntaxError));
   test('0xp+0 — no mantissa digits → SyntaxError', () =>
     expect(() => parseCDN('0xp+0')).toThrow(SyntaxError));
+
+  // Number literals without digits must be reported at their own position,
+  // in lenient mode too, not silently become 0/NaN or a bare BigInt() error
+  describe('numbers without digits', () => {
+    const errorOf = (cdn: string, options?: FromCDNOptions): unknown => {
+      try {
+        parseCDN(cdn, options);
+      } catch (e) {
+        return e;
+      }
+      return undefined;
+    };
+
+    test.each([
+      ['-', 1],
+      ['-.', 2],
+      ['-e1', 1],
+      ['-.e1', 2],
+      ['-_1', 1],
+      ['-NaN', 1],
+      ['-(1)', 1],
+      ['0x', 2],
+      ['0X', 2],
+      ['-0x', 3],
+      ['0x_1', 2],
+      ['+0x', 3],
+      ['0xg', 2],
+      ['0b', 2],
+      ['0b2', 2],
+      ['-0b_1', 3],
+      ['0o', 2],
+      ['0o8', 2],
+    ])('%s', (literal, length) => {
+      for (const strict of [true, false]) {
+        const e = errorOf(`[1,\n  ${literal}]`, { strict, silent: true });
+        expect(e).toBeInstanceOf(CdnSyntaxError);
+        expect(e).toMatchObject({
+          message: expect.stringContaining('number has no digits'),
+          offset: 6,
+          endOffset: 6 + length,
+          line: 2,
+          column: 3,
+        });
+      }
+    });
+
+    test.each(['+', '+.', '+e1', '+.e1', '+_1'])(
+      '%s is a stray + operator',
+      (literal) => {
+        for (const strict of [true, false])
+          expect(errorOf(literal, { strict, silent: true })).toMatchObject({
+            name: 'CdnSyntaxError',
+            offset: 0,
+            endOffset: 1,
+          });
+      }
+    );
+
+    test('"a"+... is a concatenation, not a number', () => {
+      for (const text of ['"a"+...', '"a"+...+"b"', "h'01'+..."])
+        expect(parseCDN(text).toCDN()).toBe(
+          parseCDN(text.replaceAll('+', ' + ')).toCDN()
+        );
+    });
+
+    test('digits on either side of the dot are enough', () => {
+      for (const [cdn, value] of [
+        ['1.', 1],
+        ['-1.', -1],
+        ['.5', 0.5],
+        ['-.5', -0.5],
+        ['+.5', 0.5],
+        ['1.e3', 1000],
+        ['.5e1', 5],
+      ] as const)
+        expect((parseCDN(cdn) as CborFloat).value).toBe(value);
+    });
+  });
 
   test('1.0_1 → precision=half', () => {
     const n = parseCDN('1.0_1') as CborFloat;
@@ -1068,6 +1147,19 @@ describe('parseCDN — simple values', () => {
   test('simple(255)', () => {
     expect((parseCDN('simple(255)') as CborSimple).value).toBe(255);
   });
+  test.each(['256', '-1', '99999999999999999999'])(
+    'simple(%s) is out of range, reported at the number',
+    (n) => {
+      expect(() => parseCDN(`[simple(${n})]`)).toThrow(
+        expect.objectContaining({
+          name: 'CdnSyntaxError',
+          message: expect.stringContaining('out of range'),
+          offset: 8,
+          endOffset: 8 + n.length,
+        })
+      );
+    }
+  );
 });
 
 // ─── Whitespace tolerance ─────────────────────────────────────────────────────

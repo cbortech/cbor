@@ -1768,6 +1768,8 @@ class CDNParser {
     this.t.consume();
     const { numStr } = parseIntegerRaw(numTok.value);
     const n = Number(parseBigInt(numStr));
+    if (n < 0 || n > 255)
+      this._fail(`simple value ${numStr} is out of range (0–255)`, numTok);
     this.expect('RPAREN');
     return new CborSimple(n, { ednSource: numTok.raw });
   }
