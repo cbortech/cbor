@@ -195,7 +195,12 @@ export function resolveCommentStyle(
  * Special case for cdn-style: when the inner content of `/* … *\/` starts
  * with `*` or `/` the result would look like `/*…` or `//…` — a different
  * comment form.  A single space is inserted after the opening `/` to prevent
- * this (e.g. `/**…*\/` → `/ *…/`).
+ * this (e.g. `/**…*\/` → `/ *…/`). An empty comment gets one for the same
+ * reason: `//` would start a line comment and swallow whatever follows.
+ *
+ * A `/* … *\/` comment whose content can't be written between slashes — it
+ * contains a `/`, or ends in a backslash that would escape the closing one —
+ * keeps its original form.
  */
 export function convertCommentText(
   comment: CborComment,
@@ -214,11 +219,19 @@ export function convertCommentText(
   if (marker === '//') return '#' + text.slice(2);
   if (marker === '/*') {
     const inner = text.slice(2, -2);
-    // / … / comments have no escape mechanism for '/', so if the content
-    // contains one we must keep the /* … */ form to avoid corrupting output.
-    if (inner.includes('/')) return text;
+    // A '/' in the content would end a / … / comment early. A backslash there
+    // escapes the character after it, so an odd run of them at the end would
+    // escape the closing '/' and extend the comment into what follows.
+    // Counted from the end: /\\*$/ would retry at every backslash of a long run
+    // that isn't at the end.
+    let i = inner.length;
+    while (i > 0 && inner[i - 1] === '\\') i--;
+    const trailingBackslashes = inner.length - i;
+    if (inner.includes('/') || trailingBackslashes % 2 === 1) return text;
     const safeInner =
-      inner.startsWith('*') || inner.startsWith('/') ? ' ' + inner : inner;
+      inner === '' || inner.startsWith('*') || inner.startsWith('/')
+        ? ' ' + inner
+        : inner;
     return '/' + safeInner + '/';
   }
   return text; // already # or /.../
@@ -250,24 +263,40 @@ export function danglingCommentsByGap(
   parts: readonly { start?: number; end?: number }[] | undefined,
   style: 'c-style' | 'cdn-style' | undefined
 ): string[][] | undefined {
+  return groupCommentsByGap(dangling, parts)?.map((gap) =>
+    gap.map((comment) => convertCommentText(comment, style))
+  );
+}
+
+/**
+ * `danglingCommentsByGap` without the marker-style conversion, for a caller
+ * that also needs each comment's own placement (`CborComment.sameLine`).
+ */
+export function groupCommentsByGap(
+  dangling: readonly CborComment[] | undefined,
+  parts: readonly { start?: number; end?: number }[] | undefined
+): CborComment[][] | undefined {
   if (!dangling || dangling.length === 0 || !parts || parts.length < 2)
     return undefined;
-  const gaps: string[][] = parts.slice(1).map(() => []);
+  const gaps: CborComment[][] = parts.slice(1).map(() => []);
   let anyFound = false;
+  // Comments and parts both run in source order, so a single forward pass
+  // over the gaps covers every comment.
+  let i = 0;
+  let previousStart = -Infinity;
   for (const comment of dangling) {
-    for (let i = 0; i < parts.length - 1; i++) {
-      const prevEnd = parts[i]!.end;
+    // Only a hand-edited `comments.dangling` can be out of order.
+    if (comment.start < previousStart) i = 0;
+    previousStart = comment.start;
+    while (i < gaps.length) {
       const nextStart = parts[i + 1]!.start;
-      if (
-        prevEnd !== undefined &&
-        nextStart !== undefined &&
-        comment.start >= prevEnd &&
-        comment.end <= nextStart
-      ) {
-        gaps[i]!.push(convertCommentText(comment, style));
-        anyFound = true;
-        break;
-      }
+      if (nextStart !== undefined && comment.end <= nextStart) break;
+      i++;
+    }
+    const prevEnd = parts[i]!.end;
+    if (i < gaps.length && prevEnd !== undefined && comment.start >= prevEnd) {
+      gaps[i]!.push(comment);
+      anyFound = true;
     }
   }
   return anyFound ? gaps : undefined;

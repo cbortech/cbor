@@ -1140,7 +1140,157 @@ describe('CBOR.format()', () => {
         preserveConcatenation: true,
         preserveComments: true,
       })
-    ).toBe('"a" +\n  # note\n  "b"');
+    ).toBe('"a" + # note\n  "b"');
+  });
+
+  test('keeps own-line and end-of-line comments between text parts apart', () => {
+    const src = '"a" + // one\n  // two\n  /* three */\n  "b"';
+    expect(
+      CBOR.format(src, {
+        indent: 2,
+        preserveConcatenation: true,
+        preserveComments: true,
+      })
+    ).toBe(src);
+  });
+
+  test.each([
+    [
+      'block comment before `+`, line comment after',
+      '"a" /* one */ + // two\n  "b"',
+      '"a" + /* one */ // two\n  "b"',
+    ],
+    [
+      'block comment ending the line of a `+`',
+      '"a" /* one */ +\n  "b"',
+      '"a" + /* one */\n  "b"',
+    ],
+    [
+      'block comment starting the line of a leading `+`',
+      '"a"\n  /* one */ + // two\n  "b"',
+      '"a" +\n  /* one */ // two\n  "b"',
+    ],
+    [
+      'line comment before `+`, block comment after',
+      '"a" // one\n  + /* two */\n  "b"',
+      '"a" + // one\n  /* two */\n  "b"',
+    ],
+    [
+      'line comments on both sides of `+`',
+      '"a" // one\n  + // two\n  "b"',
+      '"a" + // one\n  // two\n  "b"',
+    ],
+    [
+      'block comments with the next part on the same line',
+      '"a" /* one */ + /* two */ "b"',
+      '"a" +\n  /* one */\n  /* two */\n  "b"',
+    ],
+  ])('comments around `+`: %s', (_name, src, expected) => {
+    const options = {
+      indent: 2,
+      preserveConcatenation: true,
+      preserveComments: true,
+    } as const;
+    expect(CBOR.format(src, options)).toBe(expected);
+    expect(CBOR.format(expected, options)).toBe(expected);
+  });
+
+  test('an empty block comment does not become a line comment in cdn-style', () => {
+    const options = {
+      indent: 2,
+      preserveConcatenation: true,
+      comments: 'cdn-style',
+    } as const;
+    const chain = CBOR.format(
+      '"a" + /**/ /* hello\n"c" + // */\n  "b"',
+      options
+    );
+    expect(CBOR.fromCDN(chain).toJS()).toBe('ab');
+    expect(CBOR.format('/**/ 1', options)).toBe('/ / 1');
+    expect(CBOR.format('100(/**/ 1)', options)).toContain('/ / 1');
+  });
+
+  test('a block comment ending in a backslash does not extend past its end in cdn-style', () => {
+    const out = CBOR.format('"[" + /*path\\*/\n"1," + /*#*/\n"2]"', {
+      indent: 2,
+      preserveConcatenation: true,
+      splitCdn: true,
+      comments: 'cdn-style',
+    });
+    expect(out).toContain('/*path\\*/');
+    expect(CBOR.fromCDN(out).toJS()).toBe('[1,2]');
+  });
+
+  describe('splitCdn keeps comments between concatenated parts', () => {
+    const options = {
+      indent: 2,
+      preserveComments: true,
+      preserveConcatenation: true,
+      splitCdn: true,
+      splitNewline: true,
+      inlineLeafContainers: true,
+    } as const;
+
+    test('an already formatted chain is left unchanged', () => {
+      const src = [
+        '{',
+        '  "value": "{" +',
+        '      "\\"mode\\":\\"log\\"," + // off / log',
+        '      "\\"max\\":{" + // limits',
+        '        "\\"mfa\\":1000" + // per request',
+        '        // "\\"other\\":1" + // unused',
+        '      "}" +',
+        '    "}"',
+        '}',
+      ].join('\n');
+      expect(CBOR.format(src, options)).toBe(src);
+    });
+
+    test('only brackets around a comment are kept expanded', () => {
+      expect(CBOR.format('"[[1,2]," + // c\n "[3,4]]"', options)).toBe(
+        '"[" +\n    "[1,2]," + // c\n    "[3,4]" +\n  "]"'
+      );
+    });
+
+    test('a comment in the middle of an entry gets its own part boundary', () => {
+      expect(CBOR.format('"{\\"a\\":" + // c\n "1}"', options)).toBe(
+        '"{" +\n    "\\"a\\":" + // c\n      "1" +\n  "}"'
+      );
+    });
+
+    test.each([
+      ['empty first part', '"" + // c\n  "[1]"'],
+      ['empty last part', '"[1]" + // c\n  ""'],
+      ['content without structure', '"12" + // c\n  "3"'],
+      [
+        'whitespace-only part between two comments',
+        '"[" + // first\n  " " + // second\n  "1]"',
+      ],
+      [
+        'empty part between two comments',
+        '"[" + // first\n  "" + // second\n  "1]"',
+      ],
+    ])('falls back to the preserved parts: %s', (_name, src) => {
+      expect(CBOR.format(src, options)).toBe(src);
+    });
+
+    test('empty brackets with a comment inside', () => {
+      expect(CBOR.format('"[" +\n// c\n"]"', options)).toBe(
+        '"[" +\n    // c\n  "]"'
+      );
+    });
+  });
+
+  test('splitCdn does not print warnings for text that is not CDN', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(CBOR.format('"1.30.0"', { indent: 2, splitCdn: true })).toBe(
+        '"1.30.0"'
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('preserves comments in each gap of a 3-part text string chain', () => {

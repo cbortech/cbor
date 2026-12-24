@@ -17,7 +17,8 @@ import {
   resolveIndent,
   resolveEiSuffix,
   canonicalEncodingWidth,
-  danglingCommentsByGap,
+  convertCommentText,
+  groupCommentsByGap,
   isMultiWordText,
   joinAppSeqParts,
   pushAll,
@@ -189,9 +190,66 @@ function formatTextString(
     return escapeString(value) + suffix;
   }
 
-  const cdnBreakpoints = cdn
-    ? collectCdnBreakpoints(value, !!options?.inlineLeafContainers, newline)
+  // A comment between two `+`-joined parts has no per-part AST node of its
+  // own to attach to — it lands as `dangling` on this whole node instead (see
+  // `ednPartSpans`'s doc) — so re-derive which gap each one belongs to from
+  // each part's own source span.
+  const commentStyle = resolveCommentStyle(options);
+  const gapComments =
+    preservedParts !== undefined && shouldEmitComments(options)
+      ? groupCommentsByGap(dangling, ednPartSpans)
+      : undefined;
+  // The same comments keyed by their gap's offset in `value`, for CDN reflow.
+  // Reflow re-derives its own part boundaries, so it is only usable when each
+  // commented gap still ends up as a boundary of its own: not next to an
+  // empty part, nor (checked below) when the content has no structure to
+  // break at or two of the gaps would merge into one.
+  const commentsByPoint = new Map<number, CborComment[]>();
+  let canReflow = cdn;
+  if (cdn && preservedParts !== undefined && gapComments !== undefined) {
+    let point = 0;
+    for (const [i, comments] of gapComments.entries()) {
+      point += preservedParts[i]!.length;
+      if (comments.length === 0) continue;
+      if (point === 0 || point === value.length || commentsByPoint.has(point))
+        canReflow = false;
+      commentsByPoint.set(point, comments);
+    }
+  }
+
+  let cdnBreakpoints = canReflow
+    ? collectCdnBreakpoints(value, !!options?.inlineLeafContainers, newline, [
+        ...commentsByPoint.keys(),
+      ])
     : null;
+  if (commentsByPoint.size > 0 && cdnBreakpoints?.length === 0)
+    cdnBreakpoints = null;
+
+  const breakpoints = new Map<number, number>();
+  for (const { point, contentDepth } of cdnBreakpoints ?? []) {
+    breakpoints.set(point, contentDepth);
+  }
+  if (newline && (cdnBreakpoints !== null || preservedParts === undefined)) {
+    const newlineBreakpoints =
+      cdnBreakpoints !== null
+        ? collectCdnNewlineBreakpoints(value)
+        : collectNewlineBreakpoints(value, 0);
+    for (const { point, contentDepth } of newlineBreakpoints) {
+      if (!breakpoints.has(point)) {
+        breakpoints.set(point, contentDepth);
+      }
+    }
+  }
+
+  let placedComments: ReadonlyMap<number, CborComment[]> | null = null;
+  if (cdnBreakpoints !== null && commentsByPoint.size > 0) {
+    placedComments = placeCommentsAtBreakpoints(
+      value,
+      breakpoints,
+      commentsByPoint
+    );
+    if (placedComments === null) cdnBreakpoints = null;
+  }
 
   // Preserved concatenation applies unless CDN reflow is applicable (the
   // string content parses as CDN — then structure-aware indentation wins).
@@ -202,17 +260,6 @@ function formatTextString(
     preservedParts !== undefined &&
     (cdnBreakpoints === null || hasPreservedRawPart)
   ) {
-    // A comment between two `+`-joined parts has no per-part AST node of
-    // its own to attach to — it lands as `dangling` on this whole node
-    // instead (see `ednPartSpans`'s doc) — so re-derive which gap each one
-    // belongs to from each part's own source span.
-    const gapComments = shouldEmitComments(options)
-      ? danglingCommentsByGap(
-          dangling,
-          ednPartSpans,
-          resolveCommentStyle(options)
-        )
-      : undefined;
     const parts: StringPart[] = [];
     for (const [i, text] of preservedParts.entries()) {
       const source = partSources?.[i];
@@ -242,7 +289,9 @@ function formatTextString(
       const literals = parts.map(
         ({ text, source }) => source ?? escapeString(text)
       );
-      const midComments = parts.map((p) => p.commentsAfter ?? []);
+      const midComments = parts.map((p) =>
+        (p.commentsAfter ?? []).map((c) => convertCommentText(c, commentStyle))
+      );
       return joinAppSeqParts(
         't1',
         literals,
@@ -252,30 +301,88 @@ function formatTextString(
         midComments
       );
     }
-    return emitParts(parts, suffix, indentStr, depth);
-  }
-
-  const breakpoints = new Map<number, number>();
-  if (cdnBreakpoints !== null) {
-    for (const { point, contentDepth } of cdnBreakpoints) {
-      breakpoints.set(point, contentDepth);
-    }
-  }
-  if (newline) {
-    const newlineBreakpoints =
-      cdnBreakpoints !== null
-        ? collectCdnNewlineBreakpoints(value)
-        : collectNewlineBreakpoints(value, 0);
-    for (const { point, contentDepth } of newlineBreakpoints) {
-      if (!breakpoints.has(point)) {
-        breakpoints.set(point, contentDepth);
-      }
-    }
+    return emitParts(parts, suffix, indentStr, depth, commentStyle);
   }
 
   const parts = splitAtBreakpoints(value, breakpoints);
   if (parts.length <= 1) return escapeString(value) + suffix;
-  return emitParts(parts, suffix, indentStr, depth);
+  if (placedComments !== null) {
+    let end = 0;
+    for (const [i, part] of parts.entries()) {
+      end += part.text.length;
+      part.commentsAfter = placedComments.get(end);
+      // Above a closing bracket, align with the entries it closes — as
+      // serializeContainer does for a real container's dangling comments.
+      const next = parts[i + 1];
+      if (part.commentsAfter && next && /^[\]})>]/.test(next.text))
+        part.commentDepth = next.contentDepth + 1;
+    }
+  }
+  return emitParts(parts, suffix, indentStr, depth, commentStyle);
+}
+
+/**
+ * Resolve each comment of `commentsByPoint` (ascending) to a breakpoint of
+ * reflowed CDN content. A comment moves onto a breakpoint only whitespace
+ * away; one in the middle of an entry gets a breakpoint of its own added to
+ * `breakpoints`, indented like any other continuation of that entry.
+ *
+ * Returns `null` when two of them resolve to the same breakpoint: the part
+ * between them would disappear, leaving their comments run together.
+ */
+function placeCommentsAtBreakpoints(
+  value: string,
+  breakpoints: Map<number, number>,
+  commentsByPoint: ReadonlyMap<number, CborComment[]>
+): Map<number, CborComment[]> | null {
+  const placed = new Map<number, CborComment[]>();
+  const sorted = [...breakpoints.keys()]
+    .filter((point) => point > 0 && point < value.length)
+    .sort((a, b) => a - b);
+  const isSpace = (ch: string | undefined) =>
+    ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+  const midEntry: number[] = [];
+  // Whitespace run around the current point, reused by every point inside it.
+  let runStart = -1;
+  let runEnd = -1;
+  // Index of the first breakpoint at or after the current point.
+  let next = 0;
+  for (const [point, comments] of commentsByPoint) {
+    if (point > runEnd) {
+      runStart = runEnd = point;
+      while (isSpace(value[runStart - 1])) runStart--;
+      while (isSpace(value[runEnd])) runEnd++;
+    }
+    while (next < sorted.length && sorted[next]! < point) next++;
+    const after = sorted[next];
+    const before = sorted[next - 1];
+    let target = point;
+    if (after !== undefined && after <= runEnd) target = after;
+    else if (before !== undefined && before >= runStart) target = before;
+    else midEntry.push(point);
+    if (placed.has(target)) return null;
+    placed.set(target, comments);
+  }
+
+  if (midEntry.length > 0) {
+    // `midEntry` is ascending, so a single token scan covers all of it.
+    const tokenizer = new Tokenizer(value);
+    let nesting = 0;
+    let next = 0;
+    while (next < midEntry.length) {
+      const token = tokenizer.consume();
+      while (
+        next < midEntry.length &&
+        (token.type === 'EOF' || midEntry[next]! <= token.offset)
+      ) {
+        breakpoints.set(midEntry[next++]!, nesting + 1);
+      }
+      if (OPEN_TOKENS.has(token.type)) nesting++;
+      else if (CLOSE_TOKENS.has(token.type)) nesting = Math.max(0, nesting - 1);
+    }
+  }
+  return placed;
 }
 
 /**
@@ -288,7 +395,8 @@ function emitParts(
   parts: readonly StringPart[],
   suffix: string,
   indentStr: string,
-  depth: number
+  depth: number,
+  commentStyle: 'c-style' | 'cdn-style' | undefined
 ): string {
   const literals = parts.map(({ text, source }, i) => {
     const literal = source ?? escapeString(text);
@@ -300,11 +408,24 @@ function emitParts(
       indentStr,
       depth + 1 + parts[i]!.contentDepth
     );
-    result += ' +\n';
-    for (const comment of parts[i - 1]!.commentsAfter ?? []) {
-      result += `${continuationIndent}${comment}\n`;
+    const { commentsAfter = [], commentDepth } = parts[i - 1]!;
+    const commentIndent =
+      commentDepth === undefined
+        ? continuationIndent
+        : indentOf(indentStr, depth + 1 + commentDepth);
+    result += ' +';
+    // A comment that ended a source line stays at the end of the current one;
+    // any other gets a line of its own above the next part. Both sides of the
+    // source's `+` end up after it here, so a line comment on each side can't
+    // share the line — nothing may follow the first one there.
+    let lineIsClosed = false;
+    for (const comment of commentsAfter) {
+      const staysOnLine = comment.sameLine === true && !lineIsClosed;
+      result += staysOnLine ? ' ' : `\n${commentIndent}`;
+      result += convertCommentText(comment, commentStyle);
+      lineIsClosed = comment.kind === 'line';
     }
-    result += `${continuationIndent}${literals[i]}`;
+    result += `\n${continuationIndent}${literals[i]}`;
   }
   return result;
 }
@@ -353,12 +474,13 @@ interface StringPart {
   /** Preserved literal source; emitted verbatim instead of escaping `text`. */
   source?: string;
   /**
-   * Already-converted comment text that sat right after this part in the
-   * source — a genuine `+` boundary this part precedes, not a further split
-   * of the same original preserved part — emitted by `emitParts` right
-   * before the next part.
+   * Comments that sat right after this part in the source — a genuine `+`
+   * boundary this part precedes, not a further split of the same original
+   * preserved part — emitted by `emitParts` right before the next part.
    */
-  commentsAfter?: string[];
+  commentsAfter?: readonly CborComment[];
+  /** Content depth of `commentsAfter`, when not the next part's own. */
+  commentDepth?: number;
 }
 
 function collectNewlineBreakpoints(
@@ -382,13 +504,24 @@ function collectNewlineBreakpoints(
   return points;
 }
 
+/**
+ * Structural breakpoints for `value`, or `null` when it isn't CDN.
+ *
+ * `commentPoints` are the ascending offsets in `value` where a comment sits
+ * outside the string itself, between two `+`-joined parts. Like a comment
+ * inside the content, one within a bracket pair keeps that pair from
+ * collapsing onto a single line.
+ */
 function collectCdnBreakpoints(
   value: string,
   inlineLeafContainers: boolean,
-  newline: boolean
+  newline: boolean,
+  commentPoints: readonly number[]
 ): StringBreakpoint[] | null {
   try {
-    parseCDN(value);
+    // Only a probe — most strings aren't CDN, so nothing it finds is a
+    // problem with the caller's own input worth a console warning.
+    parseCDN(value, { silent: true });
   } catch {
     return null;
   }
@@ -794,7 +927,8 @@ function collectCdnBreakpoints(
       } else if (
         pending.kind === 'opener' &&
         CLOSE_TOKENS.has(token.type) &&
-        hasOnlyWhitespaceBetween(value, pending.point, token.offset)
+        hasOnlyWhitespaceBetween(value, pending.point, token.offset) &&
+        !hasPointBetween(commentPoints, pending.point, token.offset)
       ) {
         skipClosePoint = true;
       } else {
@@ -870,7 +1004,8 @@ function collectCdnBreakpoints(
             tokenizer.comments,
             frame.openOffset,
             token.endOffset
-          );
+          ) &&
+          !hasPointBetween(commentPoints, frame.openOffset + 1, token.offset);
         // Child-inherited breakpoints always forward, regardless of what
         // this frame decided for its own brackets — they represent breaks
         // some descendant already determined were unavoidable.
@@ -1239,6 +1374,22 @@ function hasCommentBetween(
   return comments.some(
     (comment) => comment.start >= start && comment.end <= end
   );
+}
+
+/** Whether any of `points` (ascending) lies in the closed range [start, end]. */
+function hasPointBetween(
+  points: readonly number[],
+  start: number,
+  end: number
+): boolean {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid]! < start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < points.length && points[lo]! <= end;
 }
 
 function hasOnlyWhitespaceBetween(

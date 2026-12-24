@@ -1630,8 +1630,13 @@ export interface CborComment {
    * line as the node it's attached to — e.g. `/ protected / << ... >>` in an
    * RFC 9052-style annotated array, as opposed to a comment on its own line
    * above the value. `toCDN()` renders these as an inline prefix on the
-   * value's own line instead of a separate line above it. `undefined` for
-   * `trailing`/`dangling` comments, where it doesn't apply.
+   * value's own line instead of a separate line above it.
+   *
+   * Also `true` for a `dangling` comment inside a concatenated text string
+   * that ends the source line of whatever precedes it (`"a" + // note`,
+   * `"a" /* note *\/ +`), as opposed to one starting a line between two parts.
+   * `toCDN()` keeps such a comment at the end of the line. `undefined` for every
+   * other `trailing`/`dangling` comment, where it doesn't apply.
    */
   sameLine?: boolean;
 }

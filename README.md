@@ -371,7 +371,14 @@ always joins the parts.
 `preserveConcatenation` interacts with the split options: `splitCdn` takes
 precedence when the string content parses as CDN, while `splitNewline`
 combines with it by further splitting the preserved parts at newline
-characters.
+characters. With `preserveComments`, a part boundary that carries a comment is
+kept even when `splitCdn` reflows the string.
+
+In a text string rendered as a plain `+` chain (no `...` elision, no
+`modernConcat`), a comment at the end of a line stays at the end of a line.
+Because `+` is always emitted before the comments of its boundary, a comment
+that follows a line comment within the same boundary (`"a" // one` ⏎ `+ // two`)
+moves to a line of its own instead.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';

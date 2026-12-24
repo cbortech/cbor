@@ -429,13 +429,14 @@ function attachComments(
   // The tokenizer appends comments in source order; sort defensively so the
   // container sweep below stays correct for out-of-order callers.
   const ordered = [...comments].sort((a, b) => a.start - b.start);
+  const endsLine = findLineEndingComments(source, ordered);
 
   // Container-sweep state shared across comments (comments are processed in
   // ascending start order, so pushes and pops are monotone).
   const enclosing: NodeInfo[] = [];
   let nextToPush = 0;
 
-  for (const raw of ordered) {
+  for (const [index, raw] of ordered.entries()) {
     const comment: CborComment = { ...raw };
 
     // prev: node with the largest end <= comment start (ties: largest start).
@@ -518,8 +519,50 @@ function attachComments(
     // for the next item, so it is dropped instead of defaulting to `root`.
     if (!container) continue;
 
+    if (
+      container.node instanceof CborTextString &&
+      endsLine[index] &&
+      !startsLine(source, raw.start)
+    )
+      comment.sameLine = true;
     addComment(container.node, 'dangling', comment);
   }
+}
+
+/**
+ * For each of `comments` (in source order), whether its source line holds
+ * nothing after it but further comments and a `+` — so `"a" + // note` and
+ * `"a" /* note *\/ +`, but not `"a" + /* note *\/ "b"`. Scanned backwards, as
+ * the answer for a comment followed by another is that of the other one.
+ */
+function findLineEndingComments(
+  source: string,
+  comments: readonly EdnComment[]
+): boolean[] {
+  const result = new Array<boolean>(comments.length);
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const comment = comments[i]!;
+    let after = skipBlanks(source, comment.end);
+    if (source[after] === '+') after = skipBlanks(source, after + 1);
+    const next = comments[i + 1];
+    result[i] =
+      after >= source.length ||
+      source[after] === '\n' ||
+      (next?.start === after && (next.text.includes('\n') || result[i + 1]!));
+  }
+  return result;
+}
+
+function skipBlanks(source: string, offset: number): number {
+  while (/[ \t\r]/.test(source[offset] ?? '')) offset++;
+  return offset;
+}
+
+/** Whether only blanks precede `offset` on its source line. */
+function startsLine(source: string, offset: number): boolean {
+  let before = offset - 1;
+  while (/[ \t\r]/.test(source[before] ?? '')) before--;
+  return before < 0 || source[before] === '\n';
 }
 
 function collectNodes(root: CborItem): NodeInfo[] {
