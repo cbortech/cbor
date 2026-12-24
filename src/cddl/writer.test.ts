@@ -76,6 +76,51 @@ socketed = {$$ext}
 `);
   });
 
+  describe('range operators next to a name', () => {
+    test.each(['..', '...'])('%s keeps its spaces after a name', (op) => {
+      for (const range of [
+        `min ${op} max`,
+        `min ${op} 5`,
+        `min ${op} -5`,
+        `min ${op} h'01'`,
+        `$min ${op} max`,
+        `~min ${op} max`,
+        `&min ${op} max`,
+        `#7 ${op} 5`,
+      ])
+        expect(roundtrips(`a = ${range}\nb = {* ${range} => [${range}]}`)).toBe(
+          `a = ${range}\nb = {* ${range} => [${range}]}\n`
+        );
+    });
+
+    test.each(['..', '...'])('%s stays tight after anything else', (op) => {
+      for (const range of [
+        `1${op}max`,
+        `0x1F${op}0x2F`,
+        `-1.5${op}1.5e3`,
+        `(min)${op}max`,
+        `g<int>${op}max`,
+      ])
+        expect(roundtrips(`a = ${range.replace(op, ` ${op} `)}`)).toBe(
+          `a = ${range}\n`
+        );
+    });
+
+    test('formatting does not turn a range into an existing dotted name', () => {
+      const text = 'a = min .. max\nmin = 1\nmax = 3\nmin..max = 8\n';
+      const schema = CDDL.compile(text);
+      for (const options of [{}, { indent: 2, preserveComments: true }]) {
+        const formatted = CDDL.compile(schema.format(options));
+        for (const value of ['2', '8'])
+          expect(formatted.validate(value).valid).toBe(
+            schema.validate(value).valid
+          );
+        expect(formatted.validate('2').valid).toBe(true);
+      }
+      expect(schema.format()).toBe(text);
+    });
+  });
+
   test('tag and major-type head-numbers keep their source spelling', () => {
     expect(roundtrips('a = #6.0x10(tstr)\nb = #7.0b11001\nc = #0.0x3')).toBe(
       'a = #6.0x10(tstr)\nb = #7.0b11001\nc = #0.0x3\n'
