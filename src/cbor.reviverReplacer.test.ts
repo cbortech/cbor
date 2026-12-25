@@ -15,6 +15,7 @@ import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from './cbor';
 import { fromJS } from './js/fromJS';
 import { MapEntries } from './mapEntries';
+import { Tag } from './tag';
 
 // ─── reviver — entry points ───────────────────────────────────────────────────
 
@@ -312,6 +313,57 @@ describe('replacer — array replacer semantics', () => {
     expect(CBOR.stringify({ 0: 'zero', 1: 'one', 2: 'two' }, [0, 2])).toBe(
       '{"0":"zero","2":"two"}'
     );
+  });
+});
+
+// ─── replacer — __proto__ key ─────────────────────────────────────────────────
+
+describe('replacer — own __proto__ key', () => {
+  const identity = (_key: unknown, value: unknown): unknown => value;
+  const parse = (json: string) => JSON.parse(json) as unknown;
+
+  test.each([
+    ['{"__proto__":1,"a":2}'],
+    ['{"__proto__":null,"a":2}'],
+    ['{"__proto__":{"a":1},"a":{"__proto__":{"a":2}}}'],
+    ['[{"__proto__":[1,{"a":2}]}]'],
+  ])('is kept by both replacer forms: %s', (json) => {
+    for (const replacer of [identity, ['__proto__', 'a']]) {
+      expect(CBOR.stringify(parse(json), replacer)).toBe(json);
+      expect(CBOR.stringify(parse(json), { replacer })).toBe(json);
+      expect(fromJS(parse(json), { replacer }).toCDN()).toBe(json);
+      expect(CBOR.encode(parse(json), { replacer })).toEqual(
+        CBOR.encode(parse(json))
+      );
+    }
+  });
+
+  test('its value never leaks into the containing object', () => {
+    // A tagged value would otherwise tag the object through its prototype
+    const value = parse('{"a":1,"__proto__":0}') as object;
+    Object.defineProperty(value, '__proto__', {
+      value: Tag.set({ z: 1 }, 5n),
+      enumerable: true,
+    });
+    for (const replacer of [identity, ['a', '__proto__']])
+      expect(CBOR.stringify(value, replacer)).toBe(
+        '{"a":1,"__proto__":5({"z":1})}'
+      );
+  });
+
+  test('can still be filtered, omitted or replaced', () => {
+    const value = parse('{"a":1,"__proto__":{"b":2}}');
+    expect(CBOR.stringify(value, ['a'])).toBe('{"a":1}');
+    expect(CBOR.stringify({ a: 1 }, ['a', '__proto__'])).toBe('{"a":1}');
+    for (const [result, expected] of [
+      [CBOR.OMIT, '{"a":1}'],
+      ['x', '{"a":1,"__proto__":"x"}'],
+    ])
+      expect(
+        CBOR.stringify(value, (key: unknown, v: unknown) =>
+          key === '__proto__' ? result : v
+        )
+      ).toBe(expected);
   });
 });
 
