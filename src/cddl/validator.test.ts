@@ -609,3 +609,82 @@ describe('validate: error reporting', () => {
     expect(check(cddl, '[[1, ["x"]]]')).toBe(false);
   });
 });
+
+describe('validate: large arrays', () => {
+  const N = 30_000;
+  const list = (n: number, item: (i: number) => string) =>
+    CBOR.fromCDN(`[${Array.from({ length: n }, (_, i) => item(i)).join(',')}]`);
+  const ints = list(N, String);
+  const tagged = list(N, (i) => `1(${i})`);
+  const pairs = list(N, (i) => (i % 2 ? '"a"' : '1'));
+
+  test.each([
+    ['[* int]', ints],
+    ['[+ int]', ints],
+    [`[${N}*${N} int]`, ints],
+    // The star has to give one item back
+    ['[* int, int]', ints],
+    ['[int, * int, int, int]', ints],
+    ['[* (int / tstr)]', pairs],
+    ['[* (int, tstr)]', pairs],
+    ['[* (int // tstr)]', pairs],
+    ['[(* int)]', ints],
+    ['[* #6.1(int)]', tagged],
+    ['[(* #6.1(int)), #6.1(int)]', tagged],
+  ])('%s', (type, item) => {
+    const schema = CDDL.compile(`a = ${type}`);
+    // maxDepth is about nesting, not about the number of items
+    expect(schema.validate(item, { maxDepth: 8 })).toEqual({
+      valid: true,
+      errors: [],
+    });
+  });
+
+  test('a mismatch at the end is reported at its position', () => {
+    const { valid, errors } = CDDL.compile('a = [* int, tstr]').validate(ints);
+    expect(valid).toBe(false);
+    expect(errors[0]!.path).toBe(`/${N - 1}`);
+    expect(errors[0]!.message).toMatch(/expected a text string/);
+  });
+
+  test('maxSteps still limits the work', () => {
+    const { valid, errors } = CDDL.compile('a = [* int]').validate(ints, {
+      maxSteps: N,
+    });
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toMatch(/step budget of 30000 exceeded/);
+  });
+
+  test('implicit tags are left off and restored', () => {
+    const options = { cddl: 'a = [* #6.1(int)]', implicitTags: true };
+    const bytes = tagged.toCBOR();
+    const js = CBOR.decode(bytes, options) as number[];
+    expect(js.length).toBe(N);
+    expect(js[N - 1]).toBe(N - 1);
+    expect(CBOR.encode(js, options)).toEqual(bytes);
+  });
+});
+
+describe('validate: tags along the matched path of an array', () => {
+  test.each([
+    // [schema, JS value, CDN with the tags it implies]
+    ['[* #6.9(int), int]', [1, 2, 3], '[9(1),9(2),3]'],
+    [
+      '[* (#6.9(int), tstr), int]',
+      [1, 'a', 2, 'b', 3],
+      '[9(1),"a",9(2),"b",3]',
+    ],
+    [
+      '[* (* #6.8(tstr), #6.9(int))]',
+      ['a', 'b', 1, 2],
+      '[8("a"),8("b"),9(1),9(2)]',
+    ],
+    ['[#6.9([* #6.8(int)]), int]', [[1, 2], 3], '[9([8(1),8(2)]),3]'],
+    ['[(#6.9(int), int // int, #6.8(int)), tstr]', [1, 2, 'a'], '[9(1),2,"a"]'],
+  ])('%s', (type, value, cdn) => {
+    const options = { cddl: `a = ${type}`, implicitTags: true };
+    const item = CBOR.fromJS(value, options);
+    expect(item.toCDN()).toBe(cdn);
+    expect(CBOR.decode(item.toCBOR(), options)).toEqual(value);
+  });
+});
