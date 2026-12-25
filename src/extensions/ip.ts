@@ -63,10 +63,11 @@ function parseAddress(str: string): { bytes: Uint8Array; isV4: boolean } {
 
 // ─── Address formatting ───────────────────────────────────────────────────────
 
-function formatAddress(bytes: Uint8Array): string {
+/** The spelling of an address, or `undefined` if the length isn't one's. */
+function formatAddress(bytes: Uint8Array): string | undefined {
   if (bytes.length === 4) return formatIPv4(bytes);
   if (bytes.length === 16) return formatIPv6(bytes);
-  throw new SyntaxError(`ip: unexpected byte length: ${bytes.length}`);
+  return undefined;
 }
 
 // ─── CIDR helpers ─────────────────────────────────────────────────────────────
@@ -86,10 +87,36 @@ function truncateToPrefix(bytes: Uint8Array, prefixLen: number): Uint8Array {
   return masked.slice(0, end);
 }
 
-function expandToFull(truncated: Uint8Array, fullLen: number): Uint8Array {
+/**
+ * The `address/length` spelling of a `[prefixLen, truncatedBytes]` array, or
+ * `undefined` when parsing it would not give back the same items: another
+ * shape (e.g. RFC 9164's interface format), an indefinite-length array, a
+ * prefix length out of range, bytes that aren't in the truncated form, or a
+ * non-canonical item encoding. The array's own width is left to the caller.
+ */
+function formatPrefix(array: CborArray, isV4: boolean): string | undefined {
+  if (array.indefiniteLength || array.items.length !== 2) return undefined;
+  const [len, bytes] = array.items;
+  if (!(len instanceof CborUint) || !(bytes instanceof CborByteString))
+    return undefined;
+  if (len.encodingWidth !== undefined || bytes.encodingWidth !== undefined)
+    return undefined;
+
+  const fullLen = isV4 ? 4 : 16;
+  if (len.value > BigInt(fullLen * 8) || bytes.value.length > fullLen)
+    return undefined;
+  const prefixLen = Number(len.value);
   const full = new Uint8Array(fullLen);
-  full.set(truncated);
-  return full;
+  full.set(bytes.value);
+  // `full` starts with `bytes.value`, so equal lengths leave only the host
+  // bits of the last byte to compare.
+  const truncated = truncateToPrefix(full, prefixLen);
+  if (
+    truncated.length !== bytes.value.length ||
+    truncated.some((b, i) => b !== bytes.value[i])
+  )
+    return undefined;
+  return `${formatAddress(full)}/${prefixLen}`;
 }
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
@@ -122,7 +149,9 @@ export class CborIpExt extends CborByteString {
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    return `${PREFIX_IP}'${formatAddress(this.value)}'${eiSuffix}`;
+    const text = formatAddress(this.value);
+    if (text === undefined) return super._toCDN(options, _depth, path);
+    return `${PREFIX_IP}'${text}'${eiSuffix}`;
   }
 }
 
@@ -144,26 +173,26 @@ export class CborIpPrefixExt extends CborArray {
     path?: readonly unknown[]
   ): string {
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
+    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(BigInt(this.items.length))
+    );
     const decision = decideTaggedAppSeqRendering(
       options,
       this.appSeqSource,
       undefined,
       this.appSeqSourceFeatures
     );
-    // This form never emits an encoding indicator of its own (unlike the
-    // other ip/dt notations), so 'adjusted' only ever strips one.
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,
-        '',
+        eiSuffix,
         options,
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    const prefixLen = Number((this.items[0] as CborUint).value);
-    const truncated = (this.items[1] as CborByteString).value;
-    const full = expandToFull(truncated, this._isV4 ? 4 : 16);
-    return `${PREFIX_IP}'${formatAddress(full)}/${prefixLen}'`;
+    const text = formatPrefix(this, this._isV4);
+    if (text === undefined) return super._toCDN(options, depth, path);
+    return `${PREFIX_IP}'${text}'${eiSuffix}`;
   }
 }
 
@@ -215,39 +244,29 @@ export class CborTaggedIpExt extends CborTag {
         this.appSeqComments
       );
     }
-    const fullLen = this.tag === TAG_IPV4 ? 4 : 16;
-    const c = this.content as CborItem;
-    if (c instanceof CborByteString) {
-      // IP'...'_N only encodes the tag's width. If the inner byte string uses a
-      // non-canonical length header, fall back to generic tag notation to preserve it.
-      if (c.encodingWidth !== undefined)
-        return super._toCDN(options, depth, path);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(this.tag)
-      );
-      return `${PREFIX_IP_TAGGED}'${formatAddress(c.value)}'${eiSuffix}`;
-    }
-    if (
-      c instanceof CborArray &&
-      c.items.length === 2 &&
-      c.items[0] instanceof CborUint &&
-      c.items[1] instanceof CborByteString
-    ) {
-      // Fall back if the inner array or either of its items has non-canonical encoding.
-      if (
-        c.encodingWidth !== undefined ||
-        (c.items[0] as CborUint).encodingWidth !== undefined ||
-        (c.items[1] as CborByteString).encodingWidth !== undefined
-      )
-        return super._toCDN(options, depth, path);
-      const prefixLen = Number((c.items[0] as CborUint).value);
-      const full = expandToFull((c.items[1] as CborByteString).value, fullLen);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(this.tag)
-      );
-      return `${PREFIX_IP_TAGGED}'${formatAddress(full)}/${prefixLen}'${eiSuffix}`;
-    }
-    return super._toCDN(options, depth, path);
+    const text = this._addressText();
+    if (text === undefined) return super._toCDN(options, depth, path);
+    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(this.tag)
+    );
+    return `${PREFIX_IP_TAGGED}'${text}'${eiSuffix}`;
+  }
+
+  /**
+   * What to write between the quotes of IP'…', or `undefined` when only the
+   * generic tag notation keeps the content as it is. The indicator after
+   * IP'…' stands for the tag's width, so the content's has to be canonical.
+   */
+  private _addressText(): string | undefined {
+    const c = this.content;
+    const isV4 = this.tag === TAG_IPV4;
+    if (c instanceof CborByteString)
+      return c.encodingWidth === undefined && c.value.length === (isV4 ? 4 : 16)
+        ? formatAddress(c.value)
+        : undefined;
+    if (c instanceof CborArray && c.encodingWidth === undefined)
+      return formatPrefix(c, isV4);
+    return undefined;
   }
 }
 
