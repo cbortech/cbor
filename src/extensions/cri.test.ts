@@ -716,3 +716,135 @@ describe('cri — non-canonical inner encoding falls back to generic tag notatio
     expect(tagged.toCDN()).toBe("99(cri'https:'_1)");
   });
 });
+
+// ─── Lossless notation ────────────────────────────────────────────────────────
+
+describe('cri — CBOR → CDN → CBOR keeps the content', () => {
+  /** CDN → CBOR → CDN, checking that the result stands for the same bytes. */
+  function rewrite(array: string): string {
+    const bytes = CBOR.fromCDN(`99(${array})`).toCBOR();
+    const node = CBOR.fromCBOR(bytes);
+    expect(node).toBeInstanceOf(CborTaggedCriExt);
+    const cdn = node.toCDN();
+    expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(bytes);
+    return cdn;
+  }
+
+  test.each([
+    // "'" ends an app-string unless escaped
+    [`[-4,["a"],["it's"]]`, "CRI'https://a/it\\'s'"],
+    [`[-4,[false,"o'x","a"]]`, "CRI'https://o\\'x@a'"],
+    [`[0,["it's"],"it's"]`, "CRI'?it\\'s#it\\'s'"],
+    // Host labels
+    [`[-4,["a b","com"],["a b"]]`, "CRI'https://a%20b.com/a%20b'"],
+    [`[-4,["é"]]`, "CRI'https://%C3%A9'"],
+    [`[-4,["a.b","com"]]`, "CRI'https://a%2Eb.com'"],
+    [`[-4,["a:b","c@d/e"],["x"]]`, "CRI'https://a%3Ab.c%40d%2Fe/x'"],
+    [`[-4,["a%41"]]`, "CRI'https://a%2541'"],
+    // discard
+    [`[127,["a"]]`, `CRI'${'../'.repeat(126)}a'`],
+  ])('%s → %s', (array, cdn) => {
+    expect(rewrite(array)).toBe(cdn);
+  });
+
+  test.each([
+    // A URI that would be read as something else
+    '[-4,["A","com"]]',
+    '[-4,["1","2","3","4"]]',
+    '[-4,[""]]',
+    '[-4]',
+    '[-4,true]',
+    '[-6,true,[]]',
+    '[-6,true,["","a"]]',
+    '[-6,null,["","a"]]',
+    '["HTTP",["a"]]',
+    '["https",["a"]]',
+    '["a\'b",["a"]]',
+    '[-4,["a",70000]]',
+    '[0]',
+    '[1,[""]]',
+    '[1,["..","a"]]',
+    '[1,["","a"]]',
+    '[true]',
+    '[true,["","a"]]',
+    // Defaults that aren't left out, and items a URI has no place for
+    '[-4,["a"],[]]',
+    '[-4,["a"],["x"],null]',
+    '[-4,["a"],["x"],null,"f"]',
+    '[-4,["a"],["x"],["q"],"f",1]',
+    '[-4,[h\'00000000000000000000000000000001\',"eth0",80]]',
+    '[-4,[h\'01020304\',"eth0"]]',
+    // Encodings
+    '[_ -4,["a"]]',
+    '[-4,[_ "a"]]',
+    '[-4_1,["a"]]',
+    '[-4,["a"],["x"_1]]',
+    '[-4,["a",80_1]]',
+    // A few bytes that would become very long text
+    '[128,["a"]]',
+    '[18446744073709551615,["a"]]',
+  ])('%s stays an array', (array) => {
+    expect(rewrite(array)).toBe(`99(${array})`);
+  });
+
+  test('sweep over combinations of items', () => {
+    let seed = 1;
+    const pick = <T>(choices: readonly T[]): T =>
+      choices[
+        Math.floor(
+          ((seed = (seed * 48271) % 2147483647) / 2147483647) * choices.length
+        )
+      ];
+    const texts = ['', 'a', "'", 'a b', '.', '..', 'A', 'é', ':', '@', '%41'];
+    const text = () => JSON.stringify(pick([...texts, '1', '/', '&', '#?']));
+    const list = () =>
+      `[${Array.from({ length: pick([0, 1, 1, 2, 4]) }, text).join(',')}]`;
+    const authority = () =>
+      `[${[
+        ...pick([[], [], ['false', text()]]),
+        ...pick([[text()], [text(), text()], ["h'01020304'"], []]),
+        ...pick([[], [], ['80'], ['99999']]),
+      ].join(',')}]`;
+    const firsts = [
+      () => `-4,${authority()}`,
+      () => `"foo",${authority()}`,
+      () => `false,${authority()}`,
+      () => `-6,${pick(['true', 'null'])}`,
+      () => 'true',
+      () => pick(['0', '1', '2', '3']),
+    ];
+    let literals = 0;
+    for (let i = 0; i < 4000; i++) {
+      const rest = [list, list, text].slice(0, pick([0, 1, 2, 3]));
+      const items = [pick(firsts)(), ...rest.map((item) => item())];
+      if (rewrite(`[${items.join(',')}]`).startsWith('CRI')) literals++;
+    }
+    expect(literals).toBeGreaterThan(500);
+    expect(literals).toBeLessThan(3500);
+  });
+
+  test("untagged cri'…' falls back too", () => {
+    const node = new CborCriExt([new CborNint(-4n)]);
+    expect(node.toCDN()).toBe('[-4]');
+    expect(CBOR.format("cri'it\\'s'")).toBe("cri'it\\'s'");
+  });
+});
+
+describe('cri — authority parsing', () => {
+  const items = (uri: string) =>
+    CBOR.fromCDN(`cri'${uri}'`).toCDN({ appPrefix: false });
+
+  test('host labels are percent-decoded, then lowercased', () => {
+    expect(items('https://a%20b.com')).toBe('[-4,["a b","com"]]');
+    expect(items('https://%41%C3%A9.com')).toBe('[-4,["aé","com"]]');
+  });
+
+  test('a percent-encoded "." or ":" does not split the host', () => {
+    expect(items('https://a%2Eb.com')).toBe('[-4,["a.b","com"]]');
+    expect(items('https://a%3Ab:80')).toBe('[-4,["a:b",80]]');
+  });
+
+  test('userinfo ends at the last "@"', () => {
+    expect(items('https://a@b@c')).toBe('[-4,[false,"a@b","c"]]');
+  });
+});
