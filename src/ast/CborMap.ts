@@ -31,6 +31,7 @@ import {
   serializeContainer,
 } from '../cdn/serialize-utils';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
+import { setOwn } from '../utils/set-own';
 
 /** CBOR Major Type 5 — map (definite- or indefinite-length). */
 export class CborMap extends CborItem {
@@ -325,16 +326,7 @@ export class CborMap extends CborItem {
             ? k.value
             : (k._jsObjectKey(options) ?? k.toCDN());
         const raw = convertValue(k, v, key, i, optNoReviver, !!reviver);
-        if (key === '__proto__') {
-          Object.defineProperty(holder, key, {
-            value: raw,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } else {
-          holder[key] = raw;
-        }
+        setOwn(holder, key, raw);
       }
       if (!reviver) return holder;
       // Second pass: process each property sequentially depth-first.
@@ -362,16 +354,7 @@ export class CborMap extends CborItem {
         const omit =
           rv === CBOR_OMIT || (options?.undefinedOmits && rv === undefined);
         if (!omit) {
-          if (key === '__proto__') {
-            Object.defineProperty(holder, key, {
-              value: rv,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          } else {
-            holder[key] = rv;
-          }
+          setOwn(holder, key, rv);
         } else {
           delete holder[key];
         }

@@ -26,6 +26,7 @@ import {
   type ERefPosition,
 } from '../cddl/eRefScope';
 import type { CddlSchema } from '../cddl/schema';
+import { setOwn } from '../utils/set-own';
 
 /**
  * `schema` plus the CDDL type currently governing this position in the JS
@@ -519,7 +520,7 @@ export function _applyReplacer(
       const result: Record<string, unknown> = {};
       for (const k of allowed) {
         if (Object.prototype.hasOwnProperty.call(v, k))
-          result[k] = filterKeys((v as Record<string, unknown>)[k]);
+          setOwn(result, k, filterKeys((v as Record<string, unknown>)[k]));
       }
       return result;
     }
@@ -570,7 +571,7 @@ export function _applyReplacer(
       const result: Record<string, unknown> = {};
       for (const k of Object.keys(val as object)) {
         const child = applyFn((val as Record<string, unknown>)[k], k, val);
-        if (!_omits(child)) result[k] = child;
+        if (!_omits(child)) setOwn(result, k, child);
       }
       return result;
     }
