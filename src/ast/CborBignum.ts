@@ -11,12 +11,15 @@
  *   CborBigNint  — value ≤ -(2^64 + 1)
  *
  * toCDN() emits the plain decimal form (e.g. "18446744073709551616") so that
- * round-trips through EDN text are human-readable.
+ * round-trips through EDN text are human-readable. A decimal integer always
+ * stands for the shortest encoding, so any other one — leading zero bytes, a
+ * non-canonical tag or length width — keeps the tag notation 2(h'…') / 3(h'…').
  */
 
 import type { ToCDNOptions, ToJSOptions } from '../types';
 import { CborTag } from './CborTag';
 import { CborByteString } from './CborByteString';
+import { bytesToHex } from '../utils/hex';
 
 export const BIGNUM_UINT_TAG = 2n;
 export const BIGNUM_NINT_TAG = 3n;
@@ -47,9 +50,29 @@ export function bigintToBytes(n: bigint): Uint8Array {
  * Empty bytes → 0n.
  */
 export function bytesToBigint(bytes: Uint8Array): bigint {
-  let n = 0n;
-  for (const b of bytes) n = (n << 8n) | BigInt(b);
-  return n;
+  // Not byte by byte: shifting the growing number each time is quadratic.
+  return bytes.length === 0 ? 0n : BigInt('0x' + bytesToHex(bytes));
+}
+
+/** Whether a big-endian byte string needs more than 64 bits. */
+export function exceedsUint64(bytes: Uint8Array): boolean {
+  let zeros = 0;
+  while (bytes[zeros] === 0) zeros++;
+  return bytes.length - zeros > 8;
+}
+
+/** Whether the decimal integer parses back to exactly this tag. */
+function isPlainInteger(
+  node: CborBigUint | CborBigNint,
+  options: ToCDNOptions | undefined
+): boolean {
+  const { value, encodingWidth } = node.content;
+  if (value[0] === 0 || !exceedsUint64(value)) return false;
+  // Widths are to be left out anyway under 'never'.
+  return (
+    options?.encodingIndicators === 'never' ||
+    (node.encodingWidth === undefined && encodingWidth === undefined)
+  );
 }
 
 // ─── AST nodes ────────────────────────────────────────────────────────────────
@@ -57,22 +80,42 @@ export function bytesToBigint(bytes: Uint8Array): bigint {
 /**
  * Unsigned bignum — integers ≥ 2^64.
  * Wire format: tag(2, big-endian byte string).
- * toCDN() emits the plain decimal integer.
+ * toCDN() emits the plain decimal integer if that stands for this encoding.
  */
 export class CborBigUint extends CborTag {
-  readonly bigValue: bigint;
+  declare readonly content: CborByteString;
 
-  constructor(value: bigint) {
-    if (value <= UINT64_MAX)
+  /** Pass the tag's byte string instead of a value to keep its encoding. */
+  constructor(source: bigint | CborByteString) {
+    if (
+      typeof source === 'bigint'
+        ? source <= UINT64_MAX
+        : !exceedsUint64(source.value)
+    )
       throw new RangeError(
-        `CborBigUint value ${value} fits in CborUint; use CborUint instead`
+        `CborBigUint value ${typeof source === 'bigint' ? source : bytesToBigint(source.value)} fits in CborUint; use CborUint instead`
       );
-    super(BIGNUM_UINT_TAG, new CborByteString(bigintToBytes(value)));
-    this.bigValue = value;
+    super(
+      BIGNUM_UINT_TAG,
+      typeof source === 'bigint'
+        ? new CborByteString(bigintToBytes(source))
+        : source
+    );
   }
 
-  override _toCDN(_options: ToCDNOptions | undefined, _depth: number): string {
-    return this.bigValue.toString();
+  /** Read from the content each time, so that the two can't disagree. */
+  get bigValue(): bigint {
+    return bytesToBigint(this.content.value);
+  }
+
+  override _toCDN(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): string {
+    return isPlainInteger(this, options)
+      ? this.bigValue.toString()
+      : super._toCDN(options, depth, path);
   }
 
   override _toJS(_options?: ToJSOptions): bigint {
@@ -83,22 +126,42 @@ export class CborBigUint extends CborTag {
 /**
  * Negative bignum — integers ≤ -(2^64 + 1).
  * Wire format: tag(3, big-endian byte string of (-1 - value)).
- * toCDN() emits the plain decimal integer.
+ * toCDN() emits the plain decimal integer if that stands for this encoding.
  */
 export class CborBigNint extends CborTag {
-  readonly bigValue: bigint;
+  declare readonly content: CborByteString;
 
-  constructor(value: bigint) {
-    if (value >= NINT64_MIN)
+  /** Pass the tag's byte string instead of a value to keep its encoding. */
+  constructor(source: bigint | CborByteString) {
+    if (
+      typeof source === 'bigint'
+        ? source >= NINT64_MIN
+        : !exceedsUint64(source.value)
+    )
       throw new RangeError(
-        `CborBigNint value ${value} fits in CborNint; use CborNint instead`
+        `CborBigNint value ${typeof source === 'bigint' ? source : -1n - bytesToBigint(source.value)} fits in CborNint; use CborNint instead`
       );
-    super(BIGNUM_NINT_TAG, new CborByteString(bigintToBytes(-1n - value)));
-    this.bigValue = value;
+    super(
+      BIGNUM_NINT_TAG,
+      typeof source === 'bigint'
+        ? new CborByteString(bigintToBytes(-1n - source))
+        : source
+    );
   }
 
-  override _toCDN(_options: ToCDNOptions | undefined, _depth: number): string {
-    return this.bigValue.toString();
+  /** Read from the content each time, so that the two can't disagree. */
+  get bigValue(): bigint {
+    return -1n - bytesToBigint(this.content.value);
+  }
+
+  override _toCDN(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): string {
+    return isPlainInteger(this, options)
+      ? this.bigValue.toString()
+      : super._toCDN(options, depth, path);
   }
 
   override _toJS(_options?: ToJSOptions): bigint {

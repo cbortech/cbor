@@ -426,6 +426,8 @@ instead.
 Likewise, tag 52/54 content that `IP'...'` would not parse back to, such as
 prefix bytes that keep trailing zeros or host bits, stays `52(...)`/`54(...)`.
 A `cri`/`CRI` array that no URI converts back to stays an array or `99(...)`.
+A bignum is written as a decimal integer only in its shortest encoding;
+otherwise it stays `2(...)`/`3(...)`.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
