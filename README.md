@@ -419,6 +419,11 @@ instead — whichever form was used. It has no effect when
 regardless of the original spelling), or on values not parsed from one of
 these forms.
 
+A `dt`/`DT` value that no RFC 3339 string stands for exactly — `NaN`,
+`Infinity`, `-0.0`, a year outside 0000–9999, or a nonzero value
+within a microsecond of the epoch — is written as a plain number or `1(...)`
+instead.
+
 ```ts
 import { CBOR } from '@cbortech/cbor';
 

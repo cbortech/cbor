@@ -14,6 +14,7 @@ import {
   epochToRfc3339,
 } from './dt';
 import { decodeCBOR } from '../cbor/decoder';
+import { CdnSyntaxError } from '../cdn/errors';
 import { fromJS } from '../js/fromJS';
 import { Tag } from '../tag';
 
@@ -965,5 +966,171 @@ describe('dt — non-canonical inner encoding falls back to generic tag notation
     const cdn = n.toCDN();
     expect(cdn).toBe('1(1_0)');
     expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(bytes);
+  });
+});
+
+// ─── Lossless notation ────────────────────────────────────────────────────────
+
+const toHex = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (hex: string) =>
+  Uint8Array.from(hex.match(/../g)!, (h) => parseInt(h, 16));
+
+describe('dt — CBOR → CDN → CBOR keeps value and type', () => {
+  test.each([
+    // [content of tag 1, CDN]
+    ['f93c00', "DT'1970-01-01T00:00:01.000Z'"], // 1.0, not the integer 1
+    ['f90000', "DT'1970-01-01T00:00:00.000Z'"],
+    ['f98000', '1(-0.0)'],
+    ['f97e00', '1(NaN)'],
+    ['f97c00', '1(Infinity)'],
+    ['f9fc00', '1(-Infinity)'],
+    ['fb7e37e43c8800759c', '1(1e+300)'],
+    ['1b0000003afff4417f', "DT'9999-12-31T23:59:59Z'"],
+    ['1b0000003afff44180', '1(253402300800)'], // year 10000
+    ['3b0000000e79747bff', "DT'0000-01-01T00:00:00Z'"],
+    ['3b0000000e79747c00', '1(-62167219201)'], // before year 0
+    ['1bffffffffffffffff', '1(18446744073709551615)'],
+    ['3bffffffffffffffff', '1(-18446744073709551616)'],
+    ['fb3e7ad7f29abcaf48', '1(1e-7)'],
+    ['fb3e8421f5f40d8376', '1(1.5e-7)'],
+    ['fbbe7ad7f29abcaf48', '1(-1e-7)'],
+    ['fb0000000000000001', '1(5e-324)'],
+    ['fb41da12da8007e6b7', "DT'2025-06-13T00:00:00.1234567Z'"],
+  ])('c1%s → %s', (content, cdn) => {
+    const node = CBOR.fromCBOR(fromHex('c1' + content));
+    expect(node.toCDN()).toBe(cdn);
+    expect(toHex(CBOR.fromCDN(cdn).toCBOR())).toBe('c1' + content);
+  });
+
+  test("untagged dt'…' falls back to the plain number", () => {
+    const cdn = (s: string) => CBOR.fromCDN(s).toCDN();
+    expect(cdn("dt'1970-01-01T00:00:01.0Z'")).toBe(
+      "dt'1970-01-01T00:00:01.000Z'"
+    );
+    expect(cdn("dt'1970-01-01T00:00:00.0000001Z'")).toBe('1e-7');
+    // The offset puts this instant before year 0.
+    expect(cdn("dt'0000-01-01T00:00:00+01:00'")).toBe('-62167222800');
+  });
+
+  test('NaN payload survives decoding and re-encoding', () => {
+    for (const hex of ['c1f97e01', 'c1fb7ff8000000000001'])
+      expect(toHex(CBOR.fromCBOR(fromHex(hex)).toCBOR())).toBe(hex);
+  });
+
+  test('sweep over magnitudes, signs and fraction lengths', () => {
+    let seed = 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    for (let i = 0; i < 3000; i++) {
+      const magnitude = 10 ** (random() * 22 - 8);
+      const raw = (random() < 0.5 ? -1 : 1) * magnitude;
+      const value = i % 3 === 0 ? raw : Number(raw.toFixed(i % 10));
+      const bytes = new CborTag(1n, new CborFloat(value)).toCBOR();
+      const cdn = CBOR.fromCBOR(bytes).toCDN();
+      expect(toHex(CBOR.fromCDN(cdn).toCBOR()), cdn).toBe(toHex(bytes));
+    }
+  });
+});
+
+describe('dt — nonexistent dates and times', () => {
+  const invalid = [
+    '2020-02-30T00:00:00Z',
+    '2021-02-29T00:00:00Z',
+    '1900-02-29T00:00:00Z',
+    '2020-04-31T00:00:00Z',
+    '2020-00-01T00:00:00Z',
+    '2020-13-01T00:00:00Z',
+    '2020-01-00T00:00:00Z',
+    '2020-01-01T24:00:00Z',
+    '2020-01-01T23:60:00Z',
+    '2016-12-31T23:59:60Z',
+    '2020-01-01T00:00:00+24:00',
+    '2020-01-01T00:00:00+01:60',
+  ];
+
+  test.each(invalid)('%s is rejected with a position', (str) => {
+    for (const prefix of ['dt', 'DT']) {
+      let error: unknown;
+      try {
+        CBOR.fromCDN(`[1, ${prefix}'${str}']`, { onWarning: () => {} });
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(CdnSyntaxError);
+      expect((error as CdnSyntaxError).column).toBe(5);
+    }
+  });
+
+  test.each(invalid)('%s stays unresolved with strict: false', (str) => {
+    const warnings: unknown[] = [];
+    const node = CBOR.fromCDN(`DT'${str}'`, {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(node.toCDN()).toBe(`DT'${str}'`);
+  });
+
+  test('leap days and years 0–99 are accepted', () => {
+    for (const str of [
+      '2020-02-29T00:00:00Z',
+      '2000-02-29T23:59:59Z',
+      '0000-02-29T00:00:00Z',
+      '0099-12-31T00:00:00Z',
+    ])
+      expect(CBOR.format(`DT'${str}'`)).toBe(`DT'${str}'`);
+  });
+
+  test('a date without a time is still read with strict: false', () => {
+    for (const prefix of ['dt', 'DT'])
+      expect(
+        CBOR.fromCDN(`${prefix}'2020-01-01'`, {
+          strict: false,
+          onWarning: () => {},
+        }).toCDN()
+      ).toBe(`${prefix}'2020-01-01T00:00:00Z'`);
+  });
+});
+
+describe('dt_as_Date — Date round trip', () => {
+  const options = { extensions: [dt_as_Date] };
+
+  test.each([
+    1001, // 1.001 * 1000 = 1000.9999999999999
+    -1,
+    1749772800123,
+    4499116513878107, // seconds * 1000 rounds to ….5
+    -4499116513878107,
+    253402300800000, // year 10000
+    -62167219200001, // before year 0
+    8640000000000000, // the last Date
+    -8640000000000000,
+  ])('new Date(%d)', (ms) => {
+    const bytes = CBOR.fromJS(new Date(ms), options).toCBOR();
+    expect((CBOR.decode(bytes, options) as Date).getTime()).toBe(ms);
+  });
+
+  test('sweep over the whole range of Date', () => {
+    const roundTrip = (ms: number) => {
+      const node = CBOR.fromJS(new Date(ms), options);
+      const viaCbor = CBOR.decode(node.toCBOR(), options) as Date;
+      const viaCdn = CBOR.parse(node.toCDN(), options) as Date;
+      return [viaCbor.getTime(), viaCdn.getTime()];
+    };
+    let seed = 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    // From 2^42 s, float64 steps are 0.98 ms; from 2^52 ms, products are
+    // rounded to whole milliseconds. Rounding twice goes wrong in between.
+    const [low, high] = [2 ** 42 * 1000, 2 ** 52];
+    for (let i = 0; i < 2000; i++) {
+      const sign = random() < 0.5 ? -1 : 1;
+      const any = sign * Math.trunc(random() * 8.64e15);
+      const critical = sign * Math.trunc(low + random() * (high - low));
+      for (const ms of [any, critical]) expect(roundTrip(ms)).toEqual([ms, ms]);
+    }
+  });
+
+  test('an invalid Date is rejected', () => {
+    expect(() => CBOR.fromJS(new Date(NaN), options)).toThrow(RangeError);
   });
 });

@@ -3,10 +3,10 @@
  *
  * Parses RFC 3339 date-time app-strings into epoch-based numeric CBOR values.
  * The resulting CborItem subclasses override toCDN() so the value round-trips
- * back to dt'...' / DT'...' notation.
+ * back to dt'...' / DT'...' notation, or to plain number / tag notation when
+ * no RFC 3339 string stands for exactly that value.
  *
- * For a richer variant that makes toJS() return Date objects, use dt_as_Date
- * from ./date instead.
+ * For a richer variant that makes toJS() return Date objects, use dt_as_Date.
  */
 
 import type {
@@ -36,48 +36,45 @@ import {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+/** Epoch seconds of 0000-01-01T00:00:00Z, the first instant RFC 3339 can spell. */
+const MIN_EPOCH = -62167219200;
+/** Epoch seconds of 10000-01-01T00:00:00Z, just past the last one. */
+const END_EPOCH = 253402300800;
+
 /**
- * Convert epoch seconds to an RFC 3339 string with appropriate precision.
+ * The RFC 3339 spelling of an epoch value, or `undefined` when no spelling
+ * would parse back to exactly that value: NaN, ±Infinity, -0.0, years
+ * outside 0000–9999, and magnitudes below a microsecond (which JavaScript
+ * itself writes in exponent form).
  *
- * - Integer epoch          → "…Z"           (no fractional part)
- * - Millisecond-precision  → "….SSSZ"       (3 decimal places, e.g. ".500Z")
- * - Sub-millisecond        → "….S…Z"        (minimal digits, e.g. ".0001Z")
- *
- * Millisecond precision is used whenever `Math.round(epochSeconds * 1000)`
- * round-trips back to the same float64 value, which is the common case for
- * timestamps stored as integer milliseconds (the JavaScript Date range).
- * Otherwise the shortest decimal representation of the fractional seconds is
- * used so that the float64 value is faithfully represented.
+ * - Integer → "…Z", unless `float` asks for a spelling that parses back to a
+ *   float: "….000Z"
+ * - Fractional → the shortest decimal digits that identify the value, padded
+ *   to at least 3 ("….500Z", "….0001Z")
  */
-export function epochToRfc3339(epochSeconds: number): string {
-  if (Number.isInteger(epochSeconds))
-    return new Date(epochSeconds * 1000).toISOString().replace(/\.000Z$/, 'Z');
+export function epochToRfc3339(
+  epochSeconds: number,
+  float = !Number.isInteger(epochSeconds)
+): string | undefined {
+  if (!(epochSeconds >= MIN_EPOCH && epochSeconds < END_EPOCH))
+    return undefined;
+  const decimal = String(epochSeconds);
+  if (decimal.includes('e')) return undefined;
 
-  // Check if millisecond precision suffices (the common case).
-  const roundedMs = Math.round(epochSeconds * 1000);
-  if (roundedMs / 1000 === epochSeconds)
-    return new Date(roundedMs).toISOString().replace(/\.000Z$/, 'Z');
+  // Split into whole seconds and a non-negative fraction on the decimal
+  // digits, not on the float64 value: subtracting there adds rounding noise.
+  const [int, frac = ''] = decimal.split('.') as [string, string?];
+  const borrow = epochSeconds < 0 && frac !== '';
+  const seconds = Number(int) - (borrow ? 1 : 0);
+  const digits = borrow ? complementFraction(frac) : frac;
 
-  // Sub-millisecond precision: decompose into whole seconds + fractional part.
-  // Math.floor ensures the fractional part is always in [0, 1), which is
-  // correct for negative epochs too (e.g. -0.5 → floor=-1, frac=0.5).
-  const wholeSeconds = Math.floor(epochSeconds);
-  const frac = epochSeconds - wholeSeconds;
+  const base = new Date(seconds * 1000).toISOString().slice(0, 19);
+  const text = float ? `${base}.${digits.padEnd(3, '0')}Z` : `${base}Z`;
 
-  // Base timestamp formatted to the second, without any fractional part.
-  const base = new Date(wholeSeconds * 1000)
-    .toISOString()
-    .replace(/\.\d+Z$/, '');
-
-  // Minimal decimal representation of the fractional seconds (JavaScript's
-  // Number.prototype.toString uses the shortest round-trip string).
-  const fracStr = frac.toString(); // e.g. "0.0001" or "0.123456"
-  const dotIdx = fracStr.indexOf('.');
-  let decDigits = dotIdx >= 0 ? fracStr.slice(dotIdx + 1) : '0';
-  // Ensure at least 3 decimal places for conventional readability.
-  while (decDigits.length < 3) decDigits += '0';
-
-  return `${base}.${decDigits}Z`;
+  const parsed = parseRfc3339(text);
+  return parsed?.float === float && Object.is(parsed.seconds, epochSeconds)
+    ? text
+    : undefined;
 }
 
 /**
@@ -95,63 +92,119 @@ function stringFromAppSequence(items: CborItem[]): string {
   throw new SyntaxError('dt<<...>>: expected a text string or byte string');
 }
 
+// RFC 3339 §5.6: date-time = full-date "T" full-time, where full-time requires
+// an offset (Z or ±HH:MM).
+const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|([+-])(\d{2}):(\d{2}))$/i;
+
+/**
+ * Epoch seconds of an RFC 3339 date-time; `float` tells whether it spells
+ * fractional seconds (`.0` included). `undefined` when `str` is not an RFC
+ * 3339 date-time or names a date or time that doesn't exist — `Date.parse()`
+ * would turn 02-30 into 03-01 and 24:00 into the next day.
+ *
+ * Leap seconds (`:60`) have no epoch value of their own and are rejected too.
+ */
+function parseRfc3339(
+  str: string
+): { seconds: number; float: boolean } | undefined {
+  const m = RFC3339_RE.exec(str);
+  if (!m) return undefined;
+  const [year, month, day, hour, minute, second] = m
+    .slice(1, 7)
+    .map(Number) as [number, number, number, number, number, number];
+  const [frac, sign] = [m[7], m[8]];
+  const offsetHour = Number(m[9] ?? 0);
+  const offsetMinute = Number(m[10] ?? 0);
+
+  // Not Date.UTC(), which maps years 0–99 to 1900–1999.
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day)
+    return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  if (offsetHour > 23 || offsetMinute > 59) return undefined;
+
+  const offset = (offsetHour * 60 + offsetMinute) * (sign === '-' ? -1 : 1);
+  const whole =
+    date.getTime() / 1000 + (hour * 60 + minute - offset) * 60 + second;
+  if (frac === undefined) return { seconds: whole, float: false };
+  // Combine as decimal digits so the result is rounded to float64 only once.
+  // Trailing zeros are counted by hand: /0+$/ takes quadratic time.
+  let end = frac.length;
+  while (end > 0 && frac[end - 1] === '0') end--;
+  const digits = frac.slice(0, end);
+  const seconds =
+    whole >= 0 || digits === ''
+      ? Number(`${whole}.${digits}`)
+      : Number(`-${-whole - 1}.${complementFraction(digits)}`);
+  return { seconds, float: true };
+}
+
+/**
+ * The digits of `1 - 0.<digits>`, to convert between a negative number's
+ * decimal digits and the fraction counted up from the second below it.
+ * `digits` must not end in 0.
+ */
+function complementFraction(digits: string): string {
+  const last = digits.length - 1;
+  return (
+    digits.slice(0, last).replace(/\d/g, (d) => String(9 - Number(d))) +
+    String(10 - Number(digits[last]))
+  );
+}
+
+type CborEpochDtExt =
+  CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
+
+function epochNode(seconds: number, float: boolean): CborEpochDtExt {
+  if (float) return new CborEpochDtExtFloat(seconds);
+  return seconds >= 0
+    ? new CborEpochDtExtUint(BigInt(seconds))
+    : new CborEpochDtExtNint(BigInt(seconds));
+}
+
+/** The node for a JavaScript time value: an integer for whole seconds. */
+function epochNodeFromMs(ms: number): CborEpochDtExt {
+  return epochNode(ms / 1000, ms % 1000 !== 0);
+}
+
+/**
+ * The `Date` nearest to an epoch value. Restores every `Date` exactly from
+ * the float64 `getTime() / 1000`, whose steps stay below 1 ms over the whole
+ * range of `Date`.
+ *
+ * The fraction is scaled on its own: `seconds * 1000` is itself rounded, which
+ * is enough to push large values over to the next millisecond.
+ */
+function epochDate(epoch: CborEpochDtExt): Date {
+  const seconds = Number(epoch.value);
+  const whole = Math.floor(seconds);
+  return new Date(whole * 1000 + Math.round((seconds - whole) * 1000));
+}
+
 /**
  * Parse an RFC 3339 string and produce the appropriate epoch CborItem subclass.
  * Integer seconds → CborEpochDtExtUint or CborEpochDtExtNint.
  * Fractional seconds → CborEpochDtExtFloat.
  *
- * Fractional seconds are extracted from the string directly (via parseFloat)
- * before passing the remainder to Date.parse, so sub-millisecond precision
- * is preserved rather than being rounded to the nearest millisecond.
+ * Invalid input is reported through `onError`; when that returns (lenient
+ * mode), a string that merely isn't written the RFC 3339 way (`2020-01-01`)
+ * is still read with `Date.parse()`. A well-formed string naming a
+ * nonexistent date or time always throws.
  */
-// RFC 3339 §5.6: date-time = full-date "T" full-time, where full-time requires
-// an offset (Z or ±HH:MM).  Anything shorter is rejected before Date.parse().
-const RFC3339_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i;
-
 export function parseDtAppString(
   str: string,
   onError?: (msg: string) => void
-): CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat {
-  if (!RFC3339_RE.test(str)) {
-    const msg = `dt: invalid RFC 3339 date-time: ${JSON.stringify(str)}`;
-    if (onError) onError(msg);
-    else throw new SyntaxError(msg);
-  }
+): CborEpochDtExt {
+  const parsed = parseRfc3339(str);
+  if (parsed) return epochNode(parsed.seconds, parsed.float);
 
-  // Separate the fractional-seconds part (if any) from the rest of the string.
-  // This avoids Date.parse() truncating to millisecond precision.
-  // Pattern: ...THH:MM:SS(.frac)(Z|±HH:MM)
-  const fracMatch = str.match(
-    /^(.+T\d{2}:\d{2}:\d{2})(\.\d+)(Z|[+-]\d{2}:\d{2})$/i
-  );
-
-  let wholeStr: string;
-  let fracValue: number | undefined;
-
-  if (fracMatch) {
-    // Parse the integer-seconds part (without the fractional digits).
-    wholeStr = fracMatch[1] + fracMatch[3];
-    // Parse the fractional seconds string with full float64 precision.
-    fracValue = parseFloat('0' + fracMatch[2]); // e.g. parseFloat("0.0001")
-  } else {
-    wholeStr = str;
-    fracValue = undefined;
-  }
-
-  const ms = Date.parse(wholeStr);
-  if (isNaN(ms))
-    throw new SyntaxError(
-      `dt: invalid RFC 3339 date-time: ${JSON.stringify(str)}`
-    );
-
-  if (fracValue === undefined) {
-    const seconds = ms / 1000;
-    if (seconds >= 0) return new CborEpochDtExtUint(BigInt(seconds));
-    return new CborEpochDtExtNint(BigInt(seconds));
-  }
-
-  return new CborEpochDtExtFloat(ms / 1000 + fracValue);
+  const msg = `dt: invalid RFC 3339 date-time: ${JSON.stringify(str)}`;
+  onError?.(msg);
+  const ms = onError && !RFC3339_RE.test(str) ? Date.parse(str) : NaN;
+  if (Number.isNaN(ms)) throw new SyntaxError(msg);
+  return epochNodeFromMs(ms);
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -198,7 +251,9 @@ export class CborEpochDtExtUint extends CborUint {
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    return `${PREFIX_DT}'${epochToRfc3339(Number(this.value))}'${eiSuffix}`;
+    const text = epochToRfc3339(Number(this.value));
+    if (text === undefined) return super._toCDN(options, _depth, path);
+    return `${PREFIX_DT}'${text}'${eiSuffix}`;
   }
 }
 
@@ -238,7 +293,9 @@ export class CborEpochDtExtNint extends CborNint {
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    return `${PREFIX_DT}'${epochToRfc3339(Number(this.value))}'${eiSuffix}`;
+    const text = epochToRfc3339(Number(this.value));
+    if (text === undefined) return super._toCDN(options, _depth, path);
+    return `${PREFIX_DT}'${text}'${eiSuffix}`;
   }
 }
 
@@ -252,6 +309,7 @@ export class CborEpochDtExtFloat extends CborFloat {
     options?: {
       precision?: 'half' | 'single' | 'double';
       literalSource?: string;
+      rawBits?: Uint8Array;
     }
   ) {
     super(value, options);
@@ -285,7 +343,9 @@ export class CborEpochDtExtFloat extends CborFloat {
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    return `${PREFIX_DT}'${epochToRfc3339(this.value)}'${eiSuffix}`;
+    const text = epochToRfc3339(this.value, true);
+    if (text === undefined) return super._toCDN(options, _depth, path);
+    return `${PREFIX_DT}'${text}'${eiSuffix}`;
   }
 }
 
@@ -345,6 +405,7 @@ export class CborTaggedEpochDtExt extends CborTag {
     // Per §4.1, DT'...'_N encodes only the tag number's width.
     // If the inner content has non-canonical encoding, fall back to generic tag
     // notation so the inner EI (e.g. dt'...'_3) is not silently discarded.
+    // The same goes for a value no RFC 3339 string stands for.
     const c = this.content as
       CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
     const innerIsNonCanonical =
@@ -352,10 +413,12 @@ export class CborTaggedEpochDtExt extends CborTag {
         ? c.precision !== undefined &&
           c.precision !== autoSelectFloatPrecision(c.value)
         : (c as CborUint | CborNint).encodingWidth !== undefined;
-    if (innerIsNonCanonical)
+    const text = innerIsNonCanonical
+      ? undefined
+      : epochToRfc3339(Number(c.value), c instanceof CborFloat);
+    if (text === undefined)
       return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    const epochSec = c instanceof CborFloat ? c.value : Number(c.value);
-    return `${PREFIX_DT_TAGGED}'${epochToRfc3339(epochSec)}'${eiSuffix}`;
+    return `${PREFIX_DT_TAGGED}'${text}'${eiSuffix}`;
   }
 }
 
@@ -373,11 +436,7 @@ export class CborTaggedEpochDtAsDateExt extends CborTaggedEpochDtExt {
   }
 
   override _toJS(_options?: ToJSOptions): Date {
-    const c = this.content as
-      CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
-    const epochMs =
-      c instanceof CborFloat ? c.value * 1000 : Number(c.value) * 1000;
-    return new Date(epochMs);
+    return epochDate(this.content as CborEpochDtExt);
   }
 }
 
@@ -405,11 +464,7 @@ function dtToJSHook(
     if (!(item instanceof CborTaggedEpochDtExt)) return undefined;
     const c = item.content as
       CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
-    if (useDate) {
-      const epochMs =
-        c instanceof CborFloat ? c.value * 1000 : Number(c.value) * 1000;
-      return { value: new Date(epochMs) };
-    }
+    if (useDate) return { value: epochDate(c) };
     // Read-only view (see ReadonlyToJSNodeOptions) passed straight through
     // to a plain conversion that only ever reads it, same as `_toJS` does
     // for its own `options` parameter elsewhere.
@@ -435,11 +490,13 @@ export function createDtExtension(options?: {
   const useDate = options?.jsDate ?? false;
 
   function makeTagged(
-    datetime: string
+    datetime: string,
+    onError?: (msg: string) => void
   ): CborTaggedEpochDtExt | CborTaggedEpochDtAsDateExt {
+    const content = parseDtAppString(datetime, onError);
     return useDate
-      ? new CborTaggedEpochDtAsDateExt(datetime)
-      : new CborTaggedEpochDtExt(datetime);
+      ? new CborTaggedEpochDtAsDateExt(content)
+      : new CborTaggedEpochDtExt(content);
   }
 
   const ext: CborExtension = {
@@ -449,7 +506,7 @@ export function createDtExtension(options?: {
     // CborTaggedEpochDtExt) that regenerates its notation by default;
     // 'optional' preserves the <<...>> spelling only when
     // ToCDNOptions.preserveAppPrefix is set, without changing the
-    // returned node's class/identity (see preservedAppSeqSpelling above).
+    // returned node's class/identity (see decideTaggedAppSeqRendering).
     preserveAppSeqSource: 'optional',
 
     // Lets ToJSOptions.extensions/itemOptions select number-vs-Date output
@@ -462,7 +519,7 @@ export function createDtExtension(options?: {
       content: string,
       onError?: (msg: string) => void
     ): CborItem {
-      if (prefix === PREFIX_DT_TAGGED) return makeTagged(content);
+      if (prefix === PREFIX_DT_TAGGED) return makeTagged(content, onError);
       return parseDtAppString(content, onError);
     },
 
@@ -472,7 +529,7 @@ export function createDtExtension(options?: {
       onError?: (msg: string) => void
     ): CborItem {
       const str = stringFromAppSequence(items);
-      if (prefix === PREFIX_DT_TAGGED) return makeTagged(str);
+      if (prefix === PREFIX_DT_TAGGED) return makeTagged(str, onError);
       return parseDtAppString(str, onError);
     },
 
@@ -496,6 +553,7 @@ export function createDtExtension(options?: {
         content = new CborEpochDtExtFloat(value.value, {
           precision: value.precision,
           literalSource: value.literalSource,
+          rawBits: value.rawBits,
         });
       } else {
         return undefined;
@@ -514,11 +572,11 @@ export function createDtExtension(options?: {
       value: unknown,
       _options: FromJSOptions
     ): CborItem | undefined => {
-      if (value instanceof Date)
-        return new CborTaggedEpochDtAsDateExt(
-          epochToRfc3339(value.getTime() / 1000)
-        );
-      return undefined;
+      if (!(value instanceof Date)) return undefined;
+      const ms = value.getTime();
+      if (Number.isNaN(ms))
+        throw new RangeError('dt: cannot convert an invalid Date');
+      return new CborTaggedEpochDtAsDateExt(epochNodeFromMs(ms));
     };
     ext.isJSType = (value: unknown): value is Date => value instanceof Date;
   }
