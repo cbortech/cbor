@@ -423,6 +423,8 @@ A `dt`/`DT` value that no RFC 3339 string stands for exactly — `NaN`,
 `Infinity`, `-0.0`, a year outside 0000–9999, or a nonzero value
 within a microsecond of the epoch — is written as a plain number or `1(...)`
 instead.
+Likewise, tag 52/54 content that `IP'...'` would not parse back to, such as
+prefix bytes that keep trailing zeros or host bits, stays `52(...)`/`54(...)`.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';

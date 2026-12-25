@@ -861,3 +861,105 @@ describe('ip — non-canonical inner encoding falls back to generic tag notation
     expect(tagged.toCDN()).toBe("52(h'c000022a'_1)");
   });
 });
+
+// ─── Lossless notation ────────────────────────────────────────────────────────
+
+const toHex = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+describe('ip — CBOR → CDN → CBOR keeps the content', () => {
+  test.each([
+    // Byte strings that aren't an address of the tag's family
+    ['d834 40', "52('')"],
+    ['d834 43c00002', "52(h'c00002')"],
+    ['d836 44c000022a', "54(h'c000022a')"],
+    ['d834 50' + '00'.repeat(16), `52(h'${'00'.repeat(16)}')`],
+    // Prefixes in the truncated form of RFC 9164
+    ['d834 82181843c00002', "IP'192.0.2.0/24'"],
+    ['d834 82181840', "IP'0.0.0.0/24'"],
+    ['d834 82182044c0000201', "IP'192.0.2.1/32'"],
+    ['d836 82186343c00002', "IP'c000:200::/99'"],
+    // … and not in it: trailing zero bytes, host bits
+    ['d834 82181844c0000200', "52([24,h'c0000200'])"],
+    ['d834 82181842c000', "52([24,h'c000'])"],
+    ['d834 82004100', "52([0,h'00'])"],
+    ['d834 82181844c0000201', "52([24,h'c0000201'])"],
+    ['d834 820843c00002', "52([8,h'c00002'])"],
+    ['d834 820c42c001', "52([12,h'c001'])"],
+    ['d836 82181844c0000200', "54([24,h'c0000200'])"],
+    // More bytes than an address has
+    ['d834 82181845c000020001', "52([24,h'c000020001'])"],
+    // Prefix lengths out of range
+    ['d834 82182143c00002', "52([33,h'c00002'])"],
+    ['d836 82188143c00002', "54([129,h'c00002'])"],
+    ['d834 821b002000000000000143c00002', "52([9007199254740993,h'c00002'])"],
+    // Encodings IP'…' has no place for
+    ['d834 9f181843c00002ff', "52([_ 24,h'c00002'])"],
+    ['d834 9802181843c00002', "52([_0 24,h'c00002'])"],
+    ['d834 8219001843c00002', "52([24_1,h'c00002'])"],
+    ['d834 8218185803c00002', "52([24,h'c00002'_0])"],
+    // The tag's own width has one
+    ['d90034 82181843c00002', "IP'192.0.2.0/24'_1"],
+  ])('%s → %s', (hex, cdn) => {
+    const bytes = hexBytes(hex);
+    const node = CBOR.fromCBOR(bytes);
+    expect(node).toBeInstanceOf(CborTaggedIpExt);
+    expect(node.toCDN()).toBe(cdn);
+    expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(bytes);
+  });
+
+  test('sweep over prefix lengths, byte lengths and byte values', () => {
+    let seed = 1;
+    const random = (n: number) =>
+      Math.floor(((seed = (seed * 48271) % 2147483647) / 2147483647) * n);
+    const seen = { literal: 0, generic: 0 };
+    for (let i = 0; i < 4000; i++) {
+      const isV4 = i % 2 === 0;
+      const bytes = Uint8Array.from({ length: random(isV4 ? 6 : 18) }, () =>
+        random(3) === 0 ? 0 : (0xff00 >> random(9)) & 0xff
+      );
+      const content =
+        i % 5 === 0
+          ? new CborByteString(bytes)
+          : new CborArray([
+              new CborUint(random(isV4 ? 40 : 140)),
+              new CborByteString(bytes),
+            ]);
+      const cbor = new CborTag(isV4 ? 52 : 54, content).toCBOR();
+      const cdn = CBOR.fromCBOR(cbor).toCDN();
+      seen[cdn.startsWith('IP') ? 'literal' : 'generic']++;
+      expect(toHex(CBOR.fromCDN(cdn).toCBOR()), cdn).toBe(toHex(cbor));
+    }
+    expect(seen.literal).toBeGreaterThan(300);
+    expect(seen.generic).toBeGreaterThan(300);
+  });
+});
+
+describe('ip — untagged notation keeps the content', () => {
+  test("ip'…/prefix'_1 keeps the width of the array", () => {
+    for (const cdn of ["ip'192.0.2.0/24'_1", "ip<<'192.0.2.0/24'>>_1"]) {
+      const out = CBOR.format(cdn, { preserveAppPrefix: true });
+      expect(out).toBe(cdn);
+    }
+    expect(CBOR.format("ip'192.0.2.0/24'_1")).toBe("ip'192.0.2.0/24'_1");
+  });
+
+  test('encodingIndicators applies to a prefix as to an address', () => {
+    const format = (cdn: string, encodingIndicators: 'always' | 'never') =>
+      CBOR.format(cdn, { encodingIndicators });
+    expect(format("ip'192.0.2.0/24'", 'always')).toBe("ip'192.0.2.0/24'_i");
+    expect(format("ip'192.0.2.0/24'_1", 'never')).toBe("ip'192.0.2.0/24'");
+  });
+
+  test('nodes built from other content use the generic notation', () => {
+    const bytes = (...b: number[]) => new Uint8Array(b);
+    expect(new CborIpExt(bytes(1, 2, 3)).toCDN()).toBe("h'010203'");
+    expect(new CborIpPrefixExt(24, bytes(1, 2, 3, 4), true).toCDN()).toBe(
+      "[24,h'01020304']"
+    );
+    expect(new CborIpPrefixExt(33, bytes(1), true).toCDN()).toBe("[33,h'01']");
+    expect(new CborIpPrefixExt(33, bytes(1), false).toCDN()).toBe(
+      "ip'100::/33'"
+    );
+  });
+});
