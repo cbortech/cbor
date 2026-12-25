@@ -26,7 +26,8 @@
  * schema's own structure actually reaches. A position whose own type is a
  * `/`/`//` choice between *differently-shaped* alternatives (e.g. a
  * discriminated union) keeps every alternative **separate** rather than
- * merging their entries into one list — a name used as a plain text key in
+ * merging their entries into one list (as a `Shape`, which doesn't multiply
+ * them out — see `shape.ts`) — a name used as a plain text key in
  * one alternative and as an `&(name: value)` binding in another must not be
  * converted, since which alternative the data actually matches isn't known
  * without validating it (something this module deliberately doesn't
@@ -43,7 +44,7 @@
  * so a name declared *before* the wildcard is exactly as safe as if the
  * wildcard weren't there at all, while one declared *after* it isn't (the
  * wildcard could have already claimed that wire key first) — see
- * `firstOpenIndex()`'s own doc for the full reasoning. Declaration order
+ * `isOpenEntry()`'s own doc for the full reasoning. Declaration order
  * alone isn't the whole rule, though: the validator only lets an entry
  * claim a key whose *value* also matches that entry's type, passing it on
  * otherwise. Annotation, which has the decoded data, applies exactly that
@@ -103,8 +104,24 @@ import { getPreludeRules } from './prelude';
 import {
   itemMatchesType,
   plainTextSpelling,
+  typesOfBody,
   type ValidateOptions,
 } from './validator';
+import {
+  GroupShapes,
+  alwaysBefore,
+  anyOf,
+  membersBefore,
+  membersByIndex,
+  membersOf,
+  someMember,
+  type Shape,
+} from './shape';
+
+/** A group entry with a member key of its own. */
+type KeyedEntry = Extract<CddlGroupEntry, { kind: 'entry' }> & {
+  readonly memberKey: CddlMemberKey;
+};
 
 /**
  * The CDDL type governing one position in a JS value tree — opaque outside
@@ -113,16 +130,16 @@ import {
  */
 export interface ERefScope {
   /**
-   * Every distinct alternative shape this position's type could resolve
-   * to — one array per `/`/`//` choice alternative (including every
-   * `/=`/`//=` extension of the rule), each holding *that* alternative's
-   * own complete group entries. Kept separate, not merged into one flat
-   * list, so `scopeNameToValue()` can tell "this name means the same thing
-   * in every alternative that mentions it, and isn't plain text in any of
-   * them" (safe) apart from "different alternatives disagree about it"
-   * (unsafe) — see the module doc.
+   * Every alternative this position's type could resolve to — one per
+   * `/`/`//` choice alternative (including every `/=`/`//=` extension of
+   * the rule), each being *that* alternative's own complete group entries.
+   * Kept separate, not merged into one flat list, so `scopeNameToValue()`
+   * can tell "this name means the same thing in every alternative that
+   * mentions it, and isn't plain text in any of them" (safe) apart from
+   * "different alternatives disagree about it" (unsafe) — see the module
+   * doc.
    */
-  readonly alternatives: readonly (readonly CddlGroupEntry[])[];
+  readonly shape: Shape<KeyedEntry>;
 }
 
 /**
@@ -138,18 +155,14 @@ export function resolveRootScope(
 ): ERefScope | undefined {
   const name = ruleName ?? schema.root?.name;
   if (!name) return undefined;
-  const resolved = resolveRuleMapEntries(schema, name, new Set());
-  return resolved.kind === 'resolved'
-    ? { alternatives: resolved.alternatives }
-    : undefined;
+  return mapScopeOfType(schema, ruleRefType(name));
 }
 
 /**
  * The CDDL type governing an *array* position — the counterpart of
  * `ERefScope` for a value that is a `CborArray`/JS array rather than a
- * map/object. One positional element-type list per array alternative this
- * position's type could resolve to (kept separate, the same way
- * `ERefScope.alternatives` is). Only produced for arrays whose every entry
+ * map/object. Each alternative in it is one positional list of element types
+ * (kept separate, the same way `ERefScope.shape` does). Only produced for arrays whose every entry
  * is exactly one element (no `?`/`*`/`+`), so element *i* of an array of
  * length *n* is governed by entry *i* of every alternative of length *n* —
  * no matching against the data required. An alternative of a different
@@ -157,7 +170,7 @@ export function resolveRootScope(
  * (`resolveElementPosition()`).
  */
 export interface ERefArrayScope {
-  readonly elementTypes: readonly (readonly CddlType[])[];
+  readonly shape: Shape<CddlType>;
 }
 
 /**
@@ -185,14 +198,7 @@ export function resolveRootPosition(
 ): ERefPosition {
   const name = ruleName ?? schema.root?.name;
   if (!name) return NO_POSITION;
-  const array = resolveRuleArrayTypes(schema, name, new Set());
-  return {
-    map: resolveRootScope(schema, ruleName),
-    array:
-      array.kind === 'resolved'
-        ? { elementTypes: array.alternatives }
-        : undefined,
-  };
+  return positionOfType(schema, ruleRefType(name));
 }
 
 /**
@@ -226,12 +232,29 @@ export function resolveElementPosition(
   index: number,
   length: number
 ): ERefPosition {
-  const types = arrayScope.elementTypes
-    .filter((alt) => alt.length === length)
-    .map((alt) => alt[index]!);
-  if (types.length === 0) return NO_POSITION;
-  return positionOfType(schema, mergeTypes(types));
+  const types = elementTypes(arrayScope.shape, length)?.[index];
+  return types ? positionOfType(schema, mergeTypes([...types])) : NO_POSITION;
 }
+
+/**
+ * `membersByIndex()` of an array shape, remembered (also that there is none): it
+ * is asked for once per element of the same array.
+ */
+function elementTypes(
+  shape: Shape<CddlType>,
+  length: number
+): readonly ReadonlySet<CddlType>[] | undefined {
+  let byLength = elementTypesOf.get(shape);
+  if (!byLength) elementTypesOf.set(shape, (byLength = new Map()));
+  if (!byLength.has(length))
+    byLength.set(length, membersByIndex(shape, length));
+  return byLength.get(length);
+}
+
+const elementTypesOf = new WeakMap<
+  Shape<CddlType>,
+  Map<number, readonly ReadonlySet<CddlType>[] | undefined>
+>();
 
 /**
  * The e-ref name a member key gives the integer key `keyValue` it
@@ -291,48 +314,46 @@ export function arrayScopeOfType(
   schema: CddlSchema,
   type: CddlType
 ): ERefArrayScope | undefined {
-  const resolved = resolveArrayTypes(schema, type, new Set());
-  return resolved.kind === 'resolved'
-    ? { elementTypes: resolved.alternatives }
-    : undefined;
+  const { arrays, arrayShapes } = resolutionsOf(schema);
+  const groups = arrays.of(type);
+  const shape = groups && arrayShapes.ofAny(groups);
+  return shape && { shape };
 }
 
 /**
- * The array alternatives in `arrayScope` a decoded array's `items`
- * actually satisfy — same length, and every element matching its own
- * entry's type. An element whose check runs out of budget keeps its
- * alternative (including an extra alternative only ever makes annotation
- * more conservative, never wrong).
+ * For each of a decoded array's `items`, the types governing it in the
+ * alternatives of `arrayScopes` that all `items` actually satisfy — same
+ * length, and every element matching its own entry's type. An element whose
+ * check runs out of budget keeps its alternative (including an extra
+ * alternative only ever makes annotation more conservative, never wrong).
  */
-export function matchingArrayAlternatives(
+export function matchingElementTypes(
   schema: CddlSchema,
-  arrayScope: ERefArrayScope,
+  arrayScopes: readonly ERefArrayScope[],
   items: readonly CborItem[],
   options?: ValidateOptions
-): ERefArrayScope {
-  return {
-    elementTypes: arrayScope.elementTypes.filter(
-      (alt) =>
-        alt.length === items.length &&
-        alt.every(
-          (type, i) =>
-            itemMatchesType(schema, items[i]!, type, options) !== false
-        )
-    ),
-  };
+): readonly (readonly CddlType[])[] {
+  const none = items.map(() => []);
+  if (arrayScopes.length === 0) return none;
+  const shape = anyOf(arrayScopes.map((scope) => scope.shape));
+  // Only match elements against types that can be at their place at all.
+  const possible = elementTypes(shape, items.length);
+  if (!possible) return none;
+  const matching = membersByIndex(
+    shape,
+    items.length,
+    (type, i) =>
+      possible[i]!.has(type) &&
+      itemMatchesType(schema, items[i]!, type, options) !== false
+  );
+  return matching?.map((types) => [...types]) ?? none;
 }
 
 /** The position governed by `type` — a map scope, array scope, or both. */
 function positionOfType(schema: CddlSchema, type: CddlType): ERefPosition {
-  const map = resolveMapEntries(schema, type, new Set());
-  const array = resolveArrayTypes(schema, type, new Set());
   return {
-    map:
-      map.kind === 'resolved' ? { alternatives: map.alternatives } : undefined,
-    array:
-      array.kind === 'resolved'
-        ? { elementTypes: array.alternatives }
-        : undefined,
+    map: mapScopeOfType(schema, type),
+    array: arrayScopeOfType(schema, type),
   };
 }
 
@@ -347,40 +368,14 @@ function positionOfType(schema: CddlSchema, type: CddlType): ERefPosition {
  */
 export function typeAlternatives(
   schema: CddlSchema,
-  type: CddlType,
-  seen: ReadonlySet<string> = new Set()
-): CddlType1[] | undefined {
-  const result: CddlType1[] = [];
-  for (const t1 of type.alternatives) {
-    const t2 = t1.target;
-    if (t1.op || (t2.kind !== 'paren' && t2.kind !== 'ref')) {
-      result.push(t1);
-      continue;
-    }
-    if (t2.kind === 'paren') {
-      const inner = typeAlternatives(schema, t2.type, seen);
-      if (!inner) return undefined;
-      result.push(...inner);
-      continue;
-    }
-    if (t2.genericArgs?.length) return undefined;
-    if (seen.has(t2.name)) continue;
-    const defs = ruleDefinitions(schema, t2.name);
-    if (!defs) return undefined;
-    const nextSeen = new Set(seen);
-    nextSeen.add(t2.name);
-    for (const def of defs) {
-      if (!isTypeRule(def) || def.body.kind !== 'entry') return undefined;
-      const inner = typeAlternatives(schema, def.body.value, nextSeen);
-      if (!inner) return undefined;
-      result.push(...inner);
-    }
-  }
-  return result;
+  type: CddlType
+): readonly CddlType1[] | undefined {
+  return resolutionsOf(schema).alternatives.of(type);
 }
 
 /** One `CddlType` whose alternatives are all of `types`' own, combined. */
 export function mergeTypes(types: readonly CddlType[]): CddlType {
+  if (types.length === 1) return types[0]!;
   return {
     kind: 'type',
     start: types[0]!.start,
@@ -431,66 +426,38 @@ export function scopeNameToValue(
   scope: ERefScope,
   respectDeclarationOrder = true
 ): ReadonlyMap<string, bigint> {
-  const ruleConstantValues = getERefTables(schema).ruleConstantValues;
-  const values = new Map<string, Set<bigint>>();
-  const plainTextNames = new Set<string>();
-  const addValue = (name: string, value: bigint): void => {
-    let vals = values.get(name);
-    if (!vals) {
-      vals = new Set();
-      values.set(name, vals);
-    }
-    vals.add(value);
-  };
+  // Asked for once per key of the same map
+  const { namesInOrder, namesInAnyOrder } = resolutionsOf(schema);
+  const known = respectDeclarationOrder ? namesInOrder : namesInAnyOrder;
+  let names = known.get(scope.shape);
+  if (!names) {
+    names = namesOfShape(schema, scope.shape, respectDeclarationOrder);
+    known.set(scope.shape, names);
+  }
+  return names;
+}
 
-  // Each *open* alternative's own bindings declared before its wildcard. The
-  // data might match any alternative; an open one only resolves a wire key
-  // to `name` if it binds `name` itself ahead of its own wildcard (which
-  // would otherwise claim that key first, meaning something else) — so a
-  // name must appear in every open alternative's list to be safe. A closed
-  // alternative that doesn't mention the name can't hold that key at all,
-  // so it stays silent, as before.
-  const openAltBindings: Map<string, Set<bigint>>[] = [];
-  const openness = alternativeOpenness(schema, scope);
-  for (let altIndex = 0; altIndex < scope.alternatives.length; altIndex++) {
-    const alt = scope.alternatives[altIndex]!;
-    const openIndex = respectDeclarationOrder
-      ? firstOpenIndex(schema, alt)
-      : openness[altIndex]
-        ? 0
-        : alt.length;
-    const bindings = new Map<string, Set<bigint>>();
-    if (openIndex < alt.length) openAltBindings.push(bindings);
-    const bind = (name: string, value: bigint): void => {
-      addValue(name, value);
-      let vals = bindings.get(name);
-      if (!vals) bindings.set(name, (vals = new Set()));
+/** `scopeNameToValue()`. */
+function namesOfShape(
+  schema: CddlSchema,
+  shape: Shape<KeyedEntry>,
+  respectDeclarationOrder: boolean
+): ReadonlyMap<string, bigint> {
+  const isOpen = (entry: KeyedEntry): boolean => isOpenEntry(schema, entry);
+  const anyOpen = someMember(shape, isOpen);
+  if (anyOpen && !respectDeclarationOrder) return new Map();
+
+  const values = new Map<string, Set<bigint>>();
+  for (const entry of membersBefore(shape, isOpen))
+    for (const [name, value] of boundNames(schema, entry)) {
+      let vals = values.get(name);
+      if (!vals) values.set(name, (vals = new Set()));
       vals.add(value);
-    };
-    for (let i = 0; i < alt.length; i++) {
-      const entry = alt[i]!;
-      if (entry.kind !== 'entry' || !entry.memberKey) continue;
-      const mk = entry.memberKey;
-      const plain = plainTextSpelling(mk);
-      if (plain !== undefined) plainTextNames.add(plain);
-      if (mk.kind !== 'type1') continue;
-      // kind === 'type1'. An entry at or after the first open/wildcard
-      // entry in its own alternative might never actually be reached by a
-      // given wire key — see firstOpenIndex()'s own doc — so, unlike an
-      // entry before it (guaranteed closed: not `op`-qualified, and either
-      // a fully-literal enum group or a resolvable constant-rule
-      // reference), it's skipped here entirely, the same way an open entry
-      // itself already is.
-      if (i >= openIndex) continue;
-      const t2 = mk.key.target;
-      if (t2.kind === 'enum' && t2.group.kind === 'group') {
-        for (const [name, value] of literalEnumBindings(t2.group))
-          bind(name, value);
-      } else if (t2.kind === 'ref' && !t2.genericArgs?.length) {
-        const value = ruleConstantValues.get(t2.name);
-        if (value !== undefined) bind(t2.name, value);
-      }
     }
+  const plainTextNames = new Set<string>();
+  for (const entry of membersOf(shape)) {
+    const plain = plainTextSpelling(entry.memberKey);
+    if (plain !== undefined) plainTextNames.add(plain);
   }
 
   const result = new Map<string, bigint>();
@@ -498,80 +465,72 @@ export function scopeNameToValue(
     if (vals.size !== 1) continue; // conflicting values across alternatives
     if (plainTextNames.has(name)) continue; // plain text in some alternative
     const value = vals.values().next().value!;
-    if (!openAltBindings.every((b) => b.get(name)?.has(value))) continue;
+    // The data might match any alternative; an open one only resolves a wire
+    // key to `name` if it binds `name` itself ahead of its own wildcard
+    // (which would otherwise claim that key first, meaning something else).
+    // A closed alternative that doesn't mention the name can't hold that key
+    // at all, so it stays silent.
+    const binds = (entry: KeyedEntry): boolean =>
+      boundNames(schema, entry).some(([n, v]) => n === name && v === value);
+    if (anyOpen && !alwaysBefore(shape, isOpen, binds)) continue;
     result.set(name, value);
   }
   return result;
 }
 
-/**
- * Whether each of `scope`'s own alternatives, in order, has an open member
- * key *anywhere* in it (`firstOpenIndex()` returns less than its own
- * length) — regardless of *where* in that alternative's own declared order
- * it falls. Used to tell whether some *other* alternative could match the
- * data instead of the one a name/entry was actually found in — see
- * `scopeNameToValue()`/`matchingValueType()`'s own use of this for why that
- * matters even when the open entry is nowhere near the name in question.
- */
-function alternativeOpenness(
+/** The names `entry`'s member key gives integer keys, with their values. */
+function boundNames(
   schema: CddlSchema,
-  scope: ERefScope
-): readonly boolean[] {
-  return scope.alternatives.map(
-    (alt) => firstOpenIndex(schema, alt) < alt.length
-  );
+  entry: KeyedEntry
+): readonly (readonly [string, bigint])[] {
+  const mk = entry.memberKey;
+  if (mk.kind !== 'type1') return [];
+  const t2 = mk.key.target;
+  if (t2.kind === 'enum' && t2.group.kind === 'group')
+    return literalEnumBindings(t2.group);
+  if (t2.kind === 'ref' && !t2.genericArgs?.length) {
+    const value = getERefTables(schema).ruleConstantValues.get(t2.name);
+    if (value !== undefined) return [[t2.name, value]];
+  }
+  return [];
 }
 
 /**
- * The index of the first member key within `alt` (one alternative's own,
- * already-flattened entry list) whose own shape isn't fully pinned down to
- * either a literal text/bareword key or a specific `&(name:
- * value)`/constant-rule binding — e.g. a wildcard `* tstr => any` catch-all,
- * or a key qualified by a range/control operator — or `alt.length` when
- * every entry is fully pinned down (no such entry at all).
+ * Whether the member key of `entry` isn't fully pinned down to either a
+ * literal text/bareword key or a specific `&(name: value)`/constant-rule
+ * binding — e.g. a wildcard `* tstr => any` catch-all, or a key qualified by
+ * a range/control operator. An alternative with such an entry is *open*.
  *
  * CDDL map-group matching in this library (`cddl/validator.ts`'s own
- * `mapSeq`) assigns each wire key to a group entry *greedily, in
- * declaration order*: an entry earlier in `alt` always gets first claim on
- * any wire key it can match, before a later, more permissive entry (a
- * wildcard, say) ever gets a chance at it — this is a documented, deliberate
- * heuristic (`mapSeq`'s own doc: "put wildcard members last"), not
- * backtracked. So an entry *before* this index is safe to resolve exactly
- * as written: no wire key it could match was ever at risk of being consumed
- * by something less specific first. An entry *at or after* this index,
- * though, might never actually be reached — the wire key it names could
- * just as well have already been claimed by the open entry instead, the
- * same "wrong alternative" risk `scopeNameToValue()`'s own doc describes
- * for a `/`-choice, just within one alternative's own declared order rather
- * than across separate ones — so it's excluded the same way an
- * unrecognized/open construct always is throughout this module.
+ * `exploreMap`) assigns each wire key to a group entry *greedily, in
+ * declaration order*: an earlier entry of an alternative always gets first
+ * claim on any wire key it can match, before a later, more permissive entry
+ * (a wildcard, say) ever gets a chance at it — this is a documented,
+ * deliberate heuristic ("put wildcard members last"), not backtracked. So
+ * an entry *before* the first open one is safe to resolve exactly as
+ * written: no wire key it could match was ever at risk of being consumed by
+ * something less specific first. An entry *after* it, though, might never
+ * actually be reached — the wire key it names could just as well have
+ * already been claimed by the open entry instead, the same "wrong
+ * alternative" risk `scopeNameToValue()`'s own doc describes for a
+ * `/`-choice, just within one alternative's own declared order rather than
+ * across separate ones — so it's excluded the same way an unrecognized/open
+ * construct always is throughout this module.
  */
-function firstOpenIndex(
-  schema: CddlSchema,
-  alt: readonly CddlGroupEntry[]
-): number {
-  const ruleConstantValues = getERefTables(schema).ruleConstantValues;
-  for (let i = 0; i < alt.length; i++) {
-    const entry = alt[i]!;
-    if (entry.kind !== 'entry' || !entry.memberKey) continue;
-    const mk = entry.memberKey;
-    if (mk.kind === 'bareword' || mk.kind === 'value') continue;
-    // kind === 'type1'
-    if (mk.key.op) return i;
-    const t2 = mk.key.target;
-    if (t2.kind === 'enum' && t2.group.kind === 'group') {
-      if (enumGroupIsFullyLiteral(t2.group)) continue;
-      return i; // e.g. `&(raw: tstr)`: not a closed set of literal values
-    }
-    if (
-      t2.kind === 'ref' &&
-      !t2.genericArgs?.length &&
-      ruleConstantValues.has(t2.name)
-    )
-      continue;
-    return i; // e.g. `* tstr => any`, a generic ref, or another shape
-  }
-  return alt.length;
+function isOpenEntry(schema: CddlSchema, entry: KeyedEntry): boolean {
+  const mk = entry.memberKey;
+  if (mk.kind === 'bareword' || mk.kind === 'value') return false;
+  if (mk.key.op) return true;
+  const t2 = mk.key.target;
+  // e.g. `&(raw: tstr)`: not a closed set of literal values
+  if (t2.kind === 'enum' && t2.group.kind === 'group')
+    return !enumGroupIsFullyLiteral(t2.group);
+  // Anything else (`* tstr => any`, a generic ref, …) is open
+  return !(
+    t2.kind === 'ref' &&
+    !t2.genericArgs?.length &&
+    getERefTables(schema).ruleConstantValues.has(t2.name)
+  );
 }
 
 /**
@@ -647,10 +606,10 @@ export function scopeValueToName(
  * nested scope's own alternatives (kept separate from each other the same
  * way `scope`'s own were — see the module doc); `undefined` when nothing
  * matches `identifier` at all, when what matches doesn't resolve to a map
- * type anywhere, or when an open/wildcard member key (`firstOpenIndex()`)
+ * type anywhere, or when an open/wildcard member key (`isOpenEntry()`)
  * at or before the matching entry, *within that same alternative*, could
  * equally claim the same wire key with a shape this resolver can't pin
- * down — see `firstOpenIndex()`'s own doc for exactly when that does and
+ * down — see `isOpenEntry()`'s own doc for exactly when that does and
  * doesn't apply. The object being converted might just as well belong to
  * that open entry instead of whichever named one matched literally, so
  * descending as if it definitely doesn't would risk exactly the same
@@ -674,11 +633,7 @@ export function resolveNestedScope(
     identifier,
     respectDeclarationOrder
   );
-  if (!merged) return undefined;
-  const resolved = resolveMapEntries(schema, merged, new Set());
-  return resolved.kind === 'resolved'
-    ? { alternatives: resolved.alternatives }
-    : undefined;
+  return merged && mapScopeOfType(schema, merged);
 }
 
 /**
@@ -690,9 +645,9 @@ export function resolveNestedScope(
  * name resolution entirely (see `resolveNestedScope()`'s own doc) — one
  * combined `CddlType` representing every alternative's own value type for
  * this position. Within one alternative, only an entry *before* that
- * alternative's own `firstOpenIndex()` is matched — a later entry (at or
- * after an open/wildcard one) might never actually be reached for a given
- * wire key (see `firstOpenIndex()`'s own doc), so it's excluded the same
+ * alternative's own first open/wildcard one is matched — a later entry might
+ * never actually be reached for a given wire key (see `isOpenEntry()`'s own
+ * doc), so it's excluded the same
  * way an unrecognized construct always is. `undefined` when nothing
  * matches `identifier` at all this way. Shared by `resolveNestedScope()`
  * (resolved further into a nested map type) and `resolveValueEnumName()`
@@ -712,39 +667,32 @@ function matchingValueType(
       : scopeNameToValue(schema, scope, respectDeclarationOrder).get(
           identifier
         );
-  const valueTypes: CddlType[] = [];
-  const openness = alternativeOpenness(schema, scope);
-  for (let altIndex = 0; altIndex < scope.alternatives.length; altIndex++) {
-    const alt = scope.alternatives[altIndex]!;
-    const openIndex = respectDeclarationOrder
-      ? firstOpenIndex(schema, alt)
-      : openness[altIndex]
-        ? 0
-        : alt.length;
-    let matched = false;
-    for (let i = 0; i < openIndex; i++) {
-      const entry = alt[i]!;
-      if (entry.kind !== 'entry' || !entry.memberKey) continue;
-      if (memberKeyMatches(schema, entry.memberKey, key, targetValue)) {
-        valueTypes.push(entry.value);
-        matched = true;
-      }
-    }
-    // An open alternative that doesn't claim this key ahead of its own
-    // wildcard could hand it to the wildcard instead — a value of some
-    // other, unknown shape — so nothing can be said about it at all (the
-    // same rule `scopeNameToValue()` applies to names). A closed one that
-    // doesn't mention the key can't be what the data matched.
-    if (!matched && openIndex < alt.length) return undefined;
-  }
-  return valueTypes.length === 0 ? undefined : mergeTypes(valueTypes);
+  const { shape } = scope;
+  const isOpen = (entry: KeyedEntry): boolean => isOpenEntry(schema, entry);
+  const matches = (entry: KeyedEntry): boolean =>
+    memberKeyMatches(schema, entry.memberKey, key, targetValue);
+  // An open alternative that doesn't claim this key ahead of its own
+  // wildcard could hand it to the wildcard instead — a value of some other,
+  // unknown shape — so nothing can be said about it at all (the same rule
+  // `scopeNameToValue()` applies to names). A closed one that doesn't
+  // mention the key can't be what the data matched.
+  if (
+    respectDeclarationOrder
+      ? !alwaysBefore(shape, isOpen, matches)
+      : someMember(shape, isOpen)
+  )
+    return undefined;
+  const entries = [...membersBefore(shape, isOpen)].filter(matches);
+  return entries.length === 0
+    ? undefined
+    : mergeTypes(entries.map((entry) => entry.value));
 }
 
 /**
  * The name safely labeling `value` when it's the value of `identifier`'s
  * own entry within `scope` — resolving that entry's own value type
  * (`matchingValueType()`, the same position-aware matching
- * `resolveNestedScope()` uses) via `resolveEnumNames()`. Symmetric with
+ * `resolveNestedScope()` uses) via `enumNamesOf()`. Symmetric with
  * `resolveNestedScope()`, but for a value whose *type* is (or resolves to)
  * a closed `&(name: value)` choice of named integer constants — e.g.
  * `? &(gp_enc_alg: -4) => &(AES-CCM-16-64-128: 10, …)` — rather than a
@@ -752,7 +700,7 @@ function matchingValueType(
  * own value when it has no name of its own at all (see
  * `resolveNestedScope()`'s own doc). `undefined` when no matching entry's
  * value type names `value` this way, when any matching entry's value type
- * can't be confidently resolved (see `resolveEnumNames()`'s own doc), or
+ * can't be confidently resolved (see `enumNamesOf()`'s own doc), or
  * when `scope` has an open/wildcard member key. Always uses the relaxed,
  * declaration-order-aware matching (see `scopeNameToValue()`'s own doc) —
  * every caller is on the annotation side, resolving an already-decoded
@@ -770,7 +718,7 @@ export function resolveValueEnumName(
 
 /**
  * The name `type` — a value's own type, e.g. the merged types of the members that consumed it —
- * safely gives integer `value`: resolved via `resolveEnumNames()`, so any
+ * safely gives integer `value`: resolved via `enumNamesOf()`, so any
  * choice accepting the same integer under no name blocks it.
  */
 export function enumNameOfType(
@@ -778,10 +726,7 @@ export function enumNameOfType(
   type: CddlType,
   value: bigint
 ): string | undefined {
-  const resolved = resolveEnumNames(schema, type, new Set());
-  if (resolved.kind !== 'resolved') return undefined;
-  const name = resolved.names.get(value);
-  return typeof name === 'string' ? name : undefined;
+  return resolutionsOf(schema).enumNames.of(type)?.get(value) ?? undefined;
 }
 
 /**
@@ -875,7 +820,7 @@ function literalEnumBinding(
  * reference, …) doesn't actually pin the key down to a closed set of
  * literal values the way `&(name: value)` normally does — effectively an
  * open/wildcard key, the same class of risk a `* tstr => any` catch-all is
- * — see `firstOpenIndex()`'s own use of this.
+ * — see `isOpenEntry()`'s own use of this.
  */
 function enumGroupIsFullyLiteral(group: CddlGroup): boolean {
   let total = 0;
@@ -883,225 +828,257 @@ function enumGroupIsFullyLiteral(group: CddlGroup): boolean {
   return literalEnumBindings(group).length === total;
 }
 
-/**
- * The outcome of trying to resolve one CDDL type expression to its own map
- * entries: `'resolved'` when it names definite map alternatives; `'none'`
- * when it definitely does **not** describe a map (a literal value, an
- * array, …) and so safely contributes nothing to a merge; `'open'` when it
- * might *still* describe a map despite not resolving to one here — `any`
- * (including the bare `#` token and an unshadowed reference to the CDDL
- * prelude's own `any = #`), and `~unwrap`/tagged types, which this
- * simplified resolver doesn't look inside (see the module doc's Scope
- * note). The distinction matters only when merging several alternatives
- * (`resolveMapEntries`): silently treating `'open'` the same as `'none'`
- * would let a name from some *other*, resolvable alternative through even
- * though this alternative could equally apply to the value being
- * converted — see `resolveMapEntries`'s own use of this.
- */
-type MapResolution =
-  | { readonly kind: 'resolved'; readonly alternatives: CddlGroupEntry[][] }
-  | { readonly kind: 'open' }
-  | { readonly kind: 'none' };
+/** What stands for a group: a literal one, or a rule body of one entry. */
+type GroupNode = CddlGroup | CddlGroupEntry;
 
-const NO_MAP: MapResolution = { kind: 'none' };
-const OPEN_MAP: MapResolution = { kind: 'open' };
+function groupOfRule({ body }: CddlRule): GroupNode {
+  return body.kind === 'entry-group' ? body.group : body;
+}
 
-/**
- * `name`'s own map-type alternatives — every `=`/`/=`/`//=` definition of
- * that name, each contributing one or more alternatives of its own (a
- * plain-type definition is resolved recursively via `resolveMapEntries`,
- * which may itself have several `/` alternatives; a group-shaped
- * definition, from a `//=` group-choice extension, contributes each of its
- * own `//` choices as a separate alternative; a single bare group entry —
- * `rule //= foo: 1` — contributes one alternative containing just that
- * entry). `'none'` when the name isn't defined at all, only cycles back to
- * itself, or none of its definitions resolve to a map type at all. `'open'`
- * for the CDDL prelude's own `any` (see `MapResolution`'s own doc) or a
- * bare reference to a name only ever defined generically (`box<T> = …`
- * referenced as plain `box`, missing its own type argument) — this
- * resolver doesn't attempt generics (see the module doc's Scope note), so
- * such a reference's actual shape is unknown, not ruled out.
- */
-function resolveRuleMapEntries(
-  schema: CddlSchema,
-  name: string,
-  seen: ReadonlySet<string>
-): MapResolution {
-  if (seen.has(name)) return NO_MAP;
-  const defs = schema.ast.filter((r) => r.name === name && !r.generics?.length);
-  if (defs.length === 0) {
-    if (name === 'any') return OPEN_MAP;
-    const onlyGeneric = schema.ast.some(
-      (r) => r.name === name && r.generics?.length
+function choicesOf(group: GroupNode): readonly (readonly CddlGroupEntry[])[] {
+  return group.kind === 'group' ? group.choices : [[group]];
+}
+
+/** What is known about types, each only worked out once. */
+class PerType<T> {
+  private readonly known = new WeakMap<CddlType, { readonly result: T }>();
+  constructor(private readonly compute: (type: CddlType) => T) {}
+
+  of(type: CddlType): T {
+    let known = this.known.get(type);
+    if (!known) this.known.set(type, (known = { result: this.compute(type) }));
+    return known.result;
+  }
+}
+
+type ShapeNames = WeakMap<Shape<KeyedEntry>, ReadonlyMap<string, bigint>>;
+
+/** What has been worked out about one schema. */
+class Resolutions {
+  readonly alternatives: PerType<readonly CddlType1[] | undefined>;
+  readonly maps: PerType<readonly GroupNode[] | undefined>;
+  readonly arrays: PerType<readonly GroupNode[] | undefined>;
+  readonly enumNames: PerType<ReadonlyMap<bigint, string | null> | undefined>;
+  readonly mapShapes: GroupShapes<GroupNode, CddlGroupEntry, KeyedEntry>;
+  readonly arrayShapes: GroupShapes<GroupNode, CddlGroupEntry, CddlType>;
+  /** `scopeNameToValue()`, with and without regard to declaration order. */
+  readonly namesInOrder: ShapeNames = new WeakMap();
+  readonly namesInAnyOrder: ShapeNames = new WeakMap();
+
+  constructor(schema: CddlSchema) {
+    this.alternatives = new PerType((type) => plainAlternatives(schema, type));
+    this.maps = new PerType((type) => mapGroupsOf(schema, type));
+    this.arrays = new PerType((type) => arrayGroupsOf(schema, type));
+    this.enumNames = new PerType((type) => enumNamesOf(schema, type));
+    this.mapShapes = new GroupShapes(choicesOf, (entry) =>
+      mapEntryPart(schema, entry)
     );
-    return onlyGeneric ? OPEN_MAP : NO_MAP;
+    this.arrayShapes = new GroupShapes(choicesOf, (entry) =>
+      arrayEntryPart(schema, entry)
+    );
   }
-  const nextSeen = new Set(seen);
-  nextSeen.add(name);
-  const alternatives: CddlGroupEntry[][] = [];
-  for (const def of defs) {
-    if (def.body.kind === 'entry' && !def.body.occur && !def.body.memberKey) {
-      const resolved = resolveMapEntries(schema, def.body.value, nextSeen);
-      if (resolved.kind === 'open') return OPEN_MAP;
-      if (resolved.kind === 'resolved')
-        alternatives.push(...resolved.alternatives);
-    } else if (def.body.kind === 'entry-group') {
-      for (const choice of def.body.group.choices) {
-        const flat = flattenAlternative(schema, choice, nextSeen);
-        if (flat.kind === 'open') return OPEN_MAP;
-        alternatives.push(...flat.alternatives);
-      }
-    } else {
-      const flat = flattenAlternative(schema, [def.body], nextSeen);
-      if (flat.kind === 'open') return OPEN_MAP;
-      alternatives.push(...flat.alternatives);
-    }
-  }
-  return alternatives.length > 0 ? { kind: 'resolved', alternatives } : NO_MAP;
 }
 
-function resolveMapEntries(
-  schema: CddlSchema,
-  type: CddlType,
-  seen: ReadonlySet<string>
-): MapResolution {
-  const alternatives: CddlGroupEntry[][] = [];
-  for (const t1 of type.alternatives) {
-    if (t1.op) return OPEN_MAP; // range/control operator: shape unknown, not ruled out
-    const resolved = resolveMapEntriesType2(schema, t1.target, seen);
-    if (resolved.kind === 'open') return OPEN_MAP;
-    if (resolved.kind === 'resolved')
-      alternatives.push(...resolved.alternatives);
-  }
-  return alternatives.length > 0 ? { kind: 'resolved', alternatives } : NO_MAP;
-}
+const resolutions = new WeakMap<CddlSchema, Resolutions>();
 
-function resolveMapEntriesType2(
-  schema: CddlSchema,
-  t2: CddlType2,
-  seen: ReadonlySet<string>
-): MapResolution {
-  switch (t2.kind) {
-    case 'map': {
-      // Flatten each choice, splicing in any bare group reference or
-      // inline parenthesized group it contains — see flattenAlternative()'s
-      // own doc for why this can't just take t2.group.choices as-is.
-      const alternatives: CddlGroupEntry[][] = [];
-      for (const choice of t2.group.choices) {
-        const flat = flattenAlternative(schema, choice, seen);
-        if (flat.kind === 'open') return OPEN_MAP;
-        alternatives.push(...flat.alternatives);
-      }
-      return { kind: 'resolved', alternatives };
-    }
-    case 'paren':
-      return resolveMapEntries(schema, t2.type, seen);
-    case 'ref':
-      // A generic instantiation (`box<T>`) isn't resolved by this
-      // simplified resolver (see the module doc's Scope note) — but unlike
-      // a name that simply isn't defined, `box`'s own definition might
-      // still be a map (e.g. `box<T> = { * tstr => T }`), so this can't be
-      // ruled out the way an unresolvable reference otherwise safely is.
-      if (t2.genericArgs?.length) return OPEN_MAP;
-      return resolveRuleMapEntries(schema, t2.name, seen);
-    case 'any':
-      return OPEN_MAP;
-    case 'unwrap':
-    case 'tagged':
-      // Wraps further content this simplified resolver doesn't look inside
-      // — see the module doc's Scope note — so, unlike a type we're sure
-      // can never be a map, this can't be ruled out either.
-      return OPEN_MAP;
-    case 'major':
-      // `#5[...]` denotes any item of major type 5 — a map, unconstrained —
-      // so, like `any`, it can't be ruled out; every other major number
-      // (array, text/byte string, integers, tag, simple/float) never is one.
-      return t2.major === 5 ? OPEN_MAP : NO_MAP;
-    case 'enum':
-      // `&(group)` used as a bare *type* (not at a member-key position) is
-      // a choice over the group's own entries' *value* types — e.g.
-      // `&(raw: { * tstr => any })` reduces to that one entry's map type.
-      // This resolver doesn't attempt to look inside and resolve those
-      // value types individually (see the module doc's Scope note), so —
-      // unlike a `value`/`array`, which can never be a map regardless of
-      // what's inside them — this can't be ruled out either.
-      return OPEN_MAP;
-    default:
-      // value/array: never (resolved as) a map type.
-      return NO_MAP;
-  }
+function resolutionsOf(schema: CddlSchema): Resolutions {
+  let r = resolutions.get(schema);
+  if (!r) resolutions.set(schema, (r = new Resolutions(schema)));
+  return r;
 }
 
 /**
- * Expand one alternative's own entries into every fully-flattened shape
- * implied by any bare group reference (`{ name }`) or inline parenthesized
- * group entry (`{ (a: 1 // b: 2) }`) it contains, recursively — CDDL group
- * inclusion splices the referenced group's own entries in at that point
- * (see `CddlEntryValue`'s own doc: "grpent … also covers bare group
- * references"), and — for a `//`-choice, whether from a named rule's own
- * `//=` extensions or an inline group — each choice becomes its own fully
- * expanded alternative here, the same way any other `/`/`//` choice does
- * (see the module doc). Without this, a spliced-in entry (e.g. a plain
- * bareword key the referenced group names) would silently vanish from
- * every consumer that only recognizes an entry with its own `memberKey` —
- * exactly the same "silently drop what we can't immediately classify"
- * mistake `any`/wildcard handling elsewhere in this module guards against.
+ * What the alternatives of `types` come down to, in order, with parentheses
+ * and references to type rules expanded in place: every `type1` that is
+ * neither of those (or is controlled, and so kept whole), and every
+ * group-shaped rule definition referenced, which is one `typesOfRule()` has no
+ * answer for. `undefined` when a reference can't be expanded: a generic one,
+ * or one `definitionsOf()` has no answer for.
  *
- * `'open'` when any such reference can't be confidently resolved this way
- * (an unresolvable name, a generic, `any`, a controlled type, …) — the
- * whole alternative (and therefore the whole merge it's part of) must then
- * be treated as unsafe, not silently missing just the one entry.
+ * A choice is the same however often something is among it, so each rule is
+ * only expanded once. That takes care of reference cycles, too. And it is a
+ * loop because references can go on for longer than the call stack could
+ * take.
  */
-function flattenAlternative(
-  schema: CddlSchema,
-  entries: readonly CddlGroupEntry[],
-  seen: ReadonlySet<string>
-): { kind: 'resolved'; alternatives: CddlGroupEntry[][] } | { kind: 'open' } {
-  let results: CddlGroupEntry[][] = [[]];
-  for (const entry of entries) {
-    if (entry.kind === 'entry' && entry.memberKey) {
-      results = results.map((r) => [...r, entry]);
+function expandTypes(
+  types: readonly CddlType[],
+  definitionsOf: (name: string) => readonly CddlRule[] | undefined,
+  typesOfRule: (rule: CddlRule) => readonly CddlType[] | undefined
+): readonly (CddlType1 | CddlRule)[] | undefined {
+  const found = new Set<CddlType1 | CddlRule>();
+  const expanded = new Set<string>();
+  // What is left to expand, the next one last
+  const left: (CddlType1 | CddlRule)[] = [];
+  const add = (nodes: readonly (CddlType1 | CddlRule)[]): void => {
+    for (let i = nodes.length - 1; i >= 0; i--) left.push(nodes[i]!);
+  };
+  add(types.flatMap((type) => type.alternatives));
+  for (let node = left.pop(); node; node = left.pop()) {
+    if (node.kind === 'rule') {
+      const types = typesOfRule(node);
+      if (types) add(types.flatMap((type) => type.alternatives));
+      else found.add(node);
       continue;
     }
-    let subChoices: CddlGroupEntry[][];
-    if (entry.kind === 'entry-group') {
-      subChoices = entry.group.choices;
+    const t2 = node.target;
+    if (node.op || (t2.kind !== 'paren' && t2.kind !== 'ref')) {
+      found.add(node);
+    } else if (t2.kind === 'paren') {
+      add(t2.type.alternatives);
     } else {
-      const resolved = resolveMapEntries(schema, entry.value, seen);
-      if (resolved.kind !== 'resolved') return { kind: 'open' };
-      subChoices = resolved.alternatives;
+      const definitions = t2.genericArgs?.length
+        ? undefined
+        : definitionsOf(t2.name);
+      if (!definitions) return undefined;
+      if (expanded.has(t2.name)) continue;
+      expanded.add(t2.name);
+      add(definitions);
     }
-    const expanded: CddlGroupEntry[][] = [];
-    for (const choice of subChoices) {
-      const flat = flattenAlternative(schema, choice, seen);
-      if (flat.kind === 'open') return { kind: 'open' };
-      expanded.push(...flat.alternatives);
-    }
-    const next: CddlGroupEntry[][] = [];
-    for (const r of results)
-      for (const sub of expanded) next.push([...r, ...sub]);
-    results = next;
   }
-  return { kind: 'resolved', alternatives: results };
+  return [...found];
+}
+
+/** `typeAlternatives()`. */
+function plainAlternatives(
+  schema: CddlSchema,
+  type: CddlType
+): readonly CddlType1[] | undefined {
+  const nodes = expandTypes(
+    [type],
+    (name) => ruleDefinitions(schema, name),
+    typeOfRule
+  );
+  return nodes?.every((node) => node.kind === 'type1') ? nodes : undefined;
 }
 
 /**
- * The outcome of resolving one CDDL type expression to its own fixed-shape
- * array alternatives — `'resolved'` with one positional element-type list
- * per alternative; `'none'` when it definitely isn't an array (a map, a
- * literal value, a scalar prelude type, …); `'open'` when it might still be
- * one whose element positions can't be pinned down (`any`, `#4`, an array
- * entry with an occurrence indicator, a generic, a controlled/tagged/
- * unwrapped type, …). Same three-way contract as `MapResolution`: an open
- * alternative poisons the whole merge rather than being silently skipped.
+ * The definitions of `name` that may make it a map: none when it isn't
+ * defined at all, or is one of the CDDL prelude's names (which are no maps).
+ * `undefined` for the prelude's own `any`, which *might* be a map, or for a
+ * name only ever defined generically (`box<T> = …` referenced as plain
+ * `box`, missing its own type argument) — generics aren't attempted here
+ * (see the module doc's Scope note), so what such a reference stands for is
+ * unknown, not ruled out.
  */
-type ArrayResolution =
-  | { readonly kind: 'resolved'; readonly alternatives: CddlType[][] }
-  | { readonly kind: 'open' }
-  | { readonly kind: 'none' };
+function mapDefinitions(
+  schema: CddlSchema,
+  name: string
+): readonly CddlRule[] | undefined {
+  const named = schema.rules.get(name) ?? [];
+  const definitions = named.filter((r) => !r.generics?.length);
+  return definitions.length === 0 && (name === 'any' || named.length > 0)
+    ? undefined
+    : definitions;
+}
 
-const NO_ARRAY: ArrayResolution = { kind: 'none' };
-const OPEN_ARRAY: ArrayResolution = { kind: 'open' };
+/**
+ * The groups of all the maps `type` can be: those of its map types, and the
+ * group-shaped rules it references (from a `//=` group-choice extension,
+ * say). None when it definitely does **not** describe a map (a literal
+ * value, an array, …) and so safely contributes nothing to a merge;
+ * `undefined` (*open*) when it might *still* describe a map this can't see —
+ * `any` (including the bare `#` token and an unshadowed reference to the
+ * CDDL prelude's own `any = #`), and `~unwrap`/tagged types, which aren't
+ * looked inside (see the module doc's Scope note). The distinction matters
+ * when merging several alternatives: silently treating an open one like one
+ * that is no map would let a name from some *other*, resolvable alternative
+ * through even though this alternative could equally apply to the value
+ * being converted.
+ */
+function mapGroupsOf(
+  schema: CddlSchema,
+  type: CddlType
+): readonly GroupNode[] | undefined {
+  const nodes = expandTypes(
+    [type],
+    (name) => mapDefinitions(schema, name),
+    // `x = ({ … } / y)` is a group, too, going by its syntax
+    ({ body }) => typesOfBody(body)
+  );
+  if (!nodes) return undefined;
+  const groups: GroupNode[] = [];
+  for (const node of nodes) {
+    if (node.kind === 'rule') {
+      groups.push(groupOfRule(node));
+      continue;
+    }
+    // range/control operator: shape unknown, not ruled out
+    if (node.op) return undefined;
+    const t2 = node.target;
+    switch (t2.kind) {
+      case 'map':
+        groups.push(t2.group);
+        break;
+      case 'any':
+        return undefined;
+      case 'unwrap':
+      case 'tagged':
+        // Wraps further content this doesn't look inside — see the module
+        // doc's Scope note — so, unlike a type we're sure can never be a
+        // map, this can't be ruled out either.
+        return undefined;
+      case 'major':
+        // `#5[...]` denotes any item of major type 5 — a map, unconstrained
+        // — so, like `any`, it can't be ruled out; every other major number
+        // (array, text/byte string, integers, tag, simple/float) never is
+        // one.
+        if (t2.major === 5) return undefined;
+        break;
+      case 'enum':
+        // `&(group)` used as a bare *type* (not at a member-key position) is
+        // a choice over the group's own entries' *value* types — e.g.
+        // `&(raw: { * tstr => any })` reduces to that one entry's map type.
+        // This doesn't attempt to look inside and resolve those value types
+        // individually (see the module doc's Scope note), so — unlike a
+        // `value`/`array`, which can never be a map regardless of what's
+        // inside them — this can't be ruled out either.
+        return undefined;
+      // value/array: never a map
+    }
+  }
+  return groups;
+}
+
+/** The map alternatives of `type`; `undefined` if there are none or it is open. */
+function mapScopeOfType(
+  schema: CddlSchema,
+  type: CddlType
+): ERefScope | undefined {
+  const { maps, mapShapes } = resolutionsOf(schema);
+  const groups = maps.of(type);
+  const shape = groups && mapShapes.ofAny(groups);
+  return shape && { shape };
+}
+
+/**
+ * What an entry of a map group contributes to it (see `GroupShapes`): itself,
+ * if it has a member key; for any bare group reference (`{ name }`) or
+ * inline parenthesized group entry (`{ (a: 1 // b: 2) }`), the entries it
+ * stands for — CDDL group inclusion splices the referenced group's own
+ * entries in at that point (see `CddlEntryValue`'s own doc: "grpent … also
+ * covers bare group references"), and — for a `//`-choice, whether from a
+ * named rule's own `//=` extensions or an inline group — each choice is an
+ * alternative of its own, the same way any other `/`/`//` choice is (see the
+ * module doc). Without this, a spliced-in entry (e.g. a plain bareword key
+ * the referenced group names) would silently vanish from every consumer that
+ * only recognizes an entry with its own `memberKey` — exactly the same
+ * "silently drop what we can't immediately classify" mistake `any`/wildcard
+ * handling elsewhere in this module guards against.
+ *
+ * `undefined` (open) when any such reference can't be confidently resolved
+ * this way (an unresolvable name, a generic, `any`, a controlled type, a
+ * group that includes itself, …) — everything it is part of must then be
+ * treated as unsafe, not silently missing just the one entry.
+ */
+function mapEntryPart(
+  schema: CddlSchema,
+  entry: CddlGroupEntry
+): { member: KeyedEntry } | { groups: readonly GroupNode[] } | undefined {
+  if (entry.kind === 'entry-group') return { groups: [entry.group] };
+  if (entry.memberKey) return { member: entry as KeyedEntry };
+  const groups = resolutionsOf(schema).maps.of(entry.value);
+  return groups && { groups };
+}
 
 /**
  * `name`'s own definitions (user rules first, else the prelude's) —
@@ -1111,153 +1088,82 @@ function ruleDefinitions(
   schema: CddlSchema,
   name: string
 ): readonly CddlRule[] | undefined {
-  let defs: readonly CddlRule[] = schema.ast.filter((r) => r.name === name);
-  if (defs.length === 0) {
-    const preludeRule = getPreludeRules().get(name);
-    defs = preludeRule ? [preludeRule] : [];
-  }
-  if (defs.length === 0 || defs.some((r) => r.generics?.length))
-    return undefined;
-  return defs;
+  const preludeRule = getPreludeRules().get(name);
+  const defs = schema.rules.get(name) ?? (preludeRule && [preludeRule]);
+  return defs?.some((r) => r.generics?.length) ? undefined : defs;
 }
 
 /** Whether `def`'s body is a plain type rather than a group. */
 function isTypeRule(def: CddlRule): boolean {
-  return def.body.kind === 'entry' && !def.body.occur && !def.body.memberKey;
+  return typeOfRule(def) !== undefined;
 }
 
-function resolveRuleArrayTypes(
-  schema: CddlSchema,
-  name: string,
-  seen: ReadonlySet<string>
-): ArrayResolution {
-  if (seen.has(name)) return NO_ARRAY;
-  const defs = ruleDefinitions(schema, name);
-  if (!defs) return OPEN_ARRAY;
-  const nextSeen = new Set(seen);
-  nextSeen.add(name);
-  const alternatives: CddlType[][] = [];
-  for (const def of defs) {
-    // A group-shaped rule referenced as a type isn't something this
-    // resolver attempts.
-    if (!isTypeRule(def) || def.body.kind !== 'entry') return OPEN_ARRAY;
-    const resolved = resolveArrayTypes(schema, def.body.value, nextSeen);
-    if (resolved.kind === 'open') return OPEN_ARRAY;
-    if (resolved.kind === 'resolved')
-      alternatives.push(...resolved.alternatives);
-  }
-  return alternatives.length > 0
-    ? { kind: 'resolved', alternatives }
-    : NO_ARRAY;
-}
-
-function resolveArrayTypes(
-  schema: CddlSchema,
-  type: CddlType,
-  seen: ReadonlySet<string>
-): ArrayResolution {
-  const alternatives: CddlType[][] = [];
-  for (const t1 of type.alternatives) {
-    if (t1.op) return OPEN_ARRAY;
-    const resolved = resolveArrayTypesType2(schema, t1.target, seen);
-    if (resolved.kind === 'open') return OPEN_ARRAY;
-    if (resolved.kind === 'resolved')
-      alternatives.push(...resolved.alternatives);
-  }
-  return alternatives.length > 0
-    ? { kind: 'resolved', alternatives }
-    : NO_ARRAY;
-}
-
-function resolveArrayTypesType2(
-  schema: CddlSchema,
-  t2: CddlType2,
-  seen: ReadonlySet<string>
-): ArrayResolution {
-  switch (t2.kind) {
-    case 'array': {
-      const alternatives: CddlType[][] = [];
-      for (const choice of t2.group.choices) {
-        const flat = flattenArrayElements(schema, choice, seen);
-        if (!flat) return OPEN_ARRAY;
-        alternatives.push(...flat);
-      }
-      return { kind: 'resolved', alternatives };
-    }
-    case 'paren':
-      return resolveArrayTypes(schema, t2.type, seen);
-    case 'ref':
-      if (t2.genericArgs?.length) return OPEN_ARRAY;
-      return resolveRuleArrayTypes(schema, t2.name, seen);
-    case 'major':
-      return t2.major === 4 ? OPEN_ARRAY : NO_ARRAY;
-    case 'map':
-    case 'value':
-      return NO_ARRAY;
-    default:
-      // any/unwrap/tagged/enum: might still be an array, shape unknown.
-      return OPEN_ARRAY;
-  }
+/** The type that is `def`'s body, if it is one rather than a group. */
+function typeOfRule({ body }: CddlRule): readonly CddlType[] | undefined {
+  return body.kind === 'entry' && !body.occur && !body.memberKey
+    ? [body.value]
+    : undefined;
 }
 
 /**
- * One array alternative's entries, as every fully-expanded positional list
- * of element types — splicing in inline `( … )` groups and bare group
- * references (`[Headers, payload]` with `Headers = (protected: …, …)`), one
- * expanded list per `//` choice they contain. `undefined` when any entry
- * carries an occurrence indicator (element positions would then depend on
- * the data), uses a `type1 =>` member key, or references a group this
- * resolver can't expand.
+ * The groups of all the arrays `type` can be: none when it definitely isn't
+ * an array (a map, a literal value, a scalar prelude type, …); `undefined`
+ * (*open*) when it might still be one this can't see (`any`, `#4`, a
+ * generic, a controlled/tagged/unwrapped type, a group-shaped rule
+ * referenced as a type, …). Same three-way contract as `mapGroupsOf()`: an
+ * open alternative poisons the whole merge rather than being silently
+ * skipped.
  */
-function flattenArrayElements(
+function arrayGroupsOf(
   schema: CddlSchema,
-  entries: readonly CddlGroupEntry[],
-  seen: ReadonlySet<string>
-): CddlType[][] | undefined {
-  let results: CddlType[][] = [[]];
-  for (const entry of entries) {
-    if (entry.occur) return undefined;
-    let expanded: CddlType[][];
-    if (entry.kind === 'entry-group') {
-      expanded = [];
-      for (const choice of entry.group.choices) {
-        const flat = flattenArrayElements(schema, choice, seen);
-        if (!flat) return undefined;
-        expanded.push(...flat);
-      }
-    } else if (entry.memberKey) {
-      // `label: type` in an array just names the element.
-      if (entry.memberKey.kind === 'type1') return undefined;
-      expanded = [[entry.value]];
-    } else {
-      const groupName = groupReferenceName(schema, entry.value);
-      if (groupName === null) return undefined;
-      if (groupName === undefined) {
-        expanded = [[entry.value]];
-      } else {
-        if (seen.has(groupName)) return undefined;
-        const nextSeen = new Set(seen);
-        nextSeen.add(groupName);
-        expanded = [];
-        for (const def of ruleDefinitions(schema, groupName)!) {
-          const choices =
-            def.body.kind === 'entry-group'
-              ? def.body.group.choices
-              : [[def.body]];
-          for (const choice of choices) {
-            const flat = flattenArrayElements(schema, choice, nextSeen);
-            if (!flat) return undefined;
-            expanded.push(...flat);
-          }
-        }
-      }
+  type: CddlType
+): readonly GroupNode[] | undefined {
+  const groups: GroupNode[] = [];
+  const nodes = resolutionsOf(schema).alternatives.of(type);
+  if (!nodes) return undefined;
+  for (const { op, target: t2 } of nodes) {
+    if (op) return undefined;
+    switch (t2.kind) {
+      case 'array':
+        groups.push(t2.group);
+        break;
+      case 'major':
+        if (t2.major === 4) return undefined;
+        break;
+      case 'map':
+      case 'value':
+        break;
+      default:
+        // any/unwrap/tagged/enum: might still be an array, shape unknown.
+        return undefined;
     }
-    const next: CddlType[][] = [];
-    for (const r of results)
-      for (const sub of expanded) next.push([...r, ...sub]);
-    results = next;
   }
-  return results;
+  return groups;
+}
+
+/**
+ * What an entry of an array group contributes to it (see `GroupShapes`): the
+ * type of one element, or — for an inline `( … )` group or a bare group
+ * reference (`[Headers, payload]` with `Headers = (protected: …, …)`) — the
+ * elements it stands for. `undefined` when it carries an occurrence
+ * indicator (element positions would then depend on the data), uses a
+ * `type1 =>` member key, or references a group this can't expand.
+ */
+function arrayEntryPart(
+  schema: CddlSchema,
+  entry: CddlGroupEntry
+): { member: CddlType } | { groups: readonly GroupNode[] } | undefined {
+  if (entry.occur) return undefined;
+  if (entry.kind === 'entry-group') return { groups: [entry.group] };
+  // `label: type` in an array just names the element.
+  if (entry.memberKey)
+    return entry.memberKey.kind === 'type1'
+      ? undefined
+      : { member: entry.value };
+  const groupName = groupReferenceName(schema, entry.value);
+  if (groupName === undefined) return { member: entry.value };
+  if (groupName === null) return undefined;
+  return { groups: ruleDefinitions(schema, groupName)!.map(groupOfRule) };
 }
 
 /**
@@ -1277,7 +1183,7 @@ function groupReferenceName(
   const name = t1.target.name;
   if (
     t1.target.genericArgs?.length ||
-    schema.ast.some((r) => r.name === name && r.generics?.length)
+    schema.rules.get(name)?.some((r) => r.generics?.length)
   )
     return null; // could be a generic group: element count unknown
   const defs = ruleDefinitions(schema, name);
@@ -1288,202 +1194,110 @@ function groupReferenceName(
 }
 
 /**
- * The outcome of trying to resolve one CDDL type expression to the closed
- * set of named integer constants it could represent — `'resolved'` when it
- * names at least one such value (via an `&(name: value)` literal enum used
- * as a bare *type*, not at a member-key position); `'none'` when it
- * definitely never names *any* value this way, and never even structurally
- * holds a bare integer at all (a map, array, or a prelude type like
- * `bool`/`tstr`, none of which a decoded `CborUint`/`CborNint` could ever
- * be an instance of); `'open'` when some alternative *could* still explain
- * the same integer under no name at all — `any`, a prelude integer type
+ * The closed set of named integer constants `type` could represent: the name
+ * of each value named by an `&(name: value)` literal enum used as a bare
+ * *type*, not at a member-key position. `null` for a value that has no name
+ * after all: two *different* names claim it, or some alternative accepts it
+ * under no name (an unnamed integer literal). That doesn't cast doubt on any
+ * *other*, unrelated value this same type also names unambiguously, since
+ * (unlike a member-key merge) the value being labeled is already known, not
+ * being guessed at.
+ *
+ * A type that never even structurally holds a bare integer (a map, array, or
+ * a prelude type like `bool`/`tstr`, none of which a decoded
+ * `CborUint`/`CborNint` could ever be an instance of) names nothing.
+ * `undefined` (*open*), on the other hand, when some alternative *could*
+ * explain any integer under no name at all — `any`, a prelude integer type
  * (`uint`/`nint`/`int`/`number`/`integer`/…), an unconstrained `#0`/`#1`
  * major-type constraint, a range or other controlled type (including one
  * inside the `&(...)` group itself, e.g. `reserved: 0..10`), a generic
- * instantiation, `~unwrap`/tagged content this simplified resolver doesn't
- * look inside, … (an unnamed integer *literal* instead cancels only a name
- * for that same value — see `UNNAMED`)
- * — labeling the value would then be misleading (it might just be an
+ * instantiation, `~unwrap`/tagged content this doesn't look inside, … —
+ * labeling the value would then be misleading (it might just be an
  * ordinary, unrelated integer here, the same concern `annotateERefKeys()`'s
  * own doc raises for a value that merely *coincides* with some unrelated
- * name elsewhere), so it can't be ruled out the way a type we're sure never
- * even holds a bare integer safely is — see `resolveEnumNames()`'s own use
- * of this.
+ * name elsewhere).
  */
-type EnumResolution =
-  | { readonly kind: 'resolved'; readonly names: ReadonlyMap<bigint, EnumName> }
-  | { readonly kind: 'open' }
-  | { readonly kind: 'none' };
-
-const NO_ENUM_NAMES: EnumResolution = { kind: 'none' };
-const OPEN_ENUM_NAMES: EnumResolution = { kind: 'open' };
-
-/**
- * Merge `names` into `into`, in place, moving a value to `conflicting`
- * (and dropping it from `into`) the instant two *different* names both
- * claim it — narrower than `resolveMapEntries()`'s own "one open
- * alternative poisons everything" approach: a naming conflict for one
- * specific value doesn't cast doubt on any *other*, unrelated value this
- * same type also names unambiguously, since (unlike a member-key merge)
- * the value being labeled is already known, not being guessed at.
- */
-function mergeEnumNames(
-  into: Map<bigint, EnumName>,
-  conflicting: Set<bigint>,
-  names: ReadonlyMap<bigint, EnumName>
-): void {
-  for (const [value, name] of names) {
-    const existing = into.get(value);
-    if (existing !== undefined && existing !== name) {
-      conflicting.add(value);
-      continue;
-    }
-    into.set(value, name);
-  }
-}
-
-/**
- * `type`'s own closed set of named integer constants — every `/`
- * alternative's own contribution (`resolveEnumNamesType2()`) merged
- * together via `mergeEnumNames()`. A controlled alternative (`t1.op`)
- * forces the *whole* type `'open'` (see `EnumResolution`'s own doc for why
- * a naming conflict and a genuinely unresolvable alternative are handled
- * differently).
- */
-function resolveEnumNames(
+function enumNamesOf(
   schema: CddlSchema,
-  type: CddlType,
-  seen: ReadonlySet<string>
-): EnumResolution {
-  const names = new Map<bigint, EnumName>();
-  const conflicting = new Set<bigint>();
-  for (const t1 of type.alternatives) {
-    if (t1.op) return OPEN_ENUM_NAMES;
-    const resolved = resolveEnumNamesType2(schema, t1.target, seen);
-    if (resolved.kind === 'open') return OPEN_ENUM_NAMES;
-    if (resolved.kind === 'resolved')
-      mergeEnumNames(names, conflicting, resolved.names);
-  }
-  for (const value of conflicting) names.delete(value);
-  return names.size > 0 ? { kind: 'resolved', names } : NO_ENUM_NAMES;
-}
-
-function resolveEnumNamesType2(
-  schema: CddlSchema,
-  t2: CddlType2,
-  seen: ReadonlySet<string>
-): EnumResolution {
-  switch (t2.kind) {
-    case 'enum': {
-      // `&groupname<genericarg>` (a reference, not a literal group): this
-      // resolver doesn't attempt group-reference resolution here.
-      if (t2.group.kind !== 'group') return OPEN_ENUM_NAMES;
-      // Every entry is one choice of the enum's own value set. A
-      // `name: <int literal>` entry names its value; any other entry (a
-      // range like `reserved: 0..10`, a `uint`-typed one, an unnamed
-      // literal, …) is resolved as a type in its own right, so one that
-      // could accept the same integer under no name poisons the result
-      // exactly as a sibling `/` alternative would.
-      const names = new Map<bigint, EnumName>();
-      const conflicting = new Set<bigint>();
-      for (const choice of t2.group.choices) {
-        for (const entry of choice) {
-          if (entry.kind !== 'entry') return OPEN_ENUM_NAMES;
-          const binding = literalEnumBinding(entry);
-          if (binding) {
-            const [name, value] = binding;
-            mergeEnumNames(names, conflicting, new Map([[value, name]]));
-            continue;
+  type: CddlType
+): ReadonlyMap<bigint, string | null> | undefined {
+  const names = new Map<bigint, string | null>();
+  const add = (value: bigint, name: string | null): void => {
+    const existing = names.get(value);
+    names.set(value, existing === undefined || existing === name ? name : null);
+  };
+  // The types of `&(...)` entries that aren't a plain `name: value`
+  const left: CddlType[] = [type];
+  const visited = new Set<CddlType1>();
+  while (left.length > 0) {
+    // A name with no user definition falls back to the prelude's own (user
+    // rules shadow it), resolved the same way as any other rule: `uint =
+    // #0`, `int = uint / nint`, `number`, `integer`, `any = #`, … all come
+    // out open (they accept a bare integer under no name), while
+    // `bool`/`tstr`/`float`/… name nothing (they never hold one). A name
+    // defined nowhere at all is open too — its shape is unknown, not ruled
+    // out.
+    const nodes = expandTypes(
+      left.splice(0),
+      (name) => ruleDefinitions(schema, name),
+      typeOfRule
+    );
+    if (!nodes) return undefined;
+    for (const node of nodes) {
+      // an unusual rule-body shape: not attempted
+      if (node.kind === 'rule' || node.op) return undefined;
+      if (visited.has(node)) continue;
+      visited.add(node);
+      const t2 = node.target;
+      switch (t2.kind) {
+        case 'enum':
+          // `&groupname<genericarg>` (a reference, not a literal group):
+          // group-reference resolution isn't attempted here.
+          if (t2.group.kind !== 'group') return undefined;
+          // Every entry is one choice of the enum's own value set. A
+          // `name: <int literal>` entry names its value; any other entry (a
+          // range like `reserved: 0..10`, a `uint`-typed one, an unnamed
+          // literal, …) is resolved as a type in its own right, so one that
+          // could accept the same integer under no name poisons the result
+          // exactly as a sibling `/` alternative would.
+          for (const entry of t2.group.choices.flat()) {
+            if (entry.kind !== 'entry') return undefined;
+            const binding = literalEnumBinding(entry);
+            if (binding) add(binding[1], binding[0]);
+            else left.push(entry.value);
           }
-          const resolved = resolveEnumNames(schema, entry.value, seen);
-          if (resolved.kind === 'open') return OPEN_ENUM_NAMES;
-          if (resolved.kind === 'resolved')
-            mergeEnumNames(names, conflicting, resolved.names);
+          break;
+        case 'any':
+        case 'unwrap':
+        case 'tagged':
+          // `any` (the bare `#` token) structurally accepts *any* value
+          // under no name; `unwrap`/tagged wrap further content this
+          // doesn't look inside (see the module doc's Scope note) — none of
+          // these can be ruled out the way a type we're sure never even
+          // structurally holds an integer safely is.
+          return undefined;
+        case 'major':
+          // `#0[...]`/`#1[...]` denote any item of major type 0/1 — an
+          // unsigned/negative integer, unconstrained, the same "could be any
+          // integer under no name" risk as `any` itself; every other major
+          // number (bytes/text/array/map/tag/simple) can never even
+          // structurally be the bare integer being named.
+          if (t2.major === 0 || t2.major === 1) return undefined;
+          break;
+        case 'value': {
+          // An integer literal accepts exactly that one integer, under no
+          // name. Any other literal (text/bytes/float) never matches a bare
+          // integer at all.
+          const v = literalIntOfType2(t2);
+          if (v !== undefined) add(v, null);
+          break;
         }
+        // map/array: never structurally the bare integer being named
       }
-      for (const value of conflicting) names.delete(value);
-      return names.size > 0 ? { kind: 'resolved', names } : NO_ENUM_NAMES;
     }
-    case 'paren':
-      return resolveEnumNames(schema, t2.type, seen);
-    case 'ref': {
-      // A generic instantiation isn't resolved by this simplified resolver
-      // (see the module doc's Scope note), so it might still accept this
-      // integer under no name — open. A name with no user definition falls
-      // back to the prelude's own (user rules shadow it), resolved the same
-      // way as any other rule: `uint = #0`, `int = uint / nint`, `number`,
-      // `integer`, `any = #`, … all come out open (they accept a bare
-      // integer under no name), while `bool`/`tstr`/`float`/… come out none
-      // (they never hold one). A name defined nowhere at all is open too —
-      // its shape is unknown, not ruled out.
-      if (t2.genericArgs?.length) return OPEN_ENUM_NAMES;
-      if (seen.has(t2.name)) return NO_ENUM_NAMES;
-      let defs = schema.ast.filter((r) => r.name === t2.name);
-      if (defs.length === 0) {
-        const preludeRule = getPreludeRules().get(t2.name);
-        defs = preludeRule ? [preludeRule] : [];
-      }
-      if (defs.length === 0 || defs.some((r) => r.generics?.length))
-        return OPEN_ENUM_NAMES;
-      const nextSeen = new Set(seen);
-      nextSeen.add(t2.name);
-      const names = new Map<bigint, EnumName>();
-      const conflicting = new Set<bigint>();
-      for (const def of defs) {
-        if (def.body.kind !== 'entry' || def.body.occur || def.body.memberKey)
-          return OPEN_ENUM_NAMES; // an unusual rule-body shape: not attempted
-        const resolved = resolveEnumNames(schema, def.body.value, nextSeen);
-        if (resolved.kind === 'open') return OPEN_ENUM_NAMES;
-        if (resolved.kind === 'resolved')
-          mergeEnumNames(names, conflicting, resolved.names);
-      }
-      for (const value of conflicting) names.delete(value);
-      return names.size > 0 ? { kind: 'resolved', names } : NO_ENUM_NAMES;
-    }
-    case 'any':
-    case 'unwrap':
-    case 'tagged':
-      // `any` (the bare `#` token) structurally accepts *any* value under
-      // no name, the same risk as an unshadowed `ref` to it above;
-      // `unwrap`/tagged wrap further content this simplified resolver
-      // doesn't look inside (see the module doc's Scope note) — none of
-      // these can be ruled out the way a type we're sure never even
-      // structurally holds an integer safely is.
-      return OPEN_ENUM_NAMES;
-    case 'major':
-      // `#0[...]`/`#1[...]` denote any item of major type 0/1 — an
-      // unsigned/negative integer, unconstrained, the same "could be any
-      // integer under no name" risk as `any` itself; every other major
-      // number (bytes/text/array/map/tag/simple) can never even
-      // structurally be the bare integer this resolver is trying to name.
-      return t2.major === 0 || t2.major === 1 ? OPEN_ENUM_NAMES : NO_ENUM_NAMES;
-    case 'value': {
-      // An integer literal accepts exactly that one integer, under no name
-      // — recorded as UNNAMED so it conflicts with (and so cancels) any
-      // name another choice gives the same value, while leaving every other
-      // value alone. Any other literal (text/bytes/float) never matches a
-      // bare integer at all.
-      const v = literalIntOfType2(t2);
-      return v === undefined
-        ? NO_ENUM_NAMES
-        : { kind: 'resolved', names: new Map([[v, UNNAMED]]) };
-    }
-    default:
-      // map/array: never structurally the bare integer being named.
-      return NO_ENUM_NAMES;
   }
+  return names;
 }
-
-/**
- * Placeholder "name" for an integer some choice accepts without naming it
- * (see `resolveEnumNamesType2()`'s `value` case) — never a real label;
- * `resolveValueEnumName()` treats it as no name at all. A `Symbol`, not a
- * string, so it can never collide with a genuine name — including the
- * empty string, which `&("": 1)` legitimately binds.
- */
-const UNNAMED: unique symbol = Symbol('unnamed');
-
-type EnumName = string | typeof UNNAMED;
 
 function literalIntOfType2(
   t2: Extract<CddlType2, { kind: 'value' }>
