@@ -44,6 +44,7 @@ import {
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
+  escapeAppString,
 } from '../cdn/serialize-utils';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -137,9 +138,9 @@ function isUserinfoAllowed(c: string): boolean {
   return isUnreserved(c) || isSubDelim(c) || c === ':';
 }
 
-// registered name label: unreserved | sub-delims
-function isRegNameAllowed(c: string): boolean {
-  return isUnreserved(c) || isSubDelim(c);
+// registered name label: unreserved | sub-delims — but NOT "." (label separator)
+function isLabelAllowed(c: string): boolean {
+  return (isUnreserved(c) || isSubDelim(c)) && c !== '.';
 }
 
 // ─── Authority conversion ──────────────────────────────────────────────────────
@@ -158,7 +159,7 @@ function parseAuthorityStr(authStr: string): CborArray {
   let str = authStr;
 
   // Strip userinfo (everything up to the last '@')
-  const atIdx = str.indexOf('@');
+  const atIdx = str.lastIndexOf('@');
   if (atIdx >= 0) {
     items.push(CborSimple.FALSE);
     items.push(new CborTextString(pctDecode(str.slice(0, atIdx))));
@@ -197,8 +198,8 @@ function parseAuthorityStr(authStr: string): CborArray {
       items.push(new CborByteString(parseIPv4(hostStr)));
     } else {
       // Registered name: split by '.' into lowercase labels
-      for (const label of hostStr.toLowerCase().split('.')) {
-        items.push(new CborTextString(label));
+      for (const label of hostStr.split('.')) {
+        items.push(new CborTextString(pctDecode(label).toLowerCase()));
       }
     }
   }
@@ -247,16 +248,12 @@ function criAuthorityToUri(auth: CborArray): string {
     } else {
       throw new Error(`cri: unexpected host-ip byte length: ${length}`);
     }
-    // Optional zone-id (text string immediately after the IP bytes)
-    if (idx < items.length && items[idx] instanceof CborTextString) {
-      result += `%25${encodePct((items[idx++] as CborTextString).value, isRegNameAllowed)}`;
-    }
   } else {
     // Registered name: consecutive text strings up to the optional uint port
     const labels: string[] = [];
     while (idx < items.length && items[idx] instanceof CborTextString) {
       labels.push(
-        encodePct((items[idx++] as CborTextString).value, isRegNameAllowed)
+        encodePct((items[idx++] as CborTextString).value, isLabelAllowed)
       );
     }
     result += labels.join('.');
@@ -504,7 +501,16 @@ function _criPathSegs(pathArr: CborArray): string[] {
 }
 
 /**
+ * The largest discard count to spell out. Each level takes a `../`, so a few
+ * bytes of CBOR could otherwise ask for gigabytes of text.
+ */
+const MAX_DISCARD = 127n;
+
+/**
  * Convert CRI array items → URI string.
+ *
+ * Doesn't notice everything a URI has no place for (extra items, IPv6 zone
+ * ids, …) — `criText()` does, by converting the result back.
  *
  * Handles all CRI reference forms:
  *   Absolute:       first element is CborNint or CborTextString (scheme)
@@ -602,6 +608,9 @@ function criItemsToUri(items: readonly CborItem[]): string {
       return _criSuffix(items, idx);
     }
 
+    if (discard > MAX_DISCARD)
+      throw new Error(`cri: discard count ${discard} is too large`);
+
     // discard=1 → same directory (no "../" prefix)
     // discard=N → (N-1) "../" prefixes
     const dotdots = discard === 1n ? '' : '../'.repeat(Number(discard) - 1);
@@ -630,11 +639,59 @@ function criItemsToUri(items: readonly CborItem[]): string {
   throw new Error(`cri: unrecognised first element type in CRI array`);
 }
 
+/** Whether both encode to the same CBOR; `b` comes from `uriToCriItems()`. */
+function sameItem(a: CborItem, b: CborItem): boolean {
+  if (a instanceof CborSimple)
+    return b instanceof CborSimple && a.value === b.value;
+  if (a instanceof CborArray)
+    return (
+      b instanceof CborArray &&
+      a.encodingWidth === undefined &&
+      !a.indefiniteLength &&
+      sameItems(a.items, b.items)
+    );
+  if (a instanceof CborByteString)
+    return (
+      b instanceof CborByteString &&
+      a.encodingWidth === undefined &&
+      a.value.length === b.value.length &&
+      a.value.every((byte, i) => byte === b.value[i])
+    );
+  for (const type of [CborTextString, CborUint, CborNint])
+    if (a instanceof type)
+      return (
+        b instanceof type &&
+        a.encodingWidth === undefined &&
+        a.value === b.value
+      );
+  return false;
+}
+
+function sameItems(a: readonly CborItem[], b: readonly CborItem[]): boolean {
+  return a.length === b.length && a.every((item, i) => sameItem(item, b[i]));
+}
+
+/**
+ * The quoted URI for a CRI array, or `undefined` when no URI converts back to
+ * exactly these items. The array's own encoding width is left to the caller.
+ */
+function criText(array: CborArray): string | undefined {
+  if (array.indefiniteLength) return undefined;
+  try {
+    const uri = criItemsToUri(array.items);
+    return sameItems(array.items, uriToCriItems(uri))
+      ? escapeAppString(uri)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ─── CborItem subclasses ──────────────────────────────────────────────────────
 
 /**
  * Bare CRI array whose toCDN() emits cri'…' notation.
- * Falls back to generic array notation if the content cannot be expressed as a URI.
+ * Falls back to generic array notation if no URI converts back to the content.
  */
 export class CborCriExt extends CborArray {
   override _toCDN(
@@ -660,17 +717,15 @@ export class CborCriExt extends CborArray {
         this.appSeqInnerEnd,
         this.appSeqComments
       );
-    try {
-      return `${PREFIX_CRI}'${criItemsToUri(this.items)}'${eiSuffix}`;
-    } catch {
-      return super._toCDN(options, depth, path);
-    }
+    const text = criText(this);
+    if (text === undefined) return super._toCDN(options, depth, path);
+    return `${PREFIX_CRI}${text}${eiSuffix}`;
   }
 }
 
 /**
  * tag(99, CRI array) whose toCDN() emits CRI'…' notation.
- * Falls back to generic tag notation if the content cannot be expressed as a URI.
+ * Falls back to generic tag notation if no URI converts back to the content.
  */
 export class CborTaggedCriExt extends CborTag {
   constructor(content: CborArray) {
@@ -702,27 +757,25 @@ export class CborTaggedCriExt extends CborTag {
     // its own app-string notation unless `appPrefix` is forced false here.
     if (decision === 'structural')
       return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    try {
-      const inner = this.content as CborArray;
-      // CRI'...'_N only encodes the tag's width. If the inner array uses a
-      // non-canonical count header, fall back to generic tag notation to preserve it.
-      if (inner.encodingWidth !== undefined)
-        return super._toCDN(options, depth, path);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(TAG_CRI)
-      );
-      if (decision === 'adjusted')
-        return adjustAppSeqIndicator(
-          this.appSeqSource!,
-          eiSuffix,
-          options,
-          this.appSeqInnerEnd,
-          this.appSeqComments
-        );
-      return `${PREFIX_CRI_TAGGED}'${criItemsToUri(inner.items)}'${eiSuffix}`;
-    } catch {
+    const inner = this.content as CborArray;
+    // CRI'...'_N only encodes the tag's width. If the inner array uses a
+    // non-canonical count header, fall back to generic tag notation to preserve it.
+    if (inner.encodingWidth !== undefined)
       return super._toCDN(options, depth, path);
-    }
+    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(TAG_CRI)
+    );
+    if (decision === 'adjusted')
+      return adjustAppSeqIndicator(
+        this.appSeqSource!,
+        eiSuffix,
+        options,
+        this.appSeqInnerEnd,
+        this.appSeqComments
+      );
+    const text = criText(inner);
+    if (text === undefined) return super._toCDN(options, depth, path);
+    return `${PREFIX_CRI_TAGGED}${text}${eiSuffix}`;
   }
 }
 
