@@ -688,3 +688,117 @@ describe('validate: tags along the matched path of an array', () => {
     expect(CBOR.decode(item.toCBOR(), options)).toEqual(value);
   });
 });
+
+describe('validate: large maps', () => {
+  const N = 30_000;
+  const map = (n: number, entry: (i: number) => string) =>
+    CBOR.fromCDN(
+      `{${Array.from({ length: n }, (_, i) => entry(i)).join(',')}}`
+    );
+  const ints = map(N, (i) => `${i}: 1`);
+  const mixed = map(N, (i) => (i % 2 ? `"k${i}": 1` : `${i}: "a"`));
+  const tagged = map(N, (i) => `${i}: 1(1)`);
+
+  test.each([
+    ['{* int => int}', ints],
+    ['{* (int => int)}', ints],
+    ['{+ (int => int)}', ints],
+    [`{${N}*${N} (int => int)}`, ints],
+    ['{* g}\ng = (int => int)', ints],
+    ['{* (* (int => int))}', ints],
+    ['{* (int => int // tstr => int)}', ints],
+    ['{* (int => tstr, tstr => int)}', mixed],
+    ['{* (int => #6.1(int))}', tagged],
+  ])('%s', (type, item) => {
+    const schema = CDDL.compile(`a = ${type}`);
+    // maxDepth is about nesting, not about the number of entries
+    expect(schema.validate(item, { maxDepth: 8 })).toEqual({
+      valid: true,
+      errors: [],
+    });
+  });
+
+  test.each([
+    ['choices', (choices: string) => `{* (${choices})}`],
+    ['choices of a nested group', (choices: string) => `{* ((${choices}))}`],
+    [
+      'choices of a generic group',
+      (choices: string) => `{* h<int>}\nh<t> = (g<t>)\ng<t> = (${choices})`,
+    ],
+  ])('many %s left untried take no memory per entry', (_, type) => {
+    const choices = Array.from({ length: 5000 }, (_, i) => `k${i}: int`);
+    const schema = CDDL.compile(
+      `a = ${type(['int => int', ...choices].join(' // '))}`
+    );
+    // 150 million alternatives: run out of time or memory if kept one by one
+    expect(schema.validate(ints).valid).toBe(true);
+  });
+
+  test('an entry that does not match is reported at its position', () => {
+    const item = map(N, (i) => (i === N - 1 ? '"x": 1' : `${i}: 1`));
+    const { valid, errors } = CDDL.compile('a = {* (int => int)}').validate(
+      item
+    );
+    expect(valid).toBe(false);
+    expect(errors[0]!.path).toBe('/x');
+  });
+
+  test('maxSteps still limits the work', () => {
+    const { valid, errors } = CDDL.compile('a = {* (int => int)}').validate(
+      ints,
+      { maxSteps: N }
+    );
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toMatch(/step budget of 30000 exceeded/);
+  });
+
+  test('implicit tags are left off and restored', () => {
+    const options = { cddl: 'a = {* (int => #6.1(int))}', implicitTags: true };
+    const bytes = tagged.toCBOR();
+    const js = CBOR.decode(bytes, options);
+    expect(CBOR.fromJS(js, options).toCBOR()).toEqual(bytes);
+  });
+});
+
+describe('validate: references to one generic group are kept apart', () => {
+  test.each([
+    ['{a: 1, b: "x"}', true],
+    ['{a: "x", b: 1}', false],
+    ['{a: 1, b: 2}', false],
+  ])('in a map: %s', (cdn, valid) => {
+    const schema = CDDL.compile(
+      'r = {g<"a", int>, g<"b", tstr>}\ng<k, v> = (h<k, v>)\nh<k, v> = (k => v)'
+    );
+    const item = CBOR.fromCDN(cdn.replace(/([ab]):/g, '"$1":'));
+    expect(schema.validate(item).valid).toBe(valid);
+  });
+
+  test.each([
+    ['[1, 2, "x", "y"]', true],
+    ['["x", 1]', false],
+    ['[1, 2, 3]', false],
+  ])('in an array: %s', (cdn, valid) => {
+    const schema = CDDL.compile(
+      'r = [+ g<int>, + g<tstr>]\ng<t> = (h<t>)\nh<t> = (t)'
+    );
+    expect(schema.validate(CBOR.fromCDN(cdn)).valid).toBe(valid);
+  });
+});
+
+describe('validate: map entries are given back when a path fails', () => {
+  test.each([
+    // Leaving the optional group out consumes "x", but not "y"
+    ['{? (y: int), x: int}', '{"x": 1, "y": 1}', true],
+    ['{? g, x: int}\ng = (y: int)', '{"x": 1, "y": 1}', true],
+    ['{* (tstr => int), "x" => int}', '{"a": 1, "x": 1}', true],
+    ['{? (y: int), x: int}', '{"x": 1}', true],
+    ['{? (y: int), x: int}', '{"y": 1}', false],
+    // Only one entry besides "a" is allowed
+    ['{? (a: int), tstr => int}', '{"x": 1, "a": 1}', true],
+    ['{? (a: int), tstr => int}', '{"x": 1, "y": 1, "a": 1}', false],
+    ['{? (a: int), ? tstr => int}', '{"x": 1, "y": 1, "a": 1}', false],
+  ])('%s with %s', (type, cdn, valid) => {
+    const schema = CDDL.compile(`a = ${type}`);
+    expect(schema.validate(CBOR.fromCDN(cdn)).valid).toBe(valid);
+  });
+});

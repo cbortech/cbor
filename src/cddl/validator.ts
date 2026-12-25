@@ -146,6 +146,13 @@ class Ctx {
    * overall success it holds the successful path's records only.
    */
   trail: TagRecord[] | undefined;
+  /** Expansions of the entries outside generic rules (see `expandEntry()`). */
+  readonly expanded = new Map<CddlGroupEntry, SeqMatcher>();
+  /** The same for generic rules, by the parameter bindings they are in. */
+  readonly expandedByEnv = new WeakMap<
+    NonNullable<Env>,
+    Map<CddlGroupEntry, SeqMatcher>
+  >();
   /** Inferred tags currently open around each item (see `TagRecord.layer`). */
   readonly inferLayers = new Map<CborItem, number>();
   best: (CddlValidationError & { depth: number; startKey: number }) | undefined;
@@ -1929,7 +1936,22 @@ function resolveUnwrapTagType(
   return undefined;
 }
 
+/**
+ * The matcher for a group entry. It is shared between the occurrences of
+ * the entry: a path through a large map holds on to one for each of them,
+ * which would add up for a group of many choices. In a generic rule the
+ * entry means something else for each reference, but its occurrences within
+ * one reference share their `env` too.
+ */
 function expandEntry(entry: CddlGroupEntry, env: Env, ctx: Ctx): SeqMatcher {
+  let expanded = env ? ctx.expandedByEnv.get(env) : ctx.expanded;
+  if (!expanded) ctx.expandedByEnv.set(env!, (expanded = new Map()));
+  let m = expanded.get(entry);
+  if (!m) expanded.set(entry, (m = expandEntryIn(entry, env, ctx)));
+  return m;
+}
+
+function expandEntryIn(entry: CddlGroupEntry, env: Env, ctx: Ctx): SeqMatcher {
   const occur = occOf(entry);
   if (entry.kind === 'entry-group')
     return {
@@ -2141,30 +2163,14 @@ function matchMapGroup(
   onMatch?: (consumed: readonly (MapMember | false)[]) => void
 ): boolean {
   ctx.checkDepth(depth);
-  const consumed = new Array<MapMember | false>(map.entries.length).fill(false);
   const choices = plainChoices(group, env);
   const run = (): boolean => {
     for (const choice of choices) {
-      consumed.fill(false);
-      if (
-        mapSeq(
-          map,
-          choice.entries,
-          0,
-          consumed,
-          choice.env,
-          path,
-          ctx,
-          depth,
-          () => {
-            if (!mapFullyConsumed(map, consumed, path, ctx, group))
-              return false;
-            onMatch?.(consumed);
-            return true;
-          }
-        )
-      )
+      const consumed = exploreMap(map, group, choice, path, ctx, depth);
+      if (consumed) {
+        onMatch?.(consumed);
         return true;
+      }
     }
     return false;
   };
@@ -2173,13 +2179,13 @@ function matchMapGroup(
 
 function mapFullyConsumed(
   map: CborMap,
-  consumed: (MapMember | false)[],
+  consumed: Consumed,
   path: readonly PathSeg[],
   ctx: Ctx,
   node: CddlNodeBase
 ): boolean {
-  for (let i = 0; i < consumed.length; i++) {
-    if (consumed[i]) continue;
+  for (let i = consumed.first; i < map.entries.length; i++) {
+    if (consumed.members[i]) continue;
     const [k, v] = map.entries[i]!;
     // Leftover elided entries are what "..." stands for — ignore them.
     if (k instanceof CborEllipsis) continue;
@@ -2195,142 +2201,239 @@ function mapFullyConsumed(
 }
 
 /**
- * Match the entries of one group choice against the map, in continuation
- * style so that sub-group choices and occurrence counts can backtrack when
- * downstream matchers (or the final completeness check) fail.
+ * What is left to match on a path through a map group, linked from the next
+ * thing to match to the last. `undefined` is a path with nothing left.
+ */
+type MapTask =
+  | {
+      /** Match the entries of a group choice from index `k` on. */
+      readonly kind: 'entries';
+      readonly entries: readonly CddlGroupEntry[];
+      readonly k: number;
+      readonly env: Env;
+      readonly depth: number;
+      readonly next: MapTask;
+    }
+  | {
+      /** Match a sub-group again, `count` occurrences having matched. */
+      readonly kind: 'repeat';
+      readonly m: Extract<SeqMatcher, { kind: 'group' }>;
+      readonly count: number;
+      /** Map entries consumed when the last occurrence began. */
+      readonly before: number;
+      readonly depth: number;
+      readonly next: MapTask;
+    }
+  | undefined;
+
+/** The entries of a map consumed so far on the current path. */
+class Consumed {
+  /** The member that consumed each map entry. */
+  readonly members: (MapMember | false)[];
+  /** Indices of the consumed entries, in the order they were consumed. */
+  private readonly order: number[] = [];
+  /**
+   * Index of the first entry not consumed: where to start looking for one,
+   * so that a path through many entries doesn't pass all of them each time.
+   */
+  first = 0;
+
+  constructor(size: number) {
+    this.members = new Array<MapMember | false>(size).fill(false);
+  }
+
+  get count(): number {
+    return this.order.length;
+  }
+
+  add(index: number, member: MapMember): void {
+    this.members[index] = member;
+    this.order.push(index);
+    while (this.members[this.first]) this.first++;
+  }
+
+  /** Give back all but the first `count` entries consumed. */
+  backTo(count: number): void {
+    while (this.order.length > count) {
+      const index = this.order.pop()!;
+      this.members[index] = false;
+      if (index < this.first) this.first = index;
+    }
+  }
+}
+
+/**
+ * The choices left to try for one occurrence of a sub-group, with the state
+ * to go back to for trying them. There can be one per map entry, so it only
+ * refers to the choices rather than listing them.
+ */
+interface MapState {
+  readonly choices: readonly GroupChoice[];
+  /** Index of the next choice to try. */
+  untried: number;
+  readonly depth: number;
+  /** What follows the occurrence. */
+  readonly next: MapTask;
+  readonly consumedCount: number;
+  readonly trailLength: number;
+}
+
+/**
+ * Match all the entries of one group choice against the map: the member
+ * that consumed each map entry, or `undefined` when there is no match.
+ *
+ * Sub-group choices and occurrence counts backtrack when what follows them
+ * (or the final completeness check) fails; stopping at the current count is
+ * explored in full before matching one more occurrence.
  *
  * Entry-to-member assignment itself is greedy in definition order and is
  * not backtracked (a deliberate heuristic — put wildcard members last).
+ *
+ * The search keeps its own stack: a path can be as long as the map is
+ * large, far beyond what the call stack could take.
  */
-function mapSeq(
+function exploreMap(
   map: CborMap,
-  entries: readonly CddlGroupEntry[],
-  k: number,
-  consumed: (MapMember | false)[],
-  env: Env,
+  group: CddlGroup,
+  choice: GroupChoice,
   path: readonly PathSeg[],
   ctx: Ctx,
-  depth: number,
-  cont: () => boolean
-): boolean {
-  const mark = ctx.trail?.length ?? 0;
-  if (mapSeqInner(map, entries, k, consumed, env, path, ctx, depth, cont))
-    return true;
-  if (ctx.trail) ctx.trail.length = mark;
-  return false;
-}
+  depth: number
+): readonly (MapMember | false)[] | undefined {
+  const consumed = new Consumed(map.entries.length);
+  const trailLength = ctx.trail?.length ?? 0;
+  const stack: MapState[] = [
+    {
+      choices: [choice],
+      untried: 0,
+      depth,
+      next: undefined,
+      consumedCount: 0,
+      trailLength,
+    },
+  ];
+  while (stack.length > 0) {
+    const state = stack[stack.length - 1]!;
+    consumed.backTo(state.consumedCount);
+    if (ctx.trail) ctx.trail.length = state.trailLength;
+    const chosen = state.choices[state.untried++];
+    if (state.untried >= state.choices.length) stack.pop();
+    if (!chosen) continue;
 
-function mapSeqInner(
-  map: CborMap,
-  entries: readonly CddlGroupEntry[],
-  k: number,
-  consumed: (MapMember | false)[],
-  env: Env,
-  path: readonly PathSeg[],
-  ctx: Ctx,
-  depth: number,
-  cont: () => boolean
-): boolean {
-  if (k === entries.length) return cont();
-  const m = expandEntry(entries[k]!, env, ctx);
+    // Follow this path until it fails, leaving its alternatives on the stack.
+    let task: MapTask = {
+      kind: 'entries',
+      ...chosen,
+      k: 0,
+      depth: state.depth,
+      next: state.next,
+    };
+    for (;;) {
+      if (!task) {
+        if (mapFullyConsumed(map, consumed, path, ctx, group))
+          return consumed.members;
+        break;
+      }
 
-  if (m.kind === 'type') {
-    if (!m.memberKey) {
-      // A bare type as a map entry can only be `any` standing for a whole
-      // entry — not expressible; report instead of silently ignoring.
-      return ctx.fail(
-        path,
-        map,
-        m.node,
-        'group entry without a member key cannot match a map entry'
-      );
-    }
-    let count = 0;
-    for (let i = 0; i < map.entries.length && count < m.occur.max; i++) {
-      if (consumed[i]) continue;
-      const [key, value] = map.entries[i]!;
-      if (!keyMatches(m.memberKey, key, m.env, path, ctx, depth)) continue;
-      const valuePath = [...path, keySeg(key, i)];
-      if (matchType(value, m.type, m.env, valuePath, ctx, depth + 1)) {
-        consumed[i] = { memberKey: m.memberKey, type: m.type, env: m.env };
-        count++;
+      if (task.kind === 'entries') {
+        const { entries, k, env, depth, next }: typeof task = task;
+        if (k === entries.length) {
+          task = next;
+          continue;
+        }
+        const m = expandEntry(entries[k]!, env, ctx);
+        const rest: MapTask = { ...task, k: k + 1 };
+        if (m.kind === 'type') {
+          if (!consumeEntries(map, m, consumed, path, ctx, depth)) break;
+          task = rest;
+        } else {
+          ctx.checkDepth(depth);
+          task = { kind: 'repeat', m, count: 0, before: -1, depth, next: rest };
+        }
         continue;
       }
-      if (m.memberKey.cut) {
-        // Cut: the key committed this entry to this member; a value
-        // mismatch fails the whole map (§3.5.4).
-        return ctx.fail(
-          valuePath,
-          value,
-          m.node,
-          `value for ${describeKey(m.memberKey)} does not match`
-        );
-      }
-    }
-    if (count < m.occur.min)
-      return ctx.fail(
-        path,
-        map,
-        m.node,
-        `missing required entry ${describeKey(m.memberKey)}`
-      );
-    return mapSeq(map, entries, k + 1, consumed, env, path, ctx, depth, cont);
-  }
 
-  // Sub-group with an occurrence: backtrack over stop-vs-repeat and over
-  // the sub-group's choices.
-  ctx.checkDepth(depth);
-  const consumedCount = (): number => {
-    let n = 0;
-    for (const c of consumed) if (c) n++;
-    return n;
-  };
-  const tryIter = (iter: number): boolean => {
-    ctx.step();
-    if (
-      iter >= m.occur.min &&
-      mapSeq(map, entries, k + 1, consumed, env, path, ctx, depth, cont)
-    )
-      return true;
-    if (iter >= m.occur.max) return false;
-    const snapshot = consumed.slice();
-    const before = consumedCount();
-    for (const sub of m.choices) {
-      if (
-        mapSeq(
-          map,
-          sub.entries,
-          0,
-          consumed,
-          sub.env,
-          path,
-          ctx,
-          depth + 1,
-          () => {
-            if (consumedCount() === before)
-              // An empty iteration makes no progress; repeating it cannot
-              // help, so treat the occurrence as satisfied and move on.
-              return mapSeq(
-                map,
-                entries,
-                k + 1,
-                consumed,
-                env,
-                path,
-                ctx,
-                depth,
-                cont
-              );
-            return tryIter(iter + 1);
-          }
-        )
-      )
-        return true;
-      for (let i = 0; i < consumed.length; i++) consumed[i] = snapshot[i]!;
+      const { m, count, before, depth, next }: typeof task = task;
+      if (consumed.count === before) {
+        // An empty iteration makes no progress; repeating it cannot help,
+        // so treat the occurrence as satisfied and move on.
+        task = next;
+        continue;
+      }
+      ctx.step();
+      if (count < m.occur.max)
+        stack.push({
+          choices: m.choices,
+          untried: 0,
+          depth: depth + 1,
+          next: { ...task, count: count + 1, before: consumed.count },
+          consumedCount: consumed.count,
+          trailLength: ctx.trail?.length ?? 0,
+        });
+      if (count < m.occur.min) break;
+      task = next;
     }
-    return false;
-  };
-  return tryIter(0);
+  }
+  if (ctx.trail) ctx.trail.length = trailLength;
+  return undefined;
+}
+
+/**
+ * Consume the entries of the map that match the member `m`, as many as its
+ * occurrence allows.
+ */
+function consumeEntries(
+  map: CborMap,
+  m: Extract<SeqMatcher, { kind: 'type' }>,
+  consumed: Consumed,
+  path: readonly PathSeg[],
+  ctx: Ctx,
+  depth: number
+): boolean {
+  if (!m.memberKey) {
+    // A bare type as a map entry can only be `any` standing for a whole
+    // entry — not expressible; report instead of silently ignoring.
+    return ctx.fail(
+      path,
+      map,
+      m.node,
+      'group entry without a member key cannot match a map entry'
+    );
+  }
+  let count = 0;
+  for (
+    let i = consumed.first;
+    i < map.entries.length && count < m.occur.max;
+    i++
+  ) {
+    if (consumed.members[i]) continue;
+    const [key, value] = map.entries[i]!;
+    if (!keyMatches(m.memberKey, key, m.env, path, ctx, depth)) continue;
+    const valuePath = [...path, keySeg(key, i)];
+    if (matchType(value, m.type, m.env, valuePath, ctx, depth + 1)) {
+      consumed.add(i, { memberKey: m.memberKey, type: m.type, env: m.env });
+      count++;
+      continue;
+    }
+    if (m.memberKey.cut) {
+      // Cut: the key committed this entry to this member; a value
+      // mismatch fails the whole map (§3.5.4).
+      return ctx.fail(
+        valuePath,
+        value,
+        m.node,
+        `value for ${describeKey(m.memberKey)} does not match`
+      );
+    }
+  }
+  if (count < m.occur.min)
+    return ctx.fail(
+      path,
+      map,
+      m.node,
+      `missing required entry ${describeKey(m.memberKey)}`
+    );
+  return true;
 }
 
 function keyMatches(
