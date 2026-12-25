@@ -677,7 +677,7 @@ describe('post-validation e-ref annotation', () => {
   });
 
   describe('a name declared before a wildcard, in the same alternative, is annotated (RFC 9290-style "any other field" idiom)', () => {
-    // cddl/validator.ts's own mapSeq assigns each wire key to a group entry
+    // cddl/validator.ts's own exploreMap assigns each wire key to a group entry
     // greedily, in *declaration order* — an earlier entry always gets first
     // claim on a key it can match, before a later, more permissive one (a
     // wildcard) ever sees it. RFC 9290 (Concise Problem Details) itself
@@ -1627,7 +1627,7 @@ describe("a label fromJS() wouldn't convert back is display-only in toJS()", () 
   });
 });
 
-describe('a key is labeled only by the group entry that actually claimed it — key *and* value type (validator mapSeq semantics)', () => {
+describe('a key is labeled only by the group entry that actually claimed it — key *and* value type (validator exploreMap semantics)', () => {
   // The validator gives a map entry to the first group entry whose key and
   // value both match; a value mismatch passes it on to later entries (e.g.
   // a trailing wildcard). A named entry whose value type the data doesn't

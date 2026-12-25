@@ -50,6 +50,7 @@ import type {
   CddlValue,
 } from './ast';
 import { featureName, getControl, type ControlDeps } from './controls';
+import { TypeIds } from './typeIds';
 
 export interface ValidateOptions {
   /** Recursion guard for rule references and nested groups (default 256). */
@@ -146,6 +147,7 @@ class Ctx {
    * overall success it holds the successful path's records only.
    */
   trail: TagRecord[] | undefined;
+  readonly typeIds = new TypeIds();
   /** Expansions of the entries outside generic rules (see `expandEntry()`). */
   readonly expanded = new Map<CddlGroupEntry, SeqMatcher>();
   /** The same for generic rules, by the parameter bindings they are in. */
@@ -385,108 +387,146 @@ export interface MapGroupTarget {
 }
 
 /**
- * Every map group (`{...}`) `type` can denote, following references,
- * parentheses, choices and generic bindings exactly as `matchType()` does.
+ * Every map group (`{...}`) any of `types` can denote, following references,
+ * parentheses, choices and generic bindings exactly as `matchType()` does —
+ * each group once under the same bindings, however many ways lead to it.
  * `undefined` when some alternative could still match a map some *other*
  * way this can't see into — `any`/`#5`, a control operator, `~unwrap`, an
  * `&(...)` type, an undefined name — so no single group's assignment is
  * known to be the one validation used.
  */
-export function mapGroupsOfType(
+export function mapGroupsOfTypes(
   schema: CddlSchema,
-  type: CddlType,
-  env: CddlEnv
+  types: readonly { readonly type: CddlType; readonly env: CddlEnv }[]
 ): MapGroupTarget[] | undefined {
-  return withCtx(schema, undefined, (ctx) => {
-    const out: MapGroupTarget[] = [];
-    return collectMapGroups(type, env, ctx, [], out) ? out : undefined;
-  });
+  return withCtx(schema, undefined, (ctx) => collectMapGroups(types, ctx));
 }
 
-function collectMapGroups(
-  type: CddlType,
-  env: Env,
-  ctx: Ctx,
-  stack: string[],
-  out: MapGroupTarget[]
-): boolean {
-  for (const t1 of type.alternatives) {
-    if (t1.op) return false;
-    if (!collectMapGroups2(t1.target, env, ctx, stack, out)) return false;
+/**
+ * What is left to look at in a search that goes only so deep. (A list, not
+ * recursion, because references can go on for longer than the call stack
+ * could take.) What is least deep comes first, so that everything is found
+ * the shortest way there is: otherwise, whether the limit is reached would
+ * depend on the order that alternatives are written in.
+ *
+ * That means that all there is at one depth is on the list at once. So
+ * things should only be expanded when they are taken: many references to a
+ * rule of many alternatives would add up otherwise.
+ */
+class WorkList<T> {
+  /** How deep what was taken last is. */
+  depth = 0;
+  private deeper: T[] = [];
+
+  constructor(private current: T[]) {}
+
+  /** Add something found in what was taken last. */
+  add(item: T, isDeeper = false): void {
+    (isDeeper ? this.deeper : this.current).push(item);
   }
-  return true;
-}
 
-function collectMapGroups2(
-  t2: CddlType2,
-  env: Env,
-  ctx: Ctx,
-  stack: string[],
-  out: MapGroupTarget[]
-): boolean {
-  switch (t2.kind) {
-    case 'map':
-      out.push({ group: t2.group, env });
-      return true;
-    case 'paren':
-      return collectMapGroups(t2.type, env, ctx, stack, out);
-    case 'ref': {
-      const binding = env?.get(t2.name);
-      if (binding && !t2.genericArgs) {
-        if (binding.type1.op) return false;
-        return collectMapGroups2(
-          binding.type1.target,
-          binding.env,
-          ctx,
-          stack,
-          out
-        );
-      }
-      if (stack.length > 64) return false;
-      if (!t2.genericArgs && stack.includes(t2.name)) return true;
-      const defs = ruleDefs(ctx, t2.name);
-      if (!defs) return false;
-      stack.push(t2.name);
-      try {
-        for (const def of defs) {
-          const defEnv = bindGenericsForDef(def, t2.genericArgs, env);
-          if (isPlainTypeEntry(def.body)) {
-            if (!collectMapGroups(def.body.value, defEnv, ctx, stack, out))
-              return false;
-            continue;
-          }
-          // Mirrors matchRuleName(): a group body is usable as a type only
-          // when every choice is a single plain entry; otherwise it never
-          // matches anything here.
-          const choices = choicesOfBody(def.body);
-          if (!choices.every((c) => c.length === 1 && isPlainTypeEntry(c[0]!)))
-            continue;
-          for (const [only] of choices)
-            if (
-              !collectMapGroups(
-                (only as Extract<CddlGroupEntry, { kind: 'entry' }>).value,
-                defEnv,
-                ctx,
-                stack,
-                out
-              )
-            )
-              return false;
-        }
-      } finally {
-        stack.pop();
-      }
-      return true;
+  take(): T | undefined {
+    if (this.current.length === 0) {
+      this.current = this.deeper;
+      this.deeper = [];
+      this.depth++;
     }
-    case 'major':
-      return t2.major !== 5;
-    case 'value':
-    case 'array':
-    case 'tagged': // requires a tag, never a bare map
-      return true;
-    default:
-      return false; // any, unwrap, enum
+    return this.current.pop();
   }
+}
+
+/** A type, or a reference to a rule usable as one, that is to be expanded. */
+interface Unexpanded {
+  readonly node: CddlType | CddlType1 | CddlRef;
+  readonly env: Env;
+}
+
+/** The alternatives of `node`, with the bindings in force in them. */
+function* expandAlternatives(
+  { node, env }: Unexpanded,
+  ctx: Ctx
+): Generator<{ t1: CddlType1; env: Env }> {
+  if (node.kind === 'type1') {
+    yield { t1: node, env };
+  } else if (node.kind === 'type') {
+    for (const t1 of node.alternatives) yield { t1, env };
+  } else {
+    for (const def of ruleDefs(ctx, node.name) ?? []) {
+      const defEnv = bindGenericsForDef(def, node.genericArgs, env);
+      for (const type of typesOfBody(def.body) ?? [])
+        for (const t1 of type.alternatives) yield { t1, env: defEnv };
+    }
+  }
+}
+
+/** How deep references to generic rules in each other's arguments can go. */
+const MAX_GENERIC_DEPTH = 64;
+
+/**
+ * `mapGroupsOfTypes()`. A reference to the same rule with the same arguments
+ * is only followed once: all that matters is which groups there are.
+ */
+function collectMapGroups(
+  types: readonly { readonly type: CddlType; readonly env: Env }[],
+  ctx: Ctx
+): MapGroupTarget[] | undefined {
+  const found: MapGroupTarget[] = [];
+  const bindingsFound = new Map<CddlGroup, Set<string>>();
+  const visited = new Set<string>();
+  // Its depth is the number of references to generic rules
+  const left = new WorkList<Unexpanded>(
+    types.map(({ type, env }) => ({ node: type, env }))
+  );
+  const add = (node: Unexpanded['node'], env: Env, isDeeper = false): void => {
+    ctx.step();
+    left.add({ node, env }, isDeeper);
+  };
+  for (let next = left.take(); next; next = left.take()) {
+    for (const { t1, env } of expandAlternatives(next, ctx)) {
+      if (t1.op) return undefined;
+      const t2 = t1.target;
+      switch (t2.kind) {
+        case 'map': {
+          const { group } = t2;
+          let bindings = bindingsFound.get(group);
+          if (!bindings) bindingsFound.set(group, (bindings = new Set()));
+          const id = ctx.typeIds.ofBindings(group, env);
+          if (bindings.has(id)) break;
+          bindings.add(id);
+          ctx.step();
+          found.push({ group, env });
+          break;
+        }
+        case 'paren':
+          add(t2.type, env);
+          break;
+        case 'ref': {
+          const binding = env?.get(t2.name);
+          if (binding && !t2.genericArgs) {
+            add(binding.type1, binding.env);
+            break;
+          }
+          if (!ruleDefs(ctx, t2.name)) return undefined;
+          const id = ctx.typeIds.ofRef(t2, env);
+          if (visited.has(id)) break;
+          visited.add(id);
+          if (left.depth > MAX_GENERIC_DEPTH) return undefined;
+          add(t2, env, !!t2.genericArgs);
+          break;
+        }
+        case 'major':
+          if (t2.major === 5) return undefined;
+          break;
+        case 'value':
+        case 'array':
+        case 'tagged': // requires a tag, never a bare map
+          break;
+        default:
+          return undefined; // any, unwrap, enum
+      }
+    }
+  }
+  return found;
 }
 
 /**
@@ -522,82 +562,35 @@ export function plainTextMemberKeys(
     // The same group under the same (normalized) bindings can't add
     // anything new; under different bindings — `G<"x">` vs `G<"y">` — it
     // can, so both are part of the key.
-    const visited = new Set<string>();
-    const ids = new WeakMap<object, number>();
-    let nextId = 0;
-    const idOf = (node: object): number => {
-      let id = ids.get(node);
-      if (id === undefined) ids.set(node, (id = nextId++));
-      return id;
-    };
-    const visit = (choices: readonly GroupChoice[], depth: number): void => {
-      ctx.checkDepth(depth);
+    const visited = new Map<GroupChoice['entries'], Set<string>>();
+    // Its depth is the number of groups within each other
+    const left = new WorkList<readonly GroupChoice[]>([
+      plainChoices(target.group, target.env),
+    ]);
+    for (let choices = left.take(); choices; choices = left.take()) {
       for (const choice of choices) {
-        const key = `${idOf(choice.entries)}|${envSignature(idOf, choice.env)}`;
-        if (visited.has(key)) continue;
-        visited.add(key);
+        let bindings = visited.get(choice.entries);
+        if (!bindings) visited.set(choice.entries, (bindings = new Set()));
+        const key = ctx.typeIds.ofBindings(choice.entries, choice.env);
+        if (bindings.has(key)) continue;
+        bindings.add(key);
+        ctx.checkDepth(left.depth);
         for (const entry of choice.entries) {
           ctx.step();
           const m = expandEntry(entry, choice.env, ctx);
-          if (m.kind === 'group') visit(m.choices, depth + 1);
-          else if (m.memberKey) {
+          if (m.kind === 'group') {
+            left.add(m.choices, true);
+          } else if (m.memberKey) {
             const texts = memberKeyTexts(m.memberKey, m.env, ctx);
-            if (!texts) throw UNKNOWN_KEY;
-            for (const t of texts.literals) names.add(t);
+            if (!texts) return undefined;
+            for (const t of texts) names.add(t);
           }
         }
       }
-    };
-    try {
-      visit(plainChoices(target.group, target.env), 0);
-    } catch (e) {
-      if (e === UNKNOWN_KEY) return undefined;
-      throw e;
     }
     return names;
   });
 }
-
-const UNKNOWN_KEY = new Error('member key type not resolvable');
-
-/**
- * A structural signature of `env`: each binding followed through bare
- * references to other bound parameters down to the type it finally stands
- * for, so a recursive instantiation (`G<T> = (…, ? G<T>)`) that re-binds a
- * parameter to the same thing yields the same signature at every level.
- */
-function envSignature(idOf: (node: object) => number, env: Env): string {
-  if (!env) return '';
-  const parts: string[] = [];
-  for (const [name, binding] of env) {
-    let b = binding;
-    for (let hops = 0; hops < 64; hops++) {
-      const t = b.type1;
-      if (t.op || t.target.kind !== 'ref' || t.target.genericArgs) break;
-      const next = b.env?.get(t.target.name);
-      if (!next) break;
-      b = next;
-    }
-    parts.push(`${name}=${idOf(b.type1)}(${envSignature(idOf, b.env)})`);
-  }
-  return parts.sort().join(',');
-}
-
-/**
- * What text a member-key type accepts: the specific text `literals` it
- * can equal, and whether it also accepts arbitrary text (`wildcard`, e.g.
- * `tstr`/`any` — not a plain spelling, so not a label conflict). A
- * function returning `undefined` means *unknown*: it might accept some
- * specific literal this can't see (e.g. a control operator narrowing
- * `tstr` to `"x"`), so no conclusion about any spelling can be drawn.
- */
-interface KeyTexts {
-  readonly literals: ReadonlySet<string>;
-  readonly wildcard: boolean;
-}
-
-const NO_TEXT: KeyTexts = { literals: new Set(), wildcard: false };
-const ANY_TEXT: KeyTexts = { literals: new Set(), wildcard: true };
 
 /**
  * Control operators whose result is always a subset of their target's own
@@ -620,138 +613,110 @@ const NARROWING_CONTROLS = new Set([
   'feature',
 ]);
 
-function mergeKeyTexts(a: KeyTexts, b: KeyTexts): KeyTexts {
-  return {
-    literals: new Set([...a.literals, ...b.literals]),
-    wildcard: a.wildcard || b.wildcard,
-  };
-}
+/**
+ * The operators a type is the target of: `narrowing` when they only drop
+ * some of its values, which could leave one literal of arbitrary text;
+ * `any` when they could turn any text into some other.
+ */
+type Controlled = 'no' | 'narrowing' | 'any';
 
+/**
+ * The specific text literals a member key can equal. (One that accepts
+ * arbitrary text, e.g. `tstr`/`any`, has no plain spelling, so that is not a
+ * label conflict.) `undefined` means *unknown*: it might accept some
+ * specific literal this can't see (e.g. a control operator narrowing `tstr`
+ * to `"x"`), so no conclusion about any spelling can be drawn.
+ */
 function memberKeyTexts(
   mk: CddlMemberKey,
   env: Env,
   ctx: Ctx
-): KeyTexts | undefined {
-  if (mk.kind === 'bareword')
-    return { literals: new Set([mk.key]), wildcard: false };
+): ReadonlySet<string> | undefined {
+  if (mk.kind === 'bareword') return new Set([mk.key]);
   if (mk.kind === 'value')
-    return mk.key.type === 'text'
-      ? { literals: new Set([mk.key.value]), wildcard: false }
-      : NO_TEXT;
-  return keyTextsOfType1(mk.key, env, ctx, []);
-}
+    return new Set(mk.key.type === 'text' ? [mk.key.value] : []);
 
-function keyTextsOfType(
-  type: CddlType,
-  env: Env,
-  ctx: Ctx,
-  stack: string[]
-): KeyTexts | undefined {
-  let out = NO_TEXT;
-  for (const alt of type.alternatives) {
-    const t = keyTextsOfType1(alt, env, ctx, stack);
-    if (!t) return undefined;
-    out = mergeKeyTexts(out, t);
-  }
-  return out;
-}
-
-function keyTextsOfType1(
-  t1: CddlType1,
-  env: Env,
-  ctx: Ctx,
-  stack: string[]
-): KeyTexts | undefined {
-  ctx.step();
-  const target = keyTextsOfType2(t1.target, env, ctx, stack);
-  if (!target || !t1.op) return target;
-  // A control or range over a type that never holds text can't yield text.
-  if (target.literals.size === 0 && !target.wildcard) return target;
-  if (
-    t1.op.kind === 'ctl' &&
-    NARROWING_CONTROLS.has(t1.op.name) &&
-    !target.wildcard
-  )
-    return target;
-  // Could narrow arbitrary text down to one literal, or build a new one.
-  return undefined;
-}
-
-function keyTextsOfType2(
-  t2: CddlType2,
-  env: Env,
-  ctx: Ctx,
-  stack: string[]
-): KeyTexts | undefined {
-  switch (t2.kind) {
-    case 'value':
-      return t2.type === 'text'
-        ? { literals: new Set([t2.value]), wildcard: false }
-        : NO_TEXT;
-    case 'paren':
-      return keyTextsOfType(t2.type, env, ctx, stack);
-    case 'ref': {
-      const binding = env?.get(t2.name);
-      if (binding && !t2.genericArgs)
-        return keyTextsOfType1(binding.type1, binding.env, ctx, stack);
-      ctx.checkDepth(stack.length);
-      if (!t2.genericArgs && stack.includes(t2.name)) return NO_TEXT;
-      const defs = ruleDefs(ctx, t2.name);
-      if (!defs) return undefined;
-      stack.push(t2.name);
-      try {
-        let out = NO_TEXT;
-        for (const def of defs) {
-          const defEnv = bindGenericsForDef(def, t2.genericArgs, env);
-          // Mirrors matchRuleName(): a group body is usable as a type only
-          // when every choice is a single plain entry.
-          const types = isPlainTypeEntry(def.body)
-            ? [def.body.value]
-            : choicesOfBody(def.body).every(
-                  (c) => c.length === 1 && isPlainTypeEntry(c[0]!)
-                )
-              ? choicesOfBody(def.body).map(
-                  ([only]) =>
-                    (only as Extract<CddlGroupEntry, { kind: 'entry' }>).value
-                )
-              : [];
-          for (const type of types) {
-            const t = keyTextsOfType(type, defEnv, ctx, stack);
-            if (!t) return undefined;
-            out = mergeKeyTexts(out, t);
+  const literals = new Set<string>();
+  // Each reference only needs to be followed once: all that matters is which
+  // literals there are.
+  const visited = new Set<string>();
+  // Its depth is the number of references to generic rules
+  const left = new WorkList<Unexpanded & { readonly controlled: Controlled }>([
+    { node: mk.key, env, controlled: 'no' },
+  ]);
+  for (let next = left.take(); next; next = left.take()) {
+    for (const { t1, env } of expandAlternatives(next, ctx)) {
+      const controlled = controlledBy(t1, next.controlled);
+      const add = (
+        node: Unexpanded['node'],
+        env: Env,
+        isDeeper = false
+      ): void => {
+        ctx.step();
+        left.add({ node, env, controlled }, isDeeper);
+      };
+      /** Whether what `ref` stands for has been added already. */
+      const isKnown = (ref: CddlRef, prefix: string): boolean => {
+        const id = `${controlled} ${prefix}${ctx.typeIds.ofRef(ref, env)}`;
+        if (visited.has(id)) return true;
+        visited.add(id);
+        ctx.checkDepth(left.depth);
+        return false;
+      };
+      const t2 = t1.target;
+      switch (t2.kind) {
+        case 'value':
+          if (t2.type !== 'text') break;
+          if (controlled === 'any') return undefined;
+          literals.add(t2.value);
+          break;
+        case 'paren':
+          add(t2.type, env);
+          break;
+        case 'ref': {
+          const binding = env?.get(t2.name);
+          if (binding && !t2.genericArgs) {
+            add(binding.type1, binding.env);
+            break;
           }
+          if (!ruleDefs(ctx, t2.name)) return undefined;
+          if (!isKnown(t2, '')) add(t2, env, !!t2.genericArgs);
+          break;
         }
-        return out;
-      } finally {
-        stack.pop();
+        case 'enum':
+          // `&(a: "x", …)` accepts each entry's own value.
+          if (t2.group.kind !== 'group') return undefined;
+          for (const entry of t2.group.choices.flat()) {
+            if (entry.kind !== 'entry' || !entry.memberKey) return undefined;
+            add(entry.value, env);
+          }
+          break;
+        case 'unwrap': {
+          const inner = resolveUnwrapTagType(t2.ref, env, ctx, 0);
+          if (!inner) return undefined;
+          if (!isKnown(t2.ref, '~'))
+            add(inner.type, inner.env, !!t2.ref.genericArgs);
+          break;
+        }
+        case 'major':
+          if (t2.major === 3 && controlled !== 'no') return undefined;
+          break;
+        case 'any':
+          if (controlled !== 'no') return undefined;
+          break;
+        // map, array, tagged: never a text string
       }
     }
-    case 'enum': {
-      // `&(a: "x", …)` accepts each entry's own value.
-      if (t2.group.kind !== 'group') return undefined;
-      let out = NO_TEXT;
-      for (const choice of t2.group.choices)
-        for (const entry of choice) {
-          if (entry.kind !== 'entry' || !entry.memberKey) return undefined;
-          const t = keyTextsOfType(entry.value, env, ctx, stack);
-          if (!t) return undefined;
-          out = mergeKeyTexts(out, t);
-        }
-      return out;
-    }
-    case 'unwrap': {
-      const inner = resolveUnwrapTagType(t2.ref, env, ctx, 0);
-      return inner
-        ? keyTextsOfType(inner.type, inner.env, ctx, stack)
-        : undefined;
-    }
-    case 'major':
-      return t2.major === 3 ? ANY_TEXT : NO_TEXT;
-    case 'any':
-      return ANY_TEXT;
-    default:
-      return NO_TEXT; // map, array, tagged: never a text string
   }
+  return literals;
+}
+
+/** What the target of `t1` is controlled by, if `t1` itself is by `outer`. */
+function controlledBy({ op }: CddlType1, outer: Controlled): Controlled {
+  if (!op || outer === 'any') return outer;
+  return op.kind === 'ctl' && NARROWING_CONTROLS.has(op.name)
+    ? 'narrowing'
+    : 'any';
 }
 
 /**
@@ -795,6 +760,21 @@ function isPlainTypeEntry(
 function choicesOfBody(entry: CddlGroupEntry): CddlGroupEntry[][] {
   if (entry.kind === 'entry-group' && !entry.occur) return entry.group.choices;
   return [[entry]];
+}
+
+/**
+ * The types a rule body stands for when used as a type, one per choice.
+ * Mirrors `matchRuleName()`: a group body is usable as a type only when
+ * every choice is a single plain entry; otherwise it never matches.
+ */
+export function typesOfBody(body: CddlGroupEntry): CddlType[] | undefined {
+  const types: CddlType[] = [];
+  for (const choice of choicesOfBody(body)) {
+    const [entry] = choice;
+    if (choice.length !== 1 || !isPlainTypeEntry(entry!)) return undefined;
+    types.push(entry.value);
+  }
+  return types;
 }
 
 /** Whether a set of rule definitions can only be used as a group. */

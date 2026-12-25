@@ -75,11 +75,10 @@ import type { CddlSchema } from '../cddl/schema';
 import type { CddlType, CddlType1 } from '../cddl/ast';
 import {
   itemMatchesType,
-  mapGroupsOfType,
+  mapGroupsOfTypes,
   plainTextMemberKeys,
   traceMapGroup,
   type CddlEnv,
-  type MapGroupTarget,
   type MapMember,
   type ValidateOptions,
 } from '../cddl/validator';
@@ -87,7 +86,7 @@ import {
   NO_POSITION,
   arrayScopeOfType,
   enumNameOfType,
-  matchingArrayAlternatives,
+  matchingElementTypes,
   mergeTypes,
   memberKeyName,
   resolveElementPosition,
@@ -97,6 +96,7 @@ import {
   scopeNameToValue,
   resolvesGloballyTo,
   typeAlternatives,
+  type ERefArrayScope,
   type ERefPosition,
 } from '../cddl/eRefScope';
 
@@ -439,14 +439,14 @@ function walkAnnotate(
     // `fromJS()` itself positions them.
     const { items } = item;
     const length = items.length;
-    const alternatives = candidates
-      ? arrayAlternatives(ctx, candidates, items)
+    const elementTypes = candidates
+      ? elementCandidates(ctx, candidates, items)
       : undefined;
     items.forEach((child, i) => {
       const expanded = walkAnnotate(
         child,
         ctx,
-        alternatives?.map((alt) => ({ type: alt[i]!, env: undefined })),
+        elementTypes?.[i],
         jsPos.array
           ? resolveElementPosition(schema, jsPos.array, i, length)
           : NO_POSITION
@@ -477,6 +477,24 @@ function walkAnnotate(
 }
 
 /**
+ * `typeAlternatives()` of all `candidates`, each once; `undefined` when some
+ * can't be expanded (including one with a generic binding in force).
+ */
+function candidateAlternatives(
+  ctx: AnnotateContext,
+  candidates: Candidates
+): ReadonlySet<CddlType1> | undefined {
+  const alternatives = new Set<CddlType1>();
+  for (const c of candidates) {
+    if (c.env !== undefined) return undefined;
+    const found = typeAlternatives(ctx.schema, c.type);
+    if (!found) return undefined;
+    for (const t1 of found) alternatives.add(t1);
+  }
+  return alternatives;
+}
+
+/**
  * The content types of every `#6.N(T)` alternative among `candidates` that
  * `tag` actually matches (tag number included) — so a tag-wrapped schema
  * like `COSE_Sign1_Tagged = #6.18(COSE_Sign1)` still names keys inside it.
@@ -488,22 +506,19 @@ function tagContentTypes(
   tag: CborTag,
   candidates: Candidates
 ): Candidates | undefined {
+  const alternatives = candidateAlternatives(ctx, candidates);
+  if (!alternatives) return undefined;
   const contents: { type: CddlType; env: undefined }[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const alts = typeAlternatives(ctx.schema, c.type);
-    if (!alts) return undefined;
-    for (const t1 of alts) {
-      const matches = itemMatchesType(
-        ctx.schema,
-        tag,
-        { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
-        ctx.options
-      );
-      if (matches === false) continue;
-      if (t1.op || t1.target.kind !== 'tagged') return undefined;
-      contents.push({ type: t1.target.item, env: undefined });
-    }
+  for (const t1 of alternatives) {
+    const matches = itemMatchesType(
+      ctx.schema,
+      tag,
+      { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
+      ctx.options
+    );
+    if (matches === false) continue;
+    if (t1.op || t1.target.kind !== 'tagged') return undefined;
+    contents.push({ type: t1.target.item, env: undefined });
   }
   return contents.length > 0 ? contents : undefined;
 }
@@ -529,13 +544,8 @@ function embeddedTypes(
   item: CborItem,
   candidates: Candidates
 ): EmbeddedTypes | undefined {
-  const alternatives: CddlType1[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const alts = typeAlternatives(ctx.schema, c.type);
-    if (!alts) return undefined;
-    alternatives.push(...alts);
-  }
+  const alternatives = candidateAlternatives(ctx, candidates);
+  if (!alternatives) return undefined;
   const controllers: { type: CddlType; env: undefined }[] = [];
   const kinds = new Set<boolean>();
   let exclusive = true;
@@ -629,15 +639,10 @@ function walkEmbedded(
     if (expanded) items[0] = expanded;
     return;
   }
-  const alternatives = arrayAlternatives(ctx, types.controllers, items);
-  if (!alternatives) return;
+  const elementTypes = elementCandidates(ctx, types.controllers, items);
+  if (!elementTypes) return;
   items.forEach((child, i) => {
-    const expanded = walkAnnotate(
-      child,
-      ctx,
-      alternatives.map((alt) => ({ type: alt[i]!, env: undefined })),
-      NO_POSITION
-    );
+    const expanded = walkAnnotate(child, ctx, elementTypes[i], NO_POSITION);
     if (expanded) items[i] = expanded;
   });
 }
@@ -680,12 +685,8 @@ function traceMapEntries(
       plainNames: ReadonlySet<string>;
     }
   | undefined {
-  const groups: MapGroupTarget[] = [];
-  for (const c of candidates) {
-    const found = mapGroupsOfType(ctx.schema, c.type, c.env);
-    if (!found) return undefined;
-    groups.push(...found);
-  }
+  const groups = mapGroupsOfTypes(ctx.schema, candidates);
+  if (!groups) return undefined;
   const owners: (readonly (MapMember | false)[])[] = [];
   for (const g of groups) {
     const t = traceMapGroup(ctx.schema, map, g, ctx.options);
@@ -725,28 +726,26 @@ function agreedName(
 }
 
 /**
- * The fixed-shape array alternatives the candidates denote that `items`
- * actually satisfy, or `undefined` when that isn't known (a generic
- * binding in force, or a shape `arrayScopeOfType()` can't pin down).
+ * The candidates for each of an array's `items`: their types in the
+ * fixed-shape array alternatives of `candidates` that `items` actually
+ * satisfy, or `undefined` when that isn't known (a generic binding in force,
+ * or a shape `arrayScopeOfType()` can't pin down).
  */
-function arrayAlternatives(
+function elementCandidates(
   ctx: AnnotateContext,
   candidates: Candidates,
   items: readonly CborItem[]
-): readonly (readonly CddlType[])[] | undefined {
-  const elementTypes: (readonly CddlType[])[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const scope = arrayScopeOfType(ctx.schema, c.type);
+): readonly Candidates[] | undefined {
+  if (candidates.some((c) => c.env !== undefined)) return undefined;
+  const scopes: ERefArrayScope[] = [];
+  for (const type of new Set(candidates.map((c) => c.type))) {
+    const scope = arrayScopeOfType(ctx.schema, type);
     if (!scope) return undefined;
-    elementTypes.push(...scope.elementTypes);
+    scopes.push(scope);
   }
-  return matchingArrayAlternatives(
-    ctx.schema,
-    { elementTypes },
-    items,
-    ctx.options
-  ).elementTypes;
+  return matchingElementTypes(ctx.schema, scopes, items, ctx.options).map(
+    (types) => types.map((type) => ({ type, env: undefined }))
+  );
 }
 
 /**
