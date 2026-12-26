@@ -855,11 +855,12 @@ export abstract class CborItem {
    * built-in base classes implements `_encodeTo()`.
    */
   _encode(writer: CborWriter, options?: ToCBOROptions): void {
-    if (this._toCBOR !== CborItem.prototype._toCBOR) {
+    const start = writer.length;
+    if (this._toCBOR !== CborItem.prototype._toCBOR)
       writer.writeBytes(this._toCBOR(options));
-      return;
-    }
-    this._encodeTo(writer, options);
+    else this._encodeTo(writer, options);
+    if (writer.spans?.has(this))
+      writer.spans.set(this, { start, end: writer.length });
   }
 
   /**

@@ -225,7 +225,9 @@ export class CborEpochDtExtUint extends CborUint {
       options,
       this.appSeqSource,
       undefined,
-      this.appSeqSourceFeatures
+      this.appSeqSourceFeatures,
+      undefined,
+      this
     );
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
@@ -267,7 +269,9 @@ export class CborEpochDtExtNint extends CborNint {
       options,
       this.appSeqSource,
       undefined,
-      this.appSeqSourceFeatures
+      this.appSeqSourceFeatures,
+      undefined,
+      this
     );
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
@@ -317,7 +321,9 @@ export class CborEpochDtExtFloat extends CborFloat {
       options,
       this.appSeqSource,
       undefined,
-      this.appSeqSourceFeatures
+      this.appSeqSourceFeatures,
+      undefined,
+      this
     );
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
@@ -363,7 +369,8 @@ export class CborTaggedEpochDtExt extends CborTag {
       this.appSeqSource,
       this.ednSource,
       this.appSeqSourceFeatures,
-      this.appSeqEncodingEditsComplete
+      this.appSeqEncodingEditsComplete,
+      this
     );
     if (decision === 'verbatim') return this.appSeqSource!;
     if (decision === 'source')

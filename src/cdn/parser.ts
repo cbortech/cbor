@@ -51,6 +51,7 @@ import { float64ToFloat16Bits, float16BitsToFloat64 } from '../utils/float16';
 import { resolveBuiltinExtensions } from '../extensions/builtins';
 import { CborUnresolvedAppExt } from '../ast/CborUnresolvedAppExt';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
+import { rememberEncodings } from '../ast/source-check';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
 
@@ -864,6 +865,9 @@ class CDNParser {
   /** Warnings accumulated during the current parseValue() call. */
   private _pendingWarnings: ParseWarning[] = [];
 
+  /** Nodes that keep source text of all that they contain. */
+  private _nodesWithSource: CborItem[] = [];
+
   /** Prefixes for which a missing-extension hint has already been emitted. */
   private readonly _hintedPrefixes = new Set<string>();
 
@@ -900,7 +904,7 @@ class CDNParser {
   }
 
   parse(): CborItem {
-    const value = this.parseValue();
+    const value = this._parseItem();
     if (this._options.allowTrailing) return value;
     const next = this.t.peek();
     if (next.type !== 'EOF') {
@@ -947,7 +951,15 @@ class CDNParser {
   /** Parse the next item of a sequence. */
   parseNext(): CborItem {
     this._hintedPrefixes.clear();
-    return this.parseValue();
+    return this._parseItem();
+  }
+
+  /** Parse a top-level item. */
+  private _parseItem(): CborItem {
+    this._nodesWithSource = [];
+    const node = this.parseValue();
+    rememberEncodings(this._nodesWithSource);
+    return node;
   }
 
   private _parseValueNode(): CborItem {
@@ -1041,8 +1053,11 @@ class CDNParser {
               // round-trip prefix`...` (and non-canonical prefix'...')
               // spellings without changing the node's class/identity.
               result.appSeqSource = tok.raw + appStrEiRaw;
+              this._nodesWithSource.push(result);
               return result;
             }
+            if (result instanceof CborAppSeqResult)
+              this._nodesWithSource.push(result);
             // Propagate ednSource so preserveByteString / appPrefix round-trips correctly.
             // instanceof narrows the type; getPrototypeOf excludes subclasses like CborIpExt.
             if (
@@ -1140,6 +1155,7 @@ class CDNParser {
               // class/identity) rather than wrapping it; the node's own
               // _toCDN() decides whether to use it (see preserveAppPrefix).
               result.appSeqSource = rawSource;
+              this._nodesWithSource.push(result);
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
@@ -1159,7 +1175,9 @@ class CDNParser {
             } else if (result instanceof CborFloat) {
               if (result.ednSource === undefined) result.ednSource = rawSource;
             } else if (seqExt.preserveAppSeqSource) {
-              return new CborAppSeqResult(result, rawSource);
+              const wrapped = new CborAppSeqResult(result, rawSource);
+              this._nodesWithSource.push(wrapped);
+              return wrapped;
             }
             return result;
           } catch (e) {
@@ -1288,6 +1306,7 @@ class CDNParser {
                 tok.offset,
                 this.t.lastEndOffset
               );
+              this._nodesWithSource.push(result);
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
