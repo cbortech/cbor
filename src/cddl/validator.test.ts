@@ -261,6 +261,25 @@ describe('validate: tags, majors, enums, sockets, generics', () => {
     expectInvalid(cddl, ['{"type": "reboot", "value": "later"}']);
   });
 
+  test.each([
+    ['uint .le T', '5', '5', '6'],
+    ['1..T', '5', '5', '6'],
+    ['bstr .size (0..T)', '5', "h'0102030405'", "h'010203040506'"],
+    // (An integer may also be shorter than the size)
+    ['uint .size T', '100', '1', '"a"'],
+  ])('%s with T = %s handed through many rules', (type, arg, good, bad) => {
+    const n = 40;
+    const rules = Array.from(
+      { length: n },
+      (_, i) => `g${i}<T> = g${i + 1}<T>`
+    );
+    const schema = CDDL.compile(
+      [`r = g0<${arg}>`, ...rules, `g${n}<T> = ${type}`].join('\n')
+    );
+    expect(schema.validate(good).valid).toBe(true);
+    expect(schema.validate(bad).valid).toBe(false);
+  });
+
   test('generic parameters bind per definition (extensions may rename)', () => {
     const cddl = 't = g<int>\ng<A> = A\ng<B> /= [B]';
     expectValid(cddl, ['1', '[1]']);

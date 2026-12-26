@@ -7,9 +7,10 @@
  *   indicators (regex-style over the item sequence), enumerating the
  *   possible end positions of each sub-group.
  * - Maps are matched by consuming entries: group entries are processed in
- *   definition order and greedily consume matching map entries; member keys
- *   with cut semantics (`:` and `^ =>`, RFC 8610 §3.5.4) commit to an entry
- *   once its key matches, failing the whole map when the value mismatches.
+ *   definition order and consume matching map entries, passing them on to
+ *   later group entries that couldn't do without (see `mapAssignment.ts`).
+ *   Member keys with cut semantics (`:` and `^ =>`, RFC 8610 §3.5.4) keep
+ *   an entry whose key matches from going to a later group entry.
  * - Failures discarded by backtracking are noise; only the failure that
  *   reached furthest into the instance source is reported.
  * - `maxSteps` / `maxDepth` bound pathological backtracking and unbounded
@@ -50,6 +51,12 @@ import type {
   CddlValue,
 } from './ast';
 import { featureName, getControl, type ControlDeps } from './controls';
+import {
+  MapAssignment,
+  type CutMode,
+  type MapEntries,
+  type Slot,
+} from './mapAssignment';
 import { TypeIds } from './typeIds';
 
 export interface ValidateOptions {
@@ -109,16 +116,30 @@ export interface TagTracing {
   readonly stripped?: ReadonlySet<CborTag>;
   /** Receives the successful path's records (left empty on failure). */
   readonly trail: TagRecord[];
+  /**
+   * Set to whether it took passing on map entries to find out that the item
+   * matches, or that it doesn't (see `mapAssignment.ts`).
+   */
+  passedOn?: boolean;
 }
 
 // ─── Context ──────────────────────────────────────────────────────────────────
 
 type PathSeg = string | number;
 
-/** Generic parameter bindings; each binding closes over its defining env. */
+/**
+ * Generic parameter bindings; each binding closes over its defining env.
+ *
+ * Going from a parameter to what it is bound to doesn't count as a level of
+ * recursion: it always leads to an outer env, so it comes to an end. If it
+ * did count, a type would be deeper the more rules it has been handed
+ * through, and matching it (see `matchOnce()`) could come out differently.
+ */
 type Env = Map<string, { type1: CddlType1; env: Env }> | undefined;
 
 class LimitExceeded extends Error {}
+
+type Failure = CddlValidationError & { depth: number; startKey: number };
 
 class Ctx {
   steps = 0;
@@ -147,6 +168,18 @@ class Ctx {
    * overall success it holds the successful path's records only.
    */
   trail: TagRecord[] | undefined;
+  /**
+   * Whether map entries may be passed on from the first member that matches
+   * them to another (see `mapAssignment.ts`) — as a fallback only, see
+   * `simplyFirst()`.
+   */
+  passOn = true;
+  /** Whether that could have made a difference where it wasn't allowed. */
+  couldPassOn = false;
+  /** The greatest depth so far, of what `matchOnce()` is to remember. */
+  deepest = -Infinity;
+  /** What nested keys and values came to (see `matchOnce()`). */
+  readonly nested = new WeakMap<CborItem, NestedMatch[]>();
   readonly typeIds = new TypeIds();
   /** Expansions of the entries outside generic rules (see `expandEntry()`). */
   readonly expanded = new Map<CddlGroupEntry, SeqMatcher>();
@@ -157,7 +190,7 @@ class Ctx {
   >();
   /** Inferred tags currently open around each item (see `TagRecord.layer`). */
   readonly inferLayers = new Map<CborItem, number>();
-  best: (CddlValidationError & { depth: number; startKey: number }) | undefined;
+  best: Failure | undefined;
 
   constructor(
     readonly schema: CddlSchema,
@@ -173,14 +206,54 @@ class Ctx {
    * leaves a plain number untagged).
    */
   strictFirst(fn: () => boolean): boolean {
-    if (!this.infer) return fn();
-    this.infer = false;
-    try {
-      if (fn()) return true;
-    } finally {
-      this.infer = true;
-    }
-    return fn();
+    return this.simplyFirst(() => {
+      if (!this.infer) return fn();
+      this.infer = false;
+      try {
+        if (fn()) return true;
+      } finally {
+        this.infer = true;
+      }
+      return fn();
+    });
+  }
+
+  /**
+   * Run `fn` without passing on map entries first, then (only if that fails,
+   * and possibly for that reason) with: what an item matches the simple way
+   * always wins, whichever alternative it is. That goes for everything in
+   * the item, so this has to be around all the alternatives there are.
+   *
+   * This only works for what can't make anything else match by failing: see
+   * `conclusively()` for the exception.
+   */
+  simplyFirst(fn: () => boolean): boolean {
+    if (!this.passOn) return fn();
+    this.passOn = false;
+    this.couldPassOn = false;
+    const ok = fn();
+    this.passOn = true;
+    if (ok || !this.couldPassOn) return ok;
+    // What there is to say about mismatches has been reported by now
+    const { best } = this;
+    const passedOn = fn();
+    this.best = best;
+    return passedOn;
+  }
+
+  /**
+   * Run `fn` like `simplyFirst()` at the outermost level, that is, find out
+   * now whether it takes passing on map entries. This is for the key of a
+   * member with a cut: when that doesn't match, a later member can have the
+   * entry, so that a wrong `false` could make an invalid map match.
+   */
+  conclusively(fn: () => boolean): boolean {
+    const { passOn, couldPassOn } = this;
+    this.passOn = true;
+    const ok = this.simplyFirst(fn);
+    this.passOn = passOn;
+    this.couldPassOn = couldPassOn;
+    return ok;
   }
 
   step(): void {
@@ -191,6 +264,7 @@ class Ctx {
   }
 
   checkDepth(depth: number): void {
+    if (depth > this.deepest) this.deepest = depth;
     if (depth > this.maxDepth)
       throw new LimitExceeded(
         `validation aborted: recursion depth ${this.maxDepth} exceeded (cyclic rules without progress?)`
@@ -222,11 +296,7 @@ class Ctx {
   ): false {
     const suppressed = this.embeddedDepth > 0;
     const startKey = suppressed ? -1 : (item?.start ?? -1);
-    if (
-      !this.best ||
-      startKey > this.best.startKey ||
-      (startKey === this.best.startKey && path.length >= this.best.depth)
-    ) {
+    if (this.isBest(startKey, path.length)) {
       const schemaNode = this.preludeDepth > 0 ? this.preludeRef : node;
       this.best = {
         depth: path.length,
@@ -243,6 +313,20 @@ class Ctx {
       };
     }
     return false;
+  }
+
+  /** Record a failure that was the best one of a part of the matching. */
+  failAgain(failure: Failure | undefined): void {
+    if (failure && this.isBest(failure.startKey, failure.depth))
+      this.best = failure;
+  }
+
+  private isBest(startKey: number, depth: number): boolean {
+    return (
+      !this.best ||
+      startKey > this.best.startKey ||
+      (startKey === this.best.startKey && depth >= this.best.depth)
+    );
   }
 }
 
@@ -296,8 +380,15 @@ export function validateItem(
     };
   let valid: boolean;
   try {
-    valid = matchRuleName(item, ruleName, undefined, [], ctx, 0);
-    if (!valid && tags) tags.trail.length = 0;
+    let passedOn = false;
+    valid = ctx.simplyFirst(() => {
+      passedOn = ctx.passOn;
+      return matchRuleName(item, ruleName, undefined, [], ctx, 0);
+    });
+    if (tags) {
+      if (!valid) tags.trail.length = 0;
+      tags.passedOn = passedOn;
+    }
   } catch (e) {
     if (tags) tags.trail.length = 0;
     if (!(e instanceof LimitExceeded)) throw e;
@@ -334,7 +425,8 @@ export function validateItem(
 function withCtx<T>(
   schema: CddlSchema,
   options: ValidateOptions | undefined,
-  run: (ctx: Ctx) => T
+  run: (ctx: Ctx) => T,
+  passOn = true
 ): T | undefined {
   const ctx = new Ctx(
     schema,
@@ -342,6 +434,7 @@ function withCtx<T>(
     options?.maxSteps ?? 1_000_000,
     new Set(options?.features ?? [])
   );
+  ctx.passOn = passOn;
   try {
     return run(ctx);
   } catch (e) {
@@ -359,10 +452,15 @@ export function itemMatchesType(
   schema: CddlSchema,
   item: CborItem,
   type: CddlType,
-  options?: ValidateOptions
+  options?: ValidateOptions,
+  passOn?: boolean
 ): boolean | undefined {
-  return withCtx(schema, options, (ctx) =>
-    matchType(item, type, undefined, [], ctx, 0)
+  return withCtx(
+    schema,
+    options,
+    (ctx) =>
+      ctx.simplyFirst(() => matchType(item, type, undefined, [], ctx, 0)),
+    passOn
   );
 }
 
@@ -730,15 +828,22 @@ export function traceMapGroup(
   schema: CddlSchema,
   map: CborMap,
   target: MapGroupTarget,
-  options?: ValidateOptions
+  options?: ValidateOptions,
+  passOn?: boolean
 ): readonly (MapMember | false)[] | null | undefined {
-  return withCtx(schema, options, (ctx) => {
-    let owners: (MapMember | false)[] | undefined;
-    const ok = matchMapGroup(map, target.group, target.env, [], ctx, 0, (c) => {
-      owners = c.slice();
-    });
-    return ok && owners ? owners : null;
-  });
+  const { group, env } = target;
+  return withCtx(
+    schema,
+    options,
+    (ctx) => {
+      let owners: readonly (MapMember | false)[] | undefined;
+      const ok = matchMapGroup(map, group, env, [], ctx, 0, (c) => {
+        owners = c;
+      });
+      return ok && owners ? owners : null;
+    },
+    passOn
+  );
 }
 
 // ─── Rule resolution ──────────────────────────────────────────────────────────
@@ -977,14 +1082,7 @@ function matchType2(
     case 'ref': {
       const binding = env?.get(t2.name);
       if (binding && !t2.genericArgs)
-        return matchType1(
-          item,
-          binding.type1,
-          binding.env,
-          path,
-          ctx,
-          depth + 1
-        );
+        return matchType1(item, binding.type1, binding.env, path, ctx, depth);
       return matchRuleName(
         item,
         t2.name,
@@ -1175,7 +1273,7 @@ function resolveValue(
   const binding = env?.get(t2.name);
   if (binding && !t2.genericArgs) {
     if (binding.type1.op) return undefined;
-    return resolveValue(binding.type1.target, binding.env, ctx, depth + 1);
+    return resolveValue(binding.type1.target, binding.env, ctx, depth);
   }
   const defs = ruleDefs(ctx, t2.name);
   if (!defs || defs.length !== 1) return undefined;
@@ -1277,7 +1375,7 @@ function findIntInRange(
           max,
           binding.env,
           ctx,
-          depth + 1
+          depth
         );
       const defs = ruleDefs(ctx, t2.name);
       if (!defs) return undefined;
@@ -2154,30 +2252,7 @@ function matchMapGroup(
     }
     return false;
   };
-  return choices.length > 1 ? ctx.strictFirst(run) : run();
-}
-
-function mapFullyConsumed(
-  map: CborMap,
-  consumed: Consumed,
-  path: readonly PathSeg[],
-  ctx: Ctx,
-  node: CddlNodeBase
-): boolean {
-  for (let i = consumed.first; i < map.entries.length; i++) {
-    if (consumed.members[i]) continue;
-    const [k, v] = map.entries[i]!;
-    // Leftover elided entries are what "..." stands for — ignore them.
-    if (k instanceof CborEllipsis) continue;
-    ctx.fail(
-      [...path, keySeg(k, i)],
-      v,
-      node,
-      `entry ${describeItem(k)} is not allowed by the group`
-    );
-    return false;
-  }
-  return true;
+  return choices.length > 1 ? ctx.strictFirst(run) : ctx.simplyFirst(run);
 }
 
 /**
@@ -2192,6 +2267,8 @@ type MapTask =
       readonly k: number;
       readonly env: Env;
       readonly depth: number;
+      /** How to deal with the cut of entry `k`, when that has been decided. */
+      readonly mode?: CutMode;
       readonly next: MapTask;
     }
   | {
@@ -2199,48 +2276,12 @@ type MapTask =
       readonly kind: 'repeat';
       readonly m: Extract<SeqMatcher, { kind: 'group' }>;
       readonly count: number;
-      /** Map entries consumed when the last occurrence began. */
+      /** `MapAssignment.mark` when the last occurrence began. */
       readonly before: number;
       readonly depth: number;
       readonly next: MapTask;
     }
   | undefined;
-
-/** The entries of a map consumed so far on the current path. */
-class Consumed {
-  /** The member that consumed each map entry. */
-  readonly members: (MapMember | false)[];
-  /** Indices of the consumed entries, in the order they were consumed. */
-  private readonly order: number[] = [];
-  /**
-   * Index of the first entry not consumed: where to start looking for one,
-   * so that a path through many entries doesn't pass all of them each time.
-   */
-  first = 0;
-
-  constructor(size: number) {
-    this.members = new Array<MapMember | false>(size).fill(false);
-  }
-
-  get count(): number {
-    return this.order.length;
-  }
-
-  add(index: number, member: MapMember): void {
-    this.members[index] = member;
-    this.order.push(index);
-    while (this.members[this.first]) this.first++;
-  }
-
-  /** Give back all but the first `count` entries consumed. */
-  backTo(count: number): void {
-    while (this.order.length > count) {
-      const index = this.order.pop()!;
-      this.members[index] = false;
-      if (index < this.first) this.first = index;
-    }
-  }
-}
 
 /**
  * The choices left to try for one occurrence of a sub-group, with the state
@@ -2248,15 +2289,20 @@ class Consumed {
  * refers to the choices rather than listing them.
  */
 interface MapState {
-  readonly choices: readonly GroupChoice[];
+  /** `undefined` to go on with `next` in another way than before. */
+  readonly choices: readonly GroupChoice[] | undefined;
   /** Index of the next choice to try. */
   untried: number;
   readonly depth: number;
   /** What follows the occurrence. */
   readonly next: MapTask;
-  readonly consumedCount: number;
-  readonly trailLength: number;
+  /** `MapAssignment.mark` to go back to. */
+  readonly mark: number;
 }
+
+type MapEntryMatcher = Extract<SeqMatcher, { kind: 'type' }> & {
+  memberKey: CddlMemberKey;
+};
 
 /**
  * Match all the entries of one group choice against the map: the member
@@ -2266,8 +2312,9 @@ interface MapState {
  * (or the final completeness check) fails; stopping at the current count is
  * explored in full before matching one more occurrence.
  *
- * Entry-to-member assignment itself is greedy in definition order and is
- * not backtracked (a deliberate heuristic — put wildcard members last).
+ * Which entry goes to which member isn't tried out like that, but worked
+ * out along the way (see `MapAssignment`). A member that comes first in
+ * the group has the first choice, but only as far as the others allow.
  *
  * The search keeps its own stack: a path can be as long as the map is
  * large, far beyond what the call stack could take.
@@ -2280,140 +2327,452 @@ function exploreMap(
   ctx: Ctx,
   depth: number
 ): readonly (MapMember | false)[] | undefined {
-  const consumed = new Consumed(map.entries.length);
-  const trailLength = ctx.trail?.length ?? 0;
+  const matches = new MapEntryMatches(map, path, ctx);
+  const assignment = new MapAssignment(matches, ctx.passOn);
+  if (findPath(map, group, choice, path, ctx, depth, assignment))
+    return matches.accept(assignment.owners);
+  ctx.couldPassOn ||= assignment.couldPassOn;
+  return undefined;
+}
+
+/** Whether there is a path through the group, leaving it in `assignment`. */
+function findPath(
+  map: CborMap,
+  group: CddlGroup,
+  choice: GroupChoice,
+  path: readonly PathSeg[],
+  ctx: Ctx,
+  depth: number,
+  assignment: MapAssignment<MapEntryMatcher>
+): boolean {
   const stack: MapState[] = [
-    {
-      choices: [choice],
-      untried: 0,
-      depth,
-      next: undefined,
-      consumedCount: 0,
-      trailLength,
-    },
+    { choices: [choice], untried: 0, depth, next: undefined, mark: 0 },
   ];
   while (stack.length > 0) {
     const state = stack[stack.length - 1]!;
-    consumed.backTo(state.consumedCount);
-    if (ctx.trail) ctx.trail.length = state.trailLength;
-    const chosen = state.choices[state.untried++];
-    if (state.untried >= state.choices.length) stack.pop();
-    if (!chosen) continue;
-
+    assignment.backTo(state.mark);
     // Follow this path until it fails, leaving its alternatives on the stack.
-    let task: MapTask = {
-      kind: 'entries',
-      ...chosen,
-      k: 0,
-      depth: state.depth,
-      next: state.next,
-    };
+    let task = state.next;
+    if (state.choices) {
+      const chosen = state.choices[state.untried++];
+      if (state.untried >= state.choices.length) stack.pop();
+      if (!chosen) continue;
+      task = {
+        kind: 'entries',
+        entries: chosen.entries,
+        k: 0,
+        env: chosen.env,
+        depth: state.depth,
+        next: state.next,
+      };
+    } else {
+      stack.pop();
+    }
     for (;;) {
       if (!task) {
-        if (mapFullyConsumed(map, consumed, path, ctx, group))
-          return consumed.members;
+        const left = assignment.complete();
+        if (left < 0) return true;
+        const [key, value] = map.entries[left]!;
+        ctx.fail(
+          [...path, keySeg(key, left)],
+          value,
+          group,
+          `entry ${describeItem(key)} is not allowed by the group`
+        );
         break;
       }
 
       if (task.kind === 'entries') {
-        const { entries, k, env, depth, next }: typeof task = task;
+        const { entries, k, env, depth, mode, next }: typeof task = task;
         if (k === entries.length) {
           task = next;
           continue;
         }
         const m = expandEntry(entries[k]!, env, ctx);
-        const rest: MapTask = { ...task, k: k + 1 };
-        if (m.kind === 'type') {
-          if (!consumeEntries(map, m, consumed, path, ctx, depth)) break;
-          task = rest;
-        } else {
+        const rest: MapTask = {
+          kind: 'entries',
+          entries,
+          k: k + 1,
+          env,
+          depth,
+          next,
+        };
+        if (m.kind === 'group') {
           ctx.checkDepth(depth);
           task = { kind: 'repeat', m, count: 0, before: -1, depth, next: rest };
+          continue;
         }
+        if (!hasMemberKey(m)) {
+          // A bare type as a map entry can only be `any` standing for a whole
+          // entry — not expressible; report instead of silently ignoring.
+          ctx.fail(
+            path,
+            map,
+            m.node,
+            'group entry without a member key cannot match a map entry'
+          );
+          break;
+        }
+        const { mark } = assignment;
+        const { ok, other } = assignment.add(m, depth, mode);
+        if (other)
+          stack.push({
+            choices: undefined,
+            untried: 0,
+            depth,
+            next: { ...task, mode: other },
+            mark,
+          });
+        if (!ok) {
+          ctx.fail(
+            path,
+            map,
+            m.node,
+            `missing required entry ${describeKey(m.memberKey)}`
+          );
+          break;
+        }
+        task = rest;
         continue;
       }
 
       const { m, count, before, depth, next }: typeof task = task;
-      if (consumed.count === before) {
-        // An empty iteration makes no progress; repeating it cannot help,
-        // so treat the occurrence as satisfied and move on.
-        task = next;
-        continue;
+      if (before >= 0 && !assignment.gainedSince(before)) {
+        // An iteration that gains nothing cannot help: without it, what
+        // follows has been tried before.
+        if (assignment.passOn && count > m.occur.min) break;
+        if (!assignment.needsMoreSince(before)) {
+          // The same goes for all that are still required
+          task = next;
+          continue;
+        }
       }
       ctx.step();
+      const { mark } = assignment;
       if (count < m.occur.max)
         stack.push({
           choices: m.choices,
           untried: 0,
           depth: depth + 1,
-          next: { ...task, count: count + 1, before: consumed.count },
-          consumedCount: consumed.count,
-          trailLength: ctx.trail?.length ?? 0,
+          next: { ...task, count: count + 1, before: mark },
+          mark,
         });
       if (count < m.occur.min) break;
       task = next;
     }
   }
-  if (ctx.trail) ctx.trail.length = trailLength;
-  return undefined;
+  return false;
+}
+
+function hasMemberKey(
+  m: Extract<SeqMatcher, { kind: 'type' }>
+): m is MapEntryMatcher {
+  return m.memberKey !== undefined;
 }
 
 /**
- * Consume the entries of the map that match the member `m`, as many as its
- * occurrence allows.
+ * How the entries of a map match the members of a group, as `MapAssignment`
+ * needs to know it.
+ *
+ * Tag records are not left on `ctx.trail`, but kept by member and entry
+ * until it is clear which member gets the entry.
  */
-function consumeEntries(
-  map: CborMap,
-  m: Extract<SeqMatcher, { kind: 'type' }>,
-  consumed: Consumed,
-  path: readonly PathSeg[],
-  ctx: Ctx,
-  depth: number
-): boolean {
-  if (!m.memberKey) {
-    // A bare type as a map entry can only be `any` standing for a whole
-    // entry — not expressible; report instead of silently ignoring.
-    return ctx.fail(
-      path,
-      map,
+class MapEntryMatches implements MapEntries<MapEntryMatcher> {
+  readonly size: number;
+  readonly elided: readonly number[];
+  private keyRecords: EntryRecords | undefined;
+  private valueRecords: EntryRecords | undefined;
+  private byKey: Map<string | bigint, number[]> | undefined;
+
+  constructor(
+    private readonly map: CborMap,
+    private readonly path: readonly PathSeg[],
+    private readonly ctx: Ctx
+  ) {
+    this.size = map.entries.length;
+    const elided: number[] = [];
+    for (let i = 0; i < this.size; i++)
+      if (viewItem(map.entries[i]![0], ctx) instanceof CborEllipsis)
+        elided.push(i);
+    this.elided = elided;
+  }
+
+  keyMatches(m: MapEntryMatcher, index: number, depth: number): boolean {
+    const { path, ctx } = this;
+    const [key] = this.map.entries[index]!;
+    const { trail } = ctx;
+    const mark = trail?.length ?? 0;
+    const run = (): boolean =>
+      keyMatches(m.memberKey, key, m.env, path, ctx, depth);
+    const ok = m.memberKey.cut ? ctx.conclusively(run) : run();
+    if (trail && trail.length > mark)
+      record((this.keyRecords ??= new Map()), m, index, trail.splice(mark));
+    return ok;
+  }
+
+  valueMatches(m: MapEntryMatcher, index: number, depth: number): boolean {
+    const { path, ctx } = this;
+    const [key, value] = this.map.entries[index]!;
+    const { trail } = ctx;
+    const mark = trail?.length ?? 0;
+    const valuePath = [...path, keySeg(key, index)];
+    const ok = matchOnce(value, m.type, m.env, ctx, depth, () =>
+      matchType(value, m.type, m.env, valuePath, ctx, depth + 1)
+    );
+    if (trail && trail.length > mark)
+      record((this.valueRecords ??= new Map()), m, index, trail.splice(mark));
+    return ok;
+  }
+
+  isLiteral({ memberKey }: MapEntryMatcher): boolean {
+    return literalKeyOf(memberKey) !== undefined;
+  }
+
+  literalEntries({ memberKey }: MapEntryMatcher): number[] | undefined {
+    const key = literalKeyOf(memberKey);
+    return key === undefined ? undefined : (this.entriesByKey().get(key) ?? []);
+  }
+
+  hasSameKeys(): boolean {
+    for (const same of this.entriesByKey().values())
+      if (same.length > 1) return true;
+    return false;
+  }
+
+  /** The entries whose keys are text or integers, by that. */
+  private entriesByKey(): Map<string | bigint, number[]> {
+    if (this.byKey) return this.byKey;
+    this.byKey = new Map();
+    for (let i = 0; i < this.size; i++) {
+      const key = viewItem(this.map.entries[i]![0], this.ctx);
+      const value = textValue(key) ?? intValueOf(key);
+      if (value === undefined) continue;
+      const same = this.byKey.get(value);
+      if (same) same.push(i);
+      else this.byKey.set(value, [i]);
+    }
+    return this.byKey;
+  }
+
+  entriesToTry(m: MapEntryMatcher): number[] | undefined {
+    return this.elided.length === 0 && this.size > 32
+      ? this.literalEntries(m)
+      : undefined;
+  }
+
+  cutMismatch(m: MapEntryMatcher, index: number): void {
+    const [key, value] = this.map.entries[index]!;
+    this.ctx.fail(
+      [...this.path, keySeg(key, index)],
+      value,
       m.node,
-      'group entry without a member key cannot match a map entry'
+      `value for ${describeKey(m.memberKey)} does not match`
     );
   }
-  let count = 0;
-  for (
-    let i = consumed.first;
-    i < map.entries.length && count < m.occur.max;
-    i++
-  ) {
-    if (consumed.members[i]) continue;
-    const [key, value] = map.entries[i]!;
-    if (!keyMatches(m.memberKey, key, m.env, path, ctx, depth)) continue;
-    const valuePath = [...path, keySeg(key, i)];
-    if (matchType(value, m.type, m.env, valuePath, ctx, depth + 1)) {
-      consumed.add(i, { memberKey: m.memberKey, type: m.type, env: m.env });
-      count++;
+
+  step(): void {
+    this.ctx.step();
+  }
+
+  /** The members the entries went to, leaving their records on the trail. */
+  accept(
+    owners: readonly (Slot<MapEntryMatcher> | undefined)[]
+  ): (MapMember | false)[] {
+    return owners.map((owner, i) => {
+      if (!owner) return false;
+      const m = owner.member;
+      const { trail } = this.ctx;
+      if (trail) {
+        appendRecords(trail, this.keyRecords?.get(m)?.get(i));
+        appendRecords(trail, this.valueRecords?.get(m)?.get(i));
+      }
+      return m;
+    });
+  }
+}
+
+/**
+ * The text or integer a member key stands for, written either way: `1:` or
+ * `1 =>`.
+ */
+function literalKeyOf(mk: CddlMemberKey): string | bigint | undefined {
+  if (mk.kind === 'bareword') return mk.key;
+  let value: CddlType2;
+  if (mk.kind === 'value') value = mk.key;
+  else if (mk.key.op) return undefined;
+  else value = mk.key.target;
+  if (value.kind !== 'value') return undefined;
+  if (value.type === 'text') return value.value;
+  return value.type === 'int' ? BigInt(value.value) : undefined;
+}
+
+type EntryRecords = Map<MapEntryMatcher, Map<number, readonly TagRecord[]>>;
+
+function record(
+  to: EntryRecords,
+  m: MapEntryMatcher,
+  index: number,
+  records: readonly TagRecord[]
+): void {
+  let byIndex = to.get(m);
+  if (!byIndex) to.set(m, (byIndex = new Map()));
+  byIndex.set(index, records);
+}
+
+function appendRecords(
+  trail: TagRecord[],
+  records: readonly TagRecord[] = NO_RECORDS
+): void {
+  // Not spread as arguments: there can be too many for that
+  for (const r of records) trail.push(r);
+}
+
+/** What an item came to when matched with a type. */
+interface NestedMatch {
+  readonly type: object | string;
+  readonly env: Env;
+  // The state of the context that makes a difference
+  readonly passOn: boolean;
+  readonly infer: boolean;
+  readonly layer: number;
+  // The outcome, and all that is to happen to the context again
+  readonly ok: boolean;
+  readonly records: readonly TagRecord[];
+  readonly failure: Failure | undefined;
+  readonly couldPassOn: boolean;
+  /** How much deeper than the item it went, for `maxDepth`. */
+  readonly levels: number;
+}
+
+const NO_RECORDS: readonly TagRecord[] = [];
+
+/** How many of them are kept for one item: only so many types recur. */
+const MAX_NESTED_MATCHES = 32;
+
+/**
+ * Match a map key or value with `type` by means of `fn`, unless that has been
+ * done before: an entry can be matched several times — with one member after
+ * another, for different numbers of occurrences, and again when entries may
+ * be passed on. That would multiply with each level of nesting.
+ *
+ * Small items with nothing nested in them are quicker to match than to
+ * remember.
+ */
+function matchOnce(
+  item: CborItem,
+  type: CddlType | CddlType1,
+  env: Env,
+  ctx: Ctx,
+  depth: number,
+  fn: () => boolean
+): boolean {
+  if (!isWorthRemembering(item)) return fn();
+  const id = typeIdentity(type, env, ctx);
+  const { passOn, infer, trail } = ctx;
+  const layer = ctx.inferLayers.get(item) ?? 0;
+  let known = ctx.nested.get(item);
+  if (!known) ctx.nested.set(item, (known = []));
+  let match = known.find(
+    (m) =>
+      m.type === id.type &&
+      m.env === id.env &&
+      m.passOn === passOn &&
+      m.infer === infer &&
+      m.layer === layer
+  );
+  if (!match) {
+    const { best, couldPassOn, deepest } = ctx;
+    const mark = trail?.length ?? 0;
+    ctx.best = undefined;
+    ctx.couldPassOn = false;
+    ctx.deepest = -Infinity;
+    const ok = fn();
+    match = {
+      ...id,
+      passOn,
+      infer,
+      layer,
+      ok,
+      records: trail && trail.length > mark ? trail.splice(mark) : NO_RECORDS,
+      failure: ctx.best,
+      couldPassOn: ctx.couldPassOn,
+      levels: ctx.deepest - depth,
+    };
+    known.push(match);
+    if (known.length > MAX_NESTED_MATCHES) known.shift();
+    ctx.best = best;
+    ctx.couldPassOn = couldPassOn;
+    ctx.deepest = deepest;
+  }
+  // It may have been less deep the last time
+  ctx.checkDepth(depth + match.levels);
+  ctx.failAgain(match.failure);
+  ctx.couldPassOn ||= match.couldPassOn;
+  if (trail) appendRecords(trail, match.records);
+  return match.ok;
+}
+
+/** How many entries or tags of an item are looked at to see what is in it. */
+const SMALL = 32;
+
+/**
+ * Whether an item is a map or array that is large or has another one in it.
+ * As this is asked each time the item is matched, it must not take longer
+ * for larger items.
+ */
+function isWorthRemembering(item: CborItem): boolean {
+  const content = untagged(item);
+  if (content instanceof CborArray)
+    return content.items.length > SMALL || content.items.some(isMapOrArray);
+  if (content instanceof CborMap)
+    return (
+      content.entries.length > SMALL ||
+      content.entries.some(([k, v]) => isMapOrArray(k) || isMapOrArray(v))
+    );
+  return content instanceof CborTag;
+}
+
+function isMapOrArray(item: CborItem): boolean {
+  const content = untagged(item);
+  return (
+    content instanceof CborMap ||
+    content instanceof CborArray ||
+    content instanceof CborTag
+  );
+}
+
+/** What is in the tags around an item, unless there are too many of them. */
+function untagged(item: CborItem): CborItem {
+  item = unwrapAppSeq(item);
+  for (let i = 0; i < SMALL && item instanceof CborTag; i++)
+    item = unwrapAppSeq(item.content);
+  return item;
+}
+
+/** Identifies a type: the same for all references to one of the rules. */
+function typeIdentity(
+  type: CddlType | CddlType1,
+  env: Env,
+  ctx: Ctx
+): { type: object | string; env: Env } {
+  for (;;) {
+    let t1: CddlType1;
+    if (type.kind === 'type1') t1 = type;
+    else if (type.alternatives.length === 1) t1 = type.alternatives[0]!;
+    else break;
+    const { op, target } = t1;
+    if (op || target.kind !== 'ref') break;
+    const bound = target.genericArgs ? undefined : env?.get(target.name);
+    if (bound) {
+      type = bound.type1;
+      env = bound.env;
       continue;
     }
-    if (m.memberKey.cut) {
-      // Cut: the key committed this entry to this member; a value
-      // mismatch fails the whole map (§3.5.4).
-      return ctx.fail(
-        valuePath,
-        value,
-        m.node,
-        `value for ${describeKey(m.memberKey)} does not match`
-      );
-    }
+    // Failures in a rule of the prelude are those of the reference
+    if (!ctx.schema.rules.has(target.name)) break;
+    return { type: ctx.typeIds.ofRef(target, env), env: undefined };
   }
-  if (count < m.occur.min)
-    return ctx.fail(
-      path,
-      map,
-      m.node,
-      `missing required entry ${describeKey(m.memberKey)}`
-    );
-  return true;
+  return { type, env };
 }
 
 function keyMatches(
@@ -2424,15 +2783,17 @@ function keyMatches(
   ctx: Ctx,
   depth: number
 ): boolean {
-  key = unwrapAppSeq(key);
-  if (key instanceof CborEllipsis) return true;
+  const viewed = viewItem(key, ctx);
+  if (viewed instanceof CborEllipsis) return true;
   switch (mk.kind) {
     case 'bareword':
-      return textValue(key) === mk.key;
+      return textValue(viewed) === mk.key;
     case 'value':
-      return matchesLiteral(key, mk.key);
+      return matchesLiteral(viewed, mk.key);
     case 'type1':
-      return matchType1(key, mk.key, env, path, ctx, depth + 1);
+      return matchOnce(key, mk.key, env, ctx, depth, () =>
+        matchType1(key, mk.key, env, path, ctx, depth + 1)
+      );
   }
 }
 
