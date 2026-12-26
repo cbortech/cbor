@@ -42,6 +42,7 @@ import {
   type ByteCommentSyntax,
 } from './serialize-utils';
 import { b32, h32 } from '../extensions/b32';
+import cbordata from '../extensions/cbordata';
 import { parseHexFloat } from '../utils/hexfloat';
 import { hexToBytes } from '../utils/hex';
 import { LineIndex } from '../utils/lines';
@@ -1067,7 +1068,7 @@ class CDNParser {
               result.ednSource = tok.raw + appStrEiRaw;
             return result;
           } catch (e) {
-            if (this._options.strict !== false) throw e;
+            if (this._options.strict !== false) throw errorAt(e, tok);
             if (this._pendingWarnings.length === warnsBefore)
               this._warn(e instanceof Error ? e.message : String(e), tok);
             return new CborUnresolvedAppExt(tok.appPrefix!, [
@@ -1162,7 +1163,7 @@ class CDNParser {
             }
             return result;
           } catch (e) {
-            if (this._options.strict !== false) throw e;
+            if (this._options.strict !== false) throw errorAt(e, tok);
             if (this._pendingWarnings.length === warnsBefore)
               this._warn(e instanceof Error ? e.message : String(e), tok);
             return new CborUnresolvedAppExt(tok.appPrefix!, items);
@@ -1221,9 +1222,14 @@ class CDNParser {
     if (n > 0xffff_ffff_ffff_ffffn) {
       if (this.t.peek().type === 'LPAREN')
         this._fail('tag number exceeds maximum uint64', tok);
+      // No indicator is wide enough
+      if (encodingWidth !== undefined)
+        this._validateEncodingFit(n, encodingWidth, tok);
       return new CborBigUint(n);
     }
     if (n < -(0xffff_ffff_ffff_ffffn + 1n)) {
+      if (encodingWidth !== undefined)
+        this._validateEncodingFit(-(n + 1n), encodingWidth, tok);
       return new CborBigNint(n);
     }
 
@@ -1255,7 +1261,14 @@ class CDNParser {
       const tagNum = intNode.value;
       const ext = this.extByTag.get(tagNum);
       if (ext?.parseTag) {
-        const result = ext.parseTag(tagNum, content);
+        let result: CborItem | undefined;
+        try {
+          result = ext.parseTag(tagNum, content);
+        } catch (e) {
+          // The decoder's errors for invalid bytes in `24(h'...')`
+          if (ext === cbordata && isPlain(e, Error)) throw positioned(e, tok);
+          throw errorAt(e, tok);
+        }
         if (result !== undefined) {
           if (result instanceof CborTag) {
             if (
@@ -1859,6 +1872,11 @@ class CDNParser {
     const n = Number(parseBigInt(numStr));
     if (n < 0 || n > 255)
       this._fail(`simple value ${numStr} is out of range (0–255)`, numTok);
+    if (n >= 24 && n <= 31)
+      this._warnOrFail(
+        `simple value ${numStr} is reserved (24–31) and has no valid encoding`,
+        numTok
+      );
     this.expect('RPAREN');
     return new CborSimple(n, { ednSource: numTok.raw });
   }
@@ -2014,7 +2032,7 @@ class CDNParser {
   /** Parses `(_ chunk, chunk, ...)` — indefinite byte or text string. */
   private parseIndefGroup():
     CborIndefiniteByteString | CborIndefiniteTextString {
-    this.t.consume(); // (
+    const open = this.t.consume(); // (
     const next = this.t.peek();
     if (next.type === 'UNDERSCORE') {
       this.t.consume(); // _
@@ -2041,6 +2059,9 @@ class CDNParser {
     const setupWarnings = this._pendingWarnings.splice(0);
 
     const chunks: CborItem[] = [];
+    // Where the first chunk is, and the first of another type than that one
+    let firstTok = open;
+    let mixedTok: Token | undefined;
     let blankLineBoundary = this.t.lastEndOffset;
     while (this.t.peek().type !== 'RPAREN') {
       if (chunks.length > 0) {
@@ -2054,17 +2075,26 @@ class CDNParser {
           );
         }
       }
+      const chunkTok = this.t.peek();
       const chunk = this.parseValue();
       if (hasBlankLineBetween(this.t.source, blankLineBoundary, chunk.start!))
         chunk.blankLineBefore = true;
       blankLineBoundary = chunk.end!;
       chunks.push(chunk);
+      if (chunks.length === 1) firstTok = chunkTok;
+      else if (
+        chunk instanceof CborByteString !==
+          chunks[0] instanceof CborByteString ||
+        chunk instanceof CborTextString !== chunks[0] instanceof CborTextString
+      )
+        mixedTok ??= chunkTok;
     }
     this.expect('RPAREN');
 
     if (chunks.length === 0)
       this._fail(
-        'empty indefinite group (_ ) is ambiguous; use \'\'_ for bytes or ""_ for text'
+        'empty indefinite group (_ ) is ambiguous; use \'\'_ for bytes or ""_ for text',
+        open
       );
 
     const first = chunks[0];
@@ -2074,7 +2104,8 @@ class CDNParser {
       const byteChunks = chunks.map((c, i) => {
         if (c instanceof CborByteString) return c;
         this._fail(
-          `indefinite byte string chunk ${i} must be a byte string, not a text string`
+          `indefinite byte string chunk ${i} must be a byte string, not a text string`,
+          mixedTok
         );
       });
       const result = new CborIndefiniteByteString(byteChunks);
@@ -2085,14 +2116,18 @@ class CDNParser {
       const textChunks = chunks.map((c, i) => {
         if (c instanceof CborTextString) return c;
         this._fail(
-          `indefinite text string chunk ${i} must be a text string, not a byte string`
+          `indefinite text string chunk ${i} must be a text string, not a byte string`,
+          mixedTok
         );
       });
       const result = new CborIndefiniteTextString(textChunks);
       if (setupWarnings.length > 0) result.warnings = setupWarnings;
       return result;
     }
-    this._fail('indefinite group chunks must be byte strings or text strings');
+    this._fail(
+      'indefinite group chunks must be byte strings or text strings',
+      firstTok
+    );
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────
@@ -2318,6 +2353,29 @@ class CDNParser {
     if (tok) this.t.reportHeldWarnings(tok);
     throw syntaxErrorAt(msg, tok);
   }
+}
+
+/**
+ * What an extension has thrown, with the position of `tok` if it is a plain
+ * `SyntaxError`. Other errors may be of a class that the caller looks for.
+ */
+function errorAt(error: unknown, tok: Token): unknown {
+  return isPlain(error, SyntaxError) ? positioned(error, tok) : error;
+}
+
+function isPlain(
+  error: unknown,
+  type: ErrorConstructor | SyntaxErrorConstructor
+): error is Error {
+  return (
+    error instanceof type && Object.getPrototypeOf(error) === type.prototype
+  );
+}
+
+function positioned(cause: Error, tok: Token): CdnSyntaxError {
+  const error = syntaxErrorAt(cause.message, tok);
+  error.cause = cause;
+  return error;
 }
 
 function syntaxErrorAt(msg: string, tok?: Token): CdnSyntaxError {

@@ -1160,6 +1160,31 @@ describe('parseCDN — simple values', () => {
       );
     }
   );
+
+  test.each(['24', '31', '0x18'])('simple(%s) is reserved', (arg) => {
+    const text = `[1, simple(${arg})]`;
+    expect(() => parseCDN(text)).toThrow(
+      expect.objectContaining({
+        name: 'CdnSyntaxError',
+        message: expect.stringContaining('is reserved'),
+        offset: 11,
+        endOffset: 11 + arg.length,
+      })
+    );
+    // Kept, as `fromCBOR()` does with `strict: false`
+    const warnings: ParseWarning[] = [];
+    const node = parseCDN(text, {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings).toMatchObject([{ offset: 11 }]);
+    expect(toHex(node.toCBOR())).toBe(`8201f8${arg === '31' ? '1f' : '18'}`);
+  });
+
+  test.each([23, 32])('simple(%i) is not reserved', (n) => {
+    const bytes = parseCDN(`simple(${n})`).toCBOR();
+    expect((decodeCBOR(bytes) as CborSimple).value).toBe(n);
+  });
 });
 
 // ─── Whitespace tolerance ─────────────────────────────────────────────────────
@@ -1507,6 +1532,94 @@ describe('parseCDN — errors', () => {
   });
 });
 
+describe('parseCDN — position of errors', () => {
+  class CustomError extends SyntaxError {}
+  const throws = (error: unknown) => ({
+    appStringPrefixes: ['bad'],
+    tagNumbers: [123n],
+    parseAppString() {
+      throw error;
+    },
+    parseAppSequence() {
+      throw error;
+    },
+    parseTag() {
+      throw error;
+    },
+  });
+
+  test.each([
+    ["ip'x'", 0, 5],
+    ["ip<<'x'>>", 0, 4],
+    ["float'zz'", 0, 9],
+    ["ip<<h'ff'>>", 0, 4],
+    ["IP<<h'ff'>>", 0, 4],
+    ["dt<<h'ff'>>", 0, 4],
+    ["DT<<h'ff'>>", 0, 4],
+    ["cri<<h'ff'>>", 0, 5],
+    ["CRI<<h'ff'>>", 0, 5],
+    ["24(h'ff')", 0, 2],
+    ["float''_1", 0, 7],
+    // Was 1.0, without the last byte
+    ["float'3ff0000000000000ff'_1", 0, 25],
+    ['(_ 1)', 3, 4],
+    ["(_ h'01', 'a', \"b\", 1)", 15, 18],
+    ['(_ "a", 1, h\'01\')', 8, 9],
+    ['(_ )', 0, 1],
+  ])('%s', (text, start, end) => {
+    expect(() => parseCDN(`[1,\n ${text}]`)).toThrow(
+      expect.objectContaining({
+        name: 'CdnSyntaxError',
+        offset: 5 + start,
+        endOffset: 5 + end,
+        line: 2,
+        column: 2 + start,
+      })
+    );
+  });
+
+  test.each(["bad'x'", 'bad<<1>>', '123(1)'])(
+    'an error thrown by an extension: %s',
+    (item) => {
+      const parse = (error: unknown) => {
+        try {
+          parseCDN(`[1, ${item}]`, { extensions: [throws(error)] });
+        } catch (e) {
+          return e;
+        }
+      };
+      const plain = new SyntaxError('no');
+      const thrown = parse(plain) as CdnSyntaxError;
+      expect(thrown).toBeInstanceOf(CdnSyntaxError);
+      expect(thrown.message).toBe('EDN parse error at line 1, column 5: no');
+      expect(thrown.offset).toBe(4);
+      expect(thrown.cause).toBe(plain);
+      // These may be what the caller looks for
+      for (const error of [new CustomError('no'), new TypeError('no'), 'no'])
+        expect(parse(error)).toBe(error);
+    }
+  );
+
+  test('an extension for tag 24 is not the built-in one', () => {
+    const error = new Error('no');
+    expect(() =>
+      parseCDN("24(h'ff')", {
+        extensions: [{ ...throws(error), tagNumbers: [24n] }],
+      })
+    ).toThrow(error);
+  });
+
+  test('strict: false still warns with the message of the extension', () => {
+    const warnings: ParseWarning[] = [];
+    parseCDN("[1, bad'x']", {
+      strict: false,
+      extensions: [throws(new SyntaxError('no'))],
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings).toMatchObject([{ message: 'no', offset: 4 }]);
+  });
+});
+
 // ─── Encoding indicators ──────────────────────────────────────────────────────
 
 describe('parseCDN — encoding indicators on integers', () => {
@@ -1549,6 +1662,27 @@ describe('parseCDN — encoding indicators on integers', () => {
     expect(n).toBeInstanceOf(CborUint);
     expect(n.value).toBe(255n);
     expect(n.encodingWidth).toBe(1);
+  });
+
+  test.each([
+    '18446744073709551616_3',
+    '18446744073709551616_i',
+    '0x10000000000000000_1',
+    '-18446744073709551617_0',
+  ])('no indicator fits a bignum: %s', (text) => {
+    expect(() => parseCDN(text)).toThrow(/does not fit in encoding indicator/);
+    const warnings: ParseWarning[] = [];
+    const node = parseCDN(text, {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings).toMatchObject([{ offset: 0 }]);
+    expect(node.toCDN()).toBe(parseCDN(text.slice(0, -2)).toCDN());
+  });
+
+  test('the largest integers that are not bignums keep _3', () => {
+    for (const text of ['18446744073709551615_3', '-18446744073709551616_3'])
+      expect(parseCDN(text).toCDN()).toBe(text);
   });
 });
 
