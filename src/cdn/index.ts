@@ -16,6 +16,7 @@
 
 import { Tokenizer, type Token, type EdnComment } from './tokenizer';
 import { CdnSyntaxError } from './errors';
+import { positionAt } from '../utils/lines';
 
 export type { Token, TokenType, EdnComment } from './tokenizer';
 export { CdnSyntaxError } from './errors';
@@ -82,16 +83,7 @@ export function tokenizeLenient(text: string): TokenizeLenientResult {
         : new CdnSyntaxError(e instanceof Error ? e.message : String(e));
     const start = tokenizer.lastEndOffset;
     if (start < text.length) {
-      let line = 1;
-      let col = 1;
-      for (let i = 0; i < start; i++) {
-        if (text[i] === '\n') {
-          line++;
-          col = 1;
-        } else {
-          col++;
-        }
-      }
+      const { line, column: col } = positionAt(text, start);
       tokens.push({
         type: 'ERROR',
         value: text.slice(start),

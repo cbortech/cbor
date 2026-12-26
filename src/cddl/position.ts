@@ -1,3 +1,5 @@
+import { positionAt as findPosition } from '../utils/lines';
+
 /**
  * Convert a character offset (as carried by CDDL AST nodes, CddlWarning,
  * and CddlValidationError.schemaStart/schemaEnd or start/end for CDN input)
@@ -11,14 +13,5 @@ export function positionAt(
   text: string,
   offset: number
 ): { line: number; column: number } {
-  const end = Math.max(0, Math.min(offset, text.length));
-  let line = 1;
-  let lineStart = 0;
-  for (let i = 0; i < end; i++) {
-    if (text.charCodeAt(i) === 0x0a) {
-      line++;
-      lineStart = i + 1;
-    }
-  }
-  return { line, column: end - lineStart + 1 };
+  return findPosition(text, offset);
 }

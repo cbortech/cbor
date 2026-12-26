@@ -7,6 +7,7 @@
 
 import { CdnSyntaxError } from './errors';
 import { bytesToHex } from '../utils/hex';
+import { positionAt } from '../utils/lines';
 
 export type TokenType =
   | 'INTEGER'
@@ -74,9 +75,34 @@ export interface SqstrToken extends Token {
 export interface TokenizerOptions {
   /** Character offset at which tokenization starts. */
   offset?: number;
+  /**
+   * The position of `offset`, if known or not needed. Otherwise it is worked
+   * out from all the text before it.
+   */
+  position?: { line: number; column: number };
   /** When true, RS (U+001E, RFC 7464 record separator) is treated as whitespace. */
   skipRS?: boolean;
+  /**
+   * When true, input that can't be read ends the tokens as if there was
+   * nothing more, and `throwHeldError()` is what throws. So something before
+   * it can still be completed that needs a look at the next token.
+   */
+  holdErrors?: boolean;
+  /**
+   * Call `onEscapeWarning` when a token is consumed, not already when it is
+   * peeked at: for all the warnings of the token, or only for the first, which
+   * is enough if that one throws.
+   */
+  holdWarnings?: 'first' | 'all';
 }
+
+type EscapeWarning = [
+  msg: string,
+  offset: number,
+  line: number,
+  col: number,
+  endOffset: number,
+];
 
 export interface EdnComment {
   kind: 'line' | 'block';
@@ -104,23 +130,6 @@ function offsetAt(input: string, line: number, col: number): number {
   return input.length;
 }
 
-function positionAt(
-  input: string,
-  offset: number
-): { line: number; col: number } {
-  let line = 1;
-  let col = 1;
-  for (let i = 0; i < offset; i++) {
-    if (input[i] === '\n') {
-      line++;
-      col = 1;
-    } else {
-      col++;
-    }
-  }
-  return { line, col };
-}
-
 // ─── Scanning helpers (hot path) ─────────────────────────────────────────────
 //
 // Token content is consumed in bulk runs: a charCodeAt loop locates the next
@@ -143,6 +152,8 @@ export class Tokenizer {
   private line: number;
   private col: number;
   private _peeked: Token | null = null;
+  private readonly holdErrors: boolean;
+  private _heldError: { readonly error: unknown } | undefined;
   private _lastConsumedEndOffset: number;
   private readonly skipRS: boolean;
   /** Comments encountered while scanning, appended in source order. */
@@ -153,40 +164,88 @@ export class Tokenizer {
    * (offset, line, column) plus the offset just past the escape sequence, so
    * the parser can forward it as a range-carrying ParseWarning.
    */
-  onEscapeWarning?: (
-    msg: string,
-    offset: number,
-    line: number,
-    col: number,
-    endOffset: number
-  ) => void;
+  onEscapeWarning?: (...warning: EscapeWarning) => void;
+  private readonly holdWarnings: 'first' | 'all' | undefined;
+  /** Those of the latest token (`holdWarnings`). */
+  private _heldWarnings: EscapeWarning[] = [];
+
   constructor(
     private readonly input: string,
     options?: TokenizerOptions
   ) {
     const offset = options?.offset ?? 0;
     this.skipRS = options?.skipRS ?? false;
+    this.holdErrors = options?.holdErrors ?? false;
+    this.holdWarnings = options?.holdWarnings;
     if (!Number.isInteger(offset) || offset < 0 || offset > input.length)
       throw new RangeError(
         `EDN parse offset must be an integer between 0 and ${input.length}`
       );
-    const position = positionAt(input, offset);
+    const position = options?.position ?? positionAt(input, offset);
     this.pos = offset;
     this.line = position.line;
-    this.col = position.col;
+    this.col = position.column;
     this._lastConsumedEndOffset = offset;
   }
 
   peek(): Token {
-    if (this._peeked === null) this._peeked = this._readNext();
+    if (this._peeked === null) this._peeked = this._scan();
     return this._peeked;
   }
 
   consume(): Token {
-    const tok = this._peeked !== null ? this._peeked : this._readNext();
+    const tok = this._peeked !== null ? this._peeked : this._scan();
     this._peeked = null;
     this._lastConsumedEndOffset = tok.endOffset;
+    if (this._heldWarnings.length > 0) this._reportHeldWarnings();
     return tok;
+  }
+
+  private _scan(): Token {
+    if (!this._heldError)
+      try {
+        return this._readNext();
+      } catch (error) {
+        if (!this.holdErrors) {
+          this._reportHeldWarnings();
+          throw error;
+        }
+        this._heldError = { error };
+      }
+    const { line, col, pos } = this;
+    return {
+      type: 'EOF',
+      value: '',
+      raw: '',
+      line,
+      col,
+      offset: pos,
+      endOffset: pos,
+    };
+  }
+
+  /** Throw the error that the tokens ended with, if any (`holdErrors`). */
+  throwHeldError(): void {
+    if (!this._heldError) return;
+    this._reportHeldWarnings();
+    throw this._heldError.error;
+  }
+
+  private _warnOfEscape(...warning: EscapeWarning): void {
+    if (!this.holdWarnings) this.onEscapeWarning?.(...warning);
+    else if (this.holdWarnings === 'all' || this._heldWarnings.length === 0)
+      this._heldWarnings.push(warning);
+  }
+
+  /** Report the warnings of `token` if it was only peeked at (`holdWarnings`). */
+  reportHeldWarnings(token: Token): void {
+    if (token === this._peeked) this._reportHeldWarnings();
+  }
+
+  private _reportHeldWarnings(): void {
+    const warnings = this._heldWarnings;
+    this._heldWarnings = [];
+    for (const warning of warnings) this.onEscapeWarning?.(...warning);
   }
 
   /** Character offset just past the last character of the most recently consumed token. */
@@ -517,10 +576,10 @@ export class Tokenizer {
     return -1; // not a comment
   }
 
-  /** Skip content until a closing `/` (CDN block comment). */
+  /** Skip the rest of a CDN block comment after `/`, up to a closing `/`. */
   private _skipBlockCommentSlash(): void {
     const line = this.line,
-      col = this.col;
+      col = this.col - 1;
     while (!this._eof()) {
       if (this._ch() === '\\') {
         this._advance();
@@ -534,10 +593,10 @@ export class Tokenizer {
     this._advance(); // consume closing /
   }
 
-  /** Skip content until a closing `*\/` (JSONC block comment). */
+  /** Skip the rest of a JSONC block comment after `/*`, up to `*\/`. */
   private _skipBlockCommentStar(): void {
     const line = this.line,
-      col = this.col;
+      col = this.col - 2;
     while (!this._eof()) {
       if (this._ch() === '*' && (this.input[this.pos + 1] ?? '') === '/') {
         this._advance();
@@ -662,7 +721,7 @@ export class Tokenizer {
             // Non-standard JS escape sequences — accepted when onEscapeWarning is set.
             if (this.onEscapeWarning) {
               if (e === '0') {
-                this.onEscapeWarning(
+                this._warnOfEscape(
                   '\\0 is a non-standard escape sequence; use \\u0000 instead',
                   eOffset,
                   eLine,
@@ -673,7 +732,7 @@ export class Tokenizer {
                 break;
               }
               if (e === 'v') {
-                this.onEscapeWarning(
+                this._warnOfEscape(
                   '\\v is a non-standard escape sequence; use \\u000b instead',
                   eOffset,
                   eLine,
@@ -697,7 +756,7 @@ export class Tokenizer {
                 this._advance();
                 this._advance();
                 const codePoint = parseInt(h1 + h2, 16);
-                this.onEscapeWarning(
+                this._warnOfEscape(
                   `\\x${h1}${h2} is a non-standard escape sequence; use \\u00${h1}${h2} instead`,
                   eOffset,
                   eLine,
@@ -709,7 +768,7 @@ export class Tokenizer {
               }
               // Cross-quote delimiter (e.g. \" inside '...' or \' inside "...")
               if (e === '"' || e === "'") {
-                this.onEscapeWarning(
+                this._warnOfEscape(
                   `\\${e} inside ${quote === '"' ? 'double' : 'single'}-quoted string is non-standard`,
                   eOffset,
                   eLine,
@@ -722,7 +781,7 @@ export class Tokenizer {
               // JS line continuation: \ + LF / CR / CRLF → nothing added
               if (e === '\n' || e === '\r') {
                 if (e === '\r' && this._ch() === '\n') this._advance(); // consume CRLF
-                this.onEscapeWarning(
+                this._warnOfEscape(
                   'line continuation (\\<newline>) is non-standard; the newline is ignored',
                   eOffset,
                   eLine,
@@ -732,7 +791,7 @@ export class Tokenizer {
                 break;
               }
               // Identity escape: \X → X (JS accepts any \X as just X)
-              this.onEscapeWarning(
+              this._warnOfEscape(
                 `\\${e} is an unknown escape sequence; interpreted as '${e}'`,
                 eOffset,
                 eLine,
@@ -791,7 +850,7 @@ export class Tokenizer {
       if (quote === "'" && cp >= 0x20 && cp <= 0x7e) {
         const msg = `\\u escape for printable ASCII U+${cp.toString(16).padStart(4, '0').toUpperCase()} is not allowed in single-quoted strings (§6.1 hexchar-s)`;
         if (this.onEscapeWarning) {
-          this.onEscapeWarning(
+          this._warnOfEscape(
             msg,
             bsOffset ?? this.pos,
             bsLine ?? line,
