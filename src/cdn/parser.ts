@@ -16,6 +16,7 @@ import type {
   FromCDNOptions,
   CborExtension,
   ParseWarning,
+  FromCDNSeqOptions,
 } from '../types';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
@@ -43,6 +44,7 @@ import {
 import { b32, h32 } from '../extensions/b32';
 import { parseHexFloat } from '../utils/hexfloat';
 import { hexToBytes } from '../utils/hex';
+import { LineIndex } from '../utils/lines';
 import { base64ToBytes } from '../utils/base64';
 import { float64ToFloat16Bits, float16BitsToFloat64 } from '../utils/float16';
 import { resolveBuiltinExtensions } from '../extensions/builtins';
@@ -66,16 +68,112 @@ const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
 export function parseCDN(text: string, options?: FromCDNOptions): CborItem {
   const tokenizer = new Tokenizer(text, {
     offset: options?.offset,
-    skipRS: (options as (FromCDNOptions & { _skipRS?: boolean }) | undefined)
-      ?._skipRS,
+    holdWarnings: options?.strict === false ? 'all' : undefined,
   });
-  const parser = new CDNParser(tokenizer, options ?? {});
-  const node = parser.parse();
-  if (shouldEmitComments(options) || options?.preserveAll) {
-    attachComments(node, tokenizer.comments, text);
-    promoteEllipsisTailComments(node);
-  }
+  const node = new CDNParser(tokenizer, options ?? {}).parse();
+  if (keepsComments(options))
+    addComments(node, tokenizer.comments, text, new LineIndex(text));
   return node;
+}
+
+/**
+ * Parse the items of a CDN Sequence one by one.
+ *
+ * With `strict: false`, problems are passed to `report` instead of thrown;
+ * for one that there is no going on after (`fatal`), the sequence ends.
+ */
+export function* parseCDNSeq(
+  text: string,
+  options: FromCDNSeqOptions,
+  report: (warning: ParseWarning) => void
+): Generator<CborItem> {
+  const tokenizer = new Tokenizer(text, {
+    // RS (U+001E) is what separates the items of an RFC 7464 sequence
+    skipRS: true,
+    // The parser looks at what follows an item to see that it is complete.
+    // If that can't be read, it isn't a problem of the item.
+    holdErrors: true,
+    holdWarnings: options.strict === false ? 'all' : 'first',
+  });
+  const parser = new CDNParser(tokenizer, options);
+  const lines = new LineIndex(text);
+  const { comments } = tokenizer;
+  const strict = options.strict !== false;
+  const violation = (message: string, tok: Token): void => {
+    const position = tokenPosition(tok);
+    if (strict) throw new CdnSyntaxError(message, position);
+    report({ message, ...position });
+  };
+  let start: Partial<ReturnType<typeof tokenPosition>> = { offset: 0 };
+  try {
+    // A comma after the last item is fine, but not one before the first
+    if (tokenizer.peek().type === 'COMMA')
+      violation('leading comma in CDN sequence', tokenizer.consume());
+    while (tokenizer.peek().type !== 'EOF') {
+      const first = tokenizer.peek();
+      start = { offset: first.offset, line: first.line, column: first.col };
+      const item = parser.parseNext();
+      const end = tokenizer.lastEndOffset;
+      // To get all the comments that belong to it, look at what follows
+      let next = tokenizer.peek();
+      const separated = next.type === 'EOF' || next.offset !== end;
+      const comma = next.type === 'COMMA';
+      if (comma) {
+        tokenizer.consume();
+        next = tokenizer.peek();
+      }
+      // Drop the comments that are done with: there can be a lot of them
+      if (keepsComments(options)) {
+        // Those on later lines belong to the next item
+        const line = lines.lineAt(end);
+        let own = comments.length;
+        while (own > 0) {
+          const comment = comments[own - 1]!;
+          if (comment.start < end || comment.line === line) break;
+          own--;
+        }
+        addComments(item, comments.splice(0, own), text, lines);
+      } else {
+        comments.splice(0);
+      }
+      yield item;
+      if (!separated && !comma)
+        violation(
+          'CDN sequence items must be separated by whitespace, comma, or comment',
+          next
+        );
+    }
+    tokenizer.throwHeldError();
+  } catch (error) {
+    if (strict) throw error;
+    const cause = error instanceof CdnSyntaxError ? error : undefined;
+    // Without a position of its own, it is somewhere in the current item
+    const { offset, line, column, endOffset } =
+      cause?.offset !== undefined ? cause : start;
+    report({
+      message: error instanceof Error ? error.message : String(error),
+      offset,
+      line,
+      column,
+      ...(endOffset !== undefined ? { endOffset } : {}),
+      fatal: true,
+      ...(cause ? { cause } : {}),
+    });
+  }
+}
+
+function keepsComments(options: FromCDNOptions | undefined): boolean {
+  return shouldEmitComments(options) || !!options?.preserveAll;
+}
+
+function addComments(
+  node: CborItem,
+  comments: readonly EdnComment[],
+  source: string,
+  lines: LineIndex
+): void {
+  attachComments(node, comments, source, lines);
+  promoteEllipsisTailComments(node);
 }
 
 // ─── Value helpers ────────────────────────────────────────────────────────────
@@ -381,7 +479,9 @@ function collectContentEncodingEdits(
     const edits: AppSeqEncodingEdit[] = [];
     if (node.indefiniteLength) return undefined;
     if (node.start !== undefined) {
-      const tokenizer = new Tokenizer(source, { offset: node.start });
+      // The position is of no interest here
+      const position = { line: 1, column: 1 };
+      const tokenizer = new Tokenizer(source, { offset: node.start, position });
       const open = tokenizer.consume();
       const next = tokenizer.peek();
       const hasIndicator = next.type === 'ENCODING_INDICATOR';
@@ -412,12 +512,12 @@ function collectContentEncodingEdits(
 
 function attachComments(
   root: CborItem,
-  comments: EdnComment[],
-  source: string
+  comments: readonly EdnComment[],
+  source: string,
+  lines: LineIndex
 ): void {
   if (comments.length === 0) return;
   const nodes = collectNodes(root);
-  const lineAt = buildLineAt(source);
 
   // Two sorted views over the pre-order node list, so each comment resolves
   // its neighbours in O(log N) instead of re-filtering and re-sorting the
@@ -435,6 +535,8 @@ function attachComments(
   // ascending start order, so pushes and pops are monotone).
   const enclosing: NodeInfo[] = [];
   let nextToPush = 0;
+  /** Offset of the last colon found between nodes and comments. */
+  let lastColon = -1;
 
   for (const [index, raw] of ordered.entries()) {
     const comment: CborComment = { ...raw };
@@ -451,14 +553,14 @@ function attachComments(
     }
     const prev = lo > 0 ? byEnd[lo - 1] : undefined;
 
-    const separatorBeforeComment = prev
-      ? source.slice(prev.end, raw.start)
-      : '';
-    if (
-      prev &&
-      lineAt(prev.end) === raw.line &&
-      !separatorBeforeComment.includes(':')
-    ) {
+    if (prev) {
+      // Look for a colon only after the comment before, which can have one
+      // in it, too. That one has the same `prev` if it comes after that.
+      const gapStart = Math.max(prev.end, ordered[index - 1]?.end ?? 0);
+      const colon = source.slice(gapStart, raw.start).lastIndexOf(':');
+      if (colon >= 0) lastColon = gapStart + colon;
+    }
+    if (prev && lines.lineAt(prev.end) === raw.line && lastColon < prev.end) {
       addComment(prev.node, 'trailing', comment);
       continue;
     }
@@ -502,7 +604,7 @@ function attachComments(
 
     if (!container || (next && next.end <= container.end)) {
       if (next) {
-        comment.sameLine = lineAt(raw.end) === lineAt(next.start);
+        comment.sameLine = lines.lineAt(raw.end) === lines.lineAt(next.start);
         addComment(next.node, 'leading', comment);
         continue;
       }
@@ -511,12 +613,10 @@ function attachComments(
     // No enclosing node and no following node: the comment lies entirely
     // after `root.end` (a comment before `root.start` is always caught by
     // the `next`-leading branch above, since `root` is itself a collected
-    // node). This happens when this parse is one item of a CDN Sequence
-    // (`allowTrailing: true`) — the tokenizer's one-token lookahead reads
-    // past this item's closing bracket into a comment that actually
-    // belongs to whatever follows. Attaching it here would duplicate the
-    // sequence-level leading-comment assignment `fromCDNSeq` already makes
-    // for the next item, so it is dropped instead of defaulting to `root`.
+    // node). This happens with `allowTrailing: true`: the tokenizer's
+    // one-token lookahead reads past this item's closing bracket into a
+    // comment that actually belongs to whatever follows, so it is dropped
+    // instead of defaulting to `root`.
     if (!container) continue;
 
     if (
@@ -659,25 +759,6 @@ function promoteEllipsisTailComments(node: CborItem): void {
     return;
   }
   if (node instanceof CborTag) promoteEllipsisTailComments(node.content);
-}
-
-function buildLineAt(source: string): (offset: number) => number {
-  const starts = [0];
-  for (let i = 0; i < source.length; i++) {
-    if (source[i] === '\n') starts.push(i + 1);
-  }
-  return (offset: number): number => {
-    let target = Math.max(0, Math.min(source.length, offset));
-    if (target > 0 && target === source.length) target--;
-    let lo = 0;
-    let hi = starts.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (starts[mid] <= target) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return hi + 1;
-  };
 }
 
 // ─── Missing-extension hints ──────────────────────────────────────────────────
@@ -827,17 +908,17 @@ class CDNParser {
         next
       );
       // Reached only in non-strict mode (_warnOrFail throws in strict mode).
-      // Drain the pending warning into the returned value's AST node so it
-      // is visible to callers that inspect node.warnings directly.
-      if (this._pendingWarnings.length > 0) {
-        value.warnings ??= [];
-        value.warnings.push(...this._pendingWarnings);
-        this._pendingWarnings = [];
-      }
       // Scan the rest of the input so that hard lexer errors in the trailing
       // content (e.g. unterminated strings) still throw regardless of the
       // strict setting.
       while (this.t.peek().type !== 'EOF') this.t.consume();
+      // Drain the pending warnings into the returned value's AST node so they
+      // are visible to callers that inspect node.warnings directly.
+      if (this._pendingWarnings.length > 0) {
+        value.warnings ??= [];
+        pushAll(value.warnings, this._pendingWarnings);
+        this._pendingWarnings = [];
+      }
     }
     return value;
   }
@@ -854,12 +935,18 @@ class CDNParser {
     }
     if (this._pendingWarnings.length > 0) {
       node.warnings ??= [];
-      for (const w of this._pendingWarnings) node.warnings.push(w);
+      pushAll(node.warnings, this._pendingWarnings);
       this._pendingWarnings = [];
     }
     node.start = start;
     node.end = this.t.lastEndOffset;
     return node;
+  }
+
+  /** Parse the next item of a sequence. */
+  parseNext(): CborItem {
+    this._hintedPrefixes.clear();
+    return this.parseValue();
   }
 
   private _parseValueNode(): CborItem {
@@ -994,8 +1081,10 @@ class CDNParser {
         this.t.consume();
         const items: CborItem[] = [];
         while (this.t.peek().type !== 'GT_GT') {
-          if (this.t.peek().type === 'EOF')
+          if (this.t.peek().type === 'EOF') {
+            this.t.throwHeldError();
             this._fail(`unterminated ${tok.appPrefix!}<<...>>`, tok);
+          }
           if (items.length > 0) {
             if (this.t.peek().type === 'COMMA') {
               this.t.consume();
@@ -2186,8 +2275,10 @@ class CDNParser {
    * mode (the default) also throws a SyntaxError at the token's location.
    */
   private _warnOrFail(msg: string, tok?: Token): void {
+    if (tok?.type === 'EOF') this.t.throwHeldError();
     this._warn(msg, tok);
-    if (this._options.strict !== false) this._fail(msg, tok);
+    // Not `_fail()`: what was reported is what has to be thrown
+    if (this._options.strict !== false) throw syntaxErrorAt(msg, tok);
   }
 
   /**
@@ -2221,8 +2312,16 @@ class CDNParser {
   }
 
   private _fail(msg: string, tok?: Token): never {
-    throw new CdnSyntaxError(msg, tok ? tokenPosition(tok) : undefined);
+    // Whatever is missing, the reason is what can't be read
+    if (tok?.type === 'EOF') this.t.throwHeldError();
+    // It is not going to be consumed
+    if (tok) this.t.reportHeldWarnings(tok);
+    throw syntaxErrorAt(msg, tok);
   }
+}
+
+function syntaxErrorAt(msg: string, tok?: Token): CdnSyntaxError {
+  return new CdnSyntaxError(msg, tok ? tokenPosition(tok) : undefined);
 }
 
 /** A token's source position in the shape shared by ParseWarning and CdnSyntaxError. */

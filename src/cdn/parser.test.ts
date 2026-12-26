@@ -1441,6 +1441,26 @@ describe('parseCDN — errors', () => {
       expect(r.items[1].warnings).toHaveLength(1);
     });
 
+    test('warning is attached to the first string, not its container', () => {
+      const array = parseCDN('["\\v" "a"]', opts) as CborArray;
+      expect(array.warnings).toBeUndefined();
+      expect(array.items[0].warnings).toHaveLength(1);
+      const map = parseCDN('{"\\v": 1}', opts) as CborMap;
+      expect(map.warnings).toBeUndefined();
+      expect(map.entries[0][0].warnings).toHaveLength(1);
+    });
+
+    test('warning of a string that is an error itself', () => {
+      const warnings: ParseWarning[] = [];
+      expect(() =>
+        parseCDN('{"a" + ip\'\\q\'}', {
+          strict: false,
+          onWarning: (w) => warnings.push(w),
+        })
+      ).toThrow(/expected string or byte string/);
+      expect(warnings).toMatchObject([{ offset: 10 }]);
+    });
+
     test('multiple escapes produce multiple warnings', () => {
       const warnings: ParseWarning[] = [];
       const r = parseCDN('"\\v\\0"', {

@@ -1,7 +1,10 @@
-import { describe, test, expect } from 'vitest';
+import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from './cbor';
 import { CdnSyntaxError } from './cdn/errors';
+import { Tokenizer } from './cdn/tokenizer';
 import type { ParseWarning } from './types';
+import type { CborItem } from './ast/CborItem';
+import { CborArray } from './ast/CborArray';
 import { CborUint } from './ast/CborUint';
 import { CborMap } from './ast/CborMap';
 
@@ -219,15 +222,14 @@ describe('CBOR.fromCDNSeq', () => {
   });
 
   test('unterminated /* between items throws in strict mode', () => {
-    // comment is in separator position (after comma), detected by skipCDNSeparator
+    // comment is in separator position (after comma), so only found after the item
     expect(() => [...CBOR.fromCDNSeq('1, /* unterminated')]).toThrow(
       SyntaxError
     );
   });
 
   test('unterminated /* comment warns and stops in non-strict mode', () => {
-    // Unterminated comment immediately after item: parseCDN throws during
-    // encoding-indicator peek; we catch it, warn, and stop — no items after the error.
+    // The item before the comment is complete, so it isn't lost
     const warnings: string[] = [];
     const items = [
       ...CBOR.fromCDNSeq('1 /* unterminated', {
@@ -236,13 +238,13 @@ describe('CBOR.fromCDNSeq', () => {
         silent: true,
       }),
     ];
-    expect(items).toHaveLength(0);
+    expect(items.map((i) => i.toJS())).toEqual([1]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('unterminated');
   });
 
   test('unterminated /* in separator warns, items before it are yielded', () => {
-    // Comment is in separator position: skipCDNSeparator detects it.
+    // Comment is in separator position: found after the item.
     // Items successfully parsed before the separator are yielded.
     const warnings: string[] = [];
     const items = [
@@ -267,7 +269,7 @@ describe('CBOR.fromCDNSeq', () => {
         silent: true,
       }),
     ];
-    expect(items).toHaveLength(0);
+    expect(items.map((i) => i.toJS())).toEqual([1]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('unterminated');
   });
@@ -327,6 +329,38 @@ describe('CBOR.fromCDNSeq', () => {
 
     test('comma-separated items keep leading comments', () => {
       expect(roundtrip('1,\n# lead\n2')).toEqual(['1', '# lead\n2']);
+    });
+
+    test('comments after the comma stay with the item before it', () => {
+      expect(roundtrip('1, # one\n[2] /* a */, /* b */\n# lead\n3,')).toEqual([
+        '1 # one',
+        '[\n  2\n] /* a */ /* b */',
+        '# lead\n3',
+      ]);
+      expect(roundtrip('1, // last')).toEqual(['1 // last']);
+    });
+
+    test.each([
+      ['1, /* a: */ # b\n2', ['1 /* a: */ # b', '2']],
+      ['1, /a:/ /b/ 2', ['1 /a:/ /b/', '2']],
+      ['1 /a:/, /b:/ /c/ 2', ['1 /a:/ /b:/ /c/', '2']],
+    ])('a colon in a comment makes no difference: %j', (text, expected) => {
+      expect(roundtrip(text)).toEqual(expected);
+    });
+
+    test('comments before something that is not readable are kept', () => {
+      const items: string[] = [];
+      expect(() => {
+        for (const item of CBOR.fromCDNSeq('[1] # a\n@', {
+          preserveComments: true,
+        }))
+          items.push(item.toCDN({ preserveComments: true, indent: 2 }));
+      }).toThrow(CdnSyntaxError);
+      expect(items).toEqual(['[\n  1\n] # a']);
+    });
+
+    test('a comment on its own line before the comma', () => {
+      expect(roundtrip('1\n# lead\n, 2')).toEqual(['1', '# lead\n2']);
     });
 
     test('without preserveComments comments are still skipped', () => {
@@ -397,6 +431,254 @@ describe('CBOR.fromCDNSeq', () => {
     expect(items[0]!.toJS()).toBe(1);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('leading comma');
+  });
+
+  // ── The same separators as in an array ─────────────────────────────────────
+
+  test.each([
+    ' ',
+    ',',
+    '\u00a0',
+    '\f',
+    '\u2028',
+    ' /a\\/b/ ',
+    '/* a */',
+    ' # a\n',
+    ', // a\n',
+    '',
+    ',,',
+  ])('items separated by %j', (separator) => {
+    const text = `[1]${separator}"a"`;
+    const parse = (f: () => unknown): unknown => {
+      try {
+        return f();
+      } catch (e) {
+        return (e as CdnSyntaxError).offset;
+      }
+    };
+    const expected = parse(() => CBOR.fromCDN(`[${text}\n]`).toJS());
+    const found = parse(() =>
+      [...CBOR.fromCDNSeq(text)].map((item) => item.toJS())
+    );
+    expect(found).toEqual(
+      typeof expected === 'number' ? expected - 1 : expected
+    );
+  });
+
+  // ── Problems ───────────────────────────────────────────────────────────────
+
+  const collect = (text: string, strict: boolean) => {
+    const values: unknown[] = [];
+    const warnings: ParseWarning[] = [];
+    let error: unknown;
+    try {
+      for (const item of CBOR.fromCDNSeq(text, {
+        strict,
+        onWarning: (w) => warnings.push(w),
+      }))
+        values.push(item.toJS());
+    } catch (e) {
+      error = e;
+    }
+    return { values, warnings, error };
+  };
+
+  test.each([
+    [',1', [1], { offset: 0, line: 1, column: 1, endOffset: 1 }],
+    ['1\n2true', [1, 2, true], { offset: 3, line: 2, column: 2, endOffset: 7 }],
+  ])('%j is reported with its position', (text, values, position) => {
+    const lenient = collect(text, false);
+    expect(lenient.values).toEqual(values);
+    expect(lenient.warnings).toHaveLength(1);
+    expect(lenient.warnings[0]).toMatchObject(position);
+    expect(lenient.warnings[0]!.fatal).toBeUndefined();
+    const { error } = collect(text, true);
+    expect(error).toBeInstanceOf(CdnSyntaxError);
+    expect(error).toMatchObject(position);
+  });
+
+  test.each([
+    ['1 [2] @ 3', [1, [2]], 6],
+    ['1 [2] /* a', [1, [2]], 6],
+    ['1 [2], / a', [1, [2]], 7],
+    ['1 [2], @ 3', [1, [2]], 7],
+    ['1 "a" "b', [1, 'a'], 8],
+    ['1 "a" + "b', [1], 10],
+    ['1 [2, @', [1], 6],
+    ['@', [], 0],
+  ])('all complete items of %j are returned', (text, values, offset) => {
+    const lenient = collect(text, false);
+    expect(lenient.values).toEqual(values);
+    expect(lenient.error).toBeUndefined();
+    expect(lenient.warnings).toHaveLength(1);
+    expect(lenient.warnings[0]).toMatchObject({ fatal: true, offset });
+    const strict = collect(text, true);
+    expect(strict.values).toEqual(values);
+    expect(strict.error).toMatchObject({ offset });
+  });
+
+  test('a problem is reported once, and for the item that has it', () => {
+    const warnings: ParseWarning[] = [];
+    const items = [
+      ...CBOR.fromCDNSeq('1 "\\q" 2', {
+        strict: false,
+        onWarning: (w) => warnings.push(w),
+      }),
+    ];
+    expect(warnings).toHaveLength(1);
+    expect(items.map((i) => i.warnings?.length)).toEqual([
+      undefined,
+      1,
+      undefined,
+    ]);
+  });
+
+  test.each([
+    ['123(0) @', 1, [1]],
+    ['[123(0)] @', 1, [[1]]],
+    ['123(0), @', 1, [1]],
+    ['[123(0) @', 1, []],
+  ])('%j calls the extension %d time(s)', (text, calls, values) => {
+    let called = 0;
+    const extension = {
+      tagNumbers: [123n],
+      parseTag: () => CBOR.fromJS(++called),
+    };
+    const items = CBOR.fromCDNSeq(text, {
+      extensions: [extension],
+      strict: false,
+      silent: true,
+    });
+    expect([...items].map((item) => item.toJS())).toEqual(values);
+    expect(called).toBe(calls);
+  });
+
+  test.each(["ip'x' @", "ip'x', @", "[ip'x' @"])(
+    'the problems of an item before what is not readable: %s',
+    (text) => {
+      const { warnings } = collect(text, false);
+      expect(warnings.map((w) => [w.offset, w.fatal])).toEqual([
+        [text.indexOf('ip'), undefined],
+        [text.indexOf('@'), true],
+      ]);
+      expect(warnings[0]!.message).toContain('invalid IPv6 address');
+    }
+  );
+
+  test.each(['[1 @', '{1 @', '{1: @', '<<1 @', "ip<<'a' @", '1(@', '(_ "a" @'])(
+    'what makes %j incomplete is what is not readable',
+    (text) => {
+      const { warnings } = collect(text, false);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]!.offset).toBe(text.indexOf('@'));
+      expect(collect(text, true).error).toMatchObject({
+        offset: text.indexOf('@'),
+      });
+    }
+  );
+
+  test.each([false, true])(
+    'comments are not kept longer than needed (preserveComments: %s)',
+    (preserveComments) => {
+      const peek = vi.spyOn(Tokenizer.prototype, 'peek');
+      try {
+        let count = 0;
+        const text = '1 # a\n# b\n'.repeat(100);
+        for (const _ of CBOR.fromCDNSeq(text, { preserveComments })) {
+          const tokenizer = peek.mock.contexts[0] as Tokenizer;
+          expect(tokenizer.comments.length).toBeLessThanOrEqual(1);
+          count++;
+        }
+        expect(count).toBe(100);
+      } finally {
+        peek.mockRestore();
+      }
+    }
+  );
+
+  test('an error without a position is reported at its item', () => {
+    const { warnings } = collect('1\n 5_(2)', false);
+    expect(warnings.at(-1)).toMatchObject({ fatal: true, line: 2 });
+  });
+
+  // Took more than the time limit when the text before was searched or its
+  // lines were counted for each item
+  test.each([
+    ['at the end of the line', '{"a": 1} # c\n'],
+    ['on their own line', '# c\n1\n'],
+    ['after another comment', '1\n/* a */ # b\n'],
+    ['in an empty map', '{ # c\n}\n'],
+    ['at the start of an array', '[\n# c\n1]\n'],
+  ])('many items with comments %s', (_, item) => {
+    const n = 100_000;
+    const text = item.repeat(n);
+    const count = (node: CborItem) =>
+      JSON.stringify(node.comments ?? {}).split('"text"').length - 1;
+    let items = 0;
+    let comments = 0;
+    for (const node of CBOR.fromCDNSeq(text, { preserveComments: true })) {
+      items++;
+      comments += count(node);
+      if (node instanceof CborArray) comments += count(node.items[0]!);
+    }
+    expect(items).toBe(n);
+    // Those after the last item, on a later line, belong to nothing
+    expect(comments).toBeGreaterThanOrEqual(
+      item.match(/ [abc]/g)!.length * n - 2
+    );
+  });
+
+  test.each(['1, "\\q"', '1 "\\q"', '1 # c\n"\\q"', '1 "\\q" @'])(
+    'the warnings of the next item come with that item: %s',
+    (text) => {
+      for (const strict of [true, false]) {
+        const warnings: ParseWarning[] = [];
+        const items = CBOR.fromCDNSeq(text, {
+          strict,
+          preserveComments: true,
+          onWarning: (w) => warnings.push(w),
+        });
+        expect(items.next().value?.toJS()).toBe(1);
+        expect(warnings).toEqual([]);
+        if (strict) expect(() => items.next()).toThrow(/unknown escape/);
+        else expect(items.next().value?.toJS()).toBe('q');
+        expect(warnings.map((w) => w.offset)).toEqual([text.indexOf('\\')]);
+      }
+    }
+  );
+
+  test.each([
+    ['[1"\\q"]', 2],
+    ['{"a": 1"\\q": 2}', 7],
+    ['["a" "\\q\\v"]', 6],
+    ['["\\q" "\\v"]', 2],
+    ['1, "\\q\\v', 4],
+  ])('strict: what is reported first is thrown: %s', (text, offset) => {
+    const { error, warnings } = collect(text, true);
+    expect(warnings.map((w) => w.offset)).toEqual([offset]);
+    expect(error).toMatchObject({ name: 'CdnSyntaxError', offset });
+  });
+
+  test('strict: only the first warning of the next item is kept', () => {
+    // Each one would be reported by calling this, and throws in strict mode
+    const held = (strict: boolean) => {
+      const tokenizer = new Tokenizer('"\\q\\q\\q"', {
+        holdWarnings: strict ? 'first' : 'all',
+      });
+      const offsets: number[] = [];
+      tokenizer.onEscapeWarning = (_, offset) => offsets.push(offset);
+      tokenizer.peek();
+      expect(offsets).toEqual([]);
+      tokenizer.consume();
+      return offsets;
+    };
+    expect(held(true)).toEqual([1]);
+    expect(held(false)).toEqual([1, 3, 5]);
+  });
+
+  test('warnings are reported in the order of the text', () => {
+    const { warnings } = collect("ip'x' \"\\q\" 5_ '\\q'", false);
+    expect(warnings.map((w) => w.offset)).toEqual([0, 7, 12, 15]);
   });
 
   // ── RS (0x1E) not corrupting string contents ───────────────────────────────
@@ -839,10 +1121,10 @@ describe('CBOR.validate', () => {
   test('unterminated comment reports a CdnSyntaxError with its position', () => {
     const result = CBOR.validate('1 /* dangling', { type: 'cdn' });
     expect(result.valid).toBe(false);
-    expect(result.count).toBe(0);
+    expect(result.count).toBe(1);
     expect(result.warnings).toEqual([]);
     expect(result.error).toBeInstanceOf(CdnSyntaxError);
-    expect((result.error as CdnSyntaxError).offset).toBe(4);
+    expect((result.error as CdnSyntaxError).offset).toBe(2);
   });
 
   test('embedded CBOR (tag 24) with invalid inner content reports a warning', () => {

@@ -19,9 +19,8 @@ import type {
 } from './types';
 import { CBOR_OMIT } from './types';
 import { decodeCBOR } from './cbor/decoder';
-import { parseCDN } from './cdn/parser';
+import { parseCDN, parseCDNSeq } from './cdn/parser';
 import { CdnSyntaxError } from './cdn/errors';
-import { shouldEmitComments } from './cdn/serialize-utils';
 import { CddlMismatchError } from './cddl/errors';
 import { compile as compileCDDL, CddlSchema } from './cddl/schema';
 import {
@@ -519,7 +518,7 @@ export class CBOR {
    *
    * `preserveComments` が有効な場合、item 間のコメントは次の item の
    * leading コメントとして、item と同じ行にあるコメントはその item の
-   * trailing コメントとして付与される。最後の item の後の行にだけ
+   * trailing コメントとして付与される(カンマの後ろにあるものも含む)。最後の item の後の行にだけ
    * コメントが残る場合、そのコメントはどの item にも属さず破棄される。
    */
   static *fromCDNSeq(
@@ -529,81 +528,18 @@ export class CBOR {
     // Resolve up front so invalid CDDL source text throws even when the
     // sequence turns out to be empty.
     const cddlSchema = resolveCddl(options?.cddl);
-    const preserve = shouldEmitComments(options) || !!options?.preserveAll;
-    let offset = 0;
-    let isFirst = true;
-    while (true) {
-      const {
-        offset: next,
-        hadSeparator,
-        commaOffset,
-      } = skipCDNSeparator(
-        text,
-        offset,
-        options,
-        preserve ? (isFirst ? 'all' : 'after-newline') : 'none'
-      );
-      // Leading comma: comma before the first item (including comma-only input).
-      // Checked before the EOF break so that "," alone is also caught.
-      // Trailing comma is valid per ABNF SOC = S ["," S] and is silently accepted.
-      if (isFirst && commaOffset >= 0) {
-        const msg = 'leading comma in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, commaOffset, options);
-      }
-      if (next >= text.length) break;
-      // Stopped at a comment that should lead the next item: make sure an
-      // item actually follows. If only comments remain, we are done (the
-      // remaining comments belong to no item and are dropped, matching the
-      // behaviour of `preserveComments: false`).
-      if (preserve && isCDNCommentStart(text, next)) {
-        const lookahead = skipCDNSeparator(text, next, options);
-        if (lookahead.offset >= text.length) break;
-      }
-      if (!isFirst && !hadSeparator) {
-        const msg =
-          'CDN sequence items must be separated by whitespace, comma, or comment';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, next, options);
-      }
-      offset = next;
-      let item: CborItem;
-      try {
-        // _skipRS: true causes the tokenizer to treat RS (U+001E, RFC 7464) as
-        // whitespace, preventing it from corrupting string-literal contents via
-        // a global text replacement.
-        item = parseCDN(
-          text,
-          withERefExtension(
-            {
-              ...options,
-              offset,
-              allowTrailing: true,
-              _skipRS: true,
-            } as FromCDNOptions,
-            cddlSchema
-          )
-        );
-      } catch (e) {
-        if (options?.strict !== false) throw e;
-        emitCDNSeqWarning(
-          e instanceof Error ? e.message : String(e),
-          offset,
-          options,
-          true,
-          e instanceof CdnSyntaxError ? e : undefined
-        );
-        break;
-      }
+    const items = parseCDNSeq(
+      text,
+      withERefExtension(options, cddlSchema) ?? {},
+      (warning) => emitCDNSeqWarning(warning, options)
+    );
+    for (const item of items)
       yield assertCddl(
         item,
         cddlSchema,
         options?.cddlValidationOptions,
         options
       );
-      offset = item.end!;
-      isFirst = false;
-    }
   }
 
   /** Convert a JavaScript value into an AST node. */
@@ -1126,128 +1062,14 @@ function whitespaceLike(text: string): string {
 // ─── Module-scope helper ─────────────────────────────────────────────────────
 
 function emitCDNSeqWarning(
-  msg: string,
-  fallbackOffset: number,
-  options: FromCDNSeqOptions | undefined,
-  fatal?: boolean,
-  cause?: CdnSyntaxError
+  warning: ParseWarning,
+  options: FromCDNSeqOptions | undefined
 ): void {
-  const offset = cause?.offset ?? fallbackOffset;
-  const w: ParseWarning = { message: msg, offset };
-  if (fatal) w.fatal = true;
-  if (cause) w.cause = cause;
-  if (cause?.offset !== undefined) {
-    w.line = cause.line;
-    w.column = cause.column;
-    w.endOffset = cause.endOffset;
-  }
-  if (options?.onWarning) options.onWarning(w);
+  if (options?.onWarning) options.onWarning(warning);
   else if (!options?.silent)
-    console.warn(`CDN sequence warning at offset ${offset}: ${msg}`);
-}
-
-/** Whether `text[i]` starts a CDN comment (`#`, `//`, `/* … *\/`, or `/ … /`). */
-function isCDNCommentStart(text: string, i: number): boolean {
-  const ch = text[i];
-  return ch === '#' || ch === '/';
-}
-
-/**
- * CDN sequence の item 間にある空白・コメント・省略可能なカンマを読み飛ばし、
- * 次の item が始まる文字位置と、何らかの separator が存在したかどうかを返す。
- * 未終端のブロックコメントは strict モードでは throw し、
- * strict: false の場合は警告を emit して末尾まで読み飛ばす。
- *
- * `stopAtComments` は `preserveComments` 有効時にコメントを次の item の
- * leading コメントとして残すためのモード:
- * - `'none'`: コメントも読み飛ばす(従来動作)
- * - `'all'`: 最初のコメントで停止する(先頭 item 用)
- * - `'after-newline'`: 改行より後のコメントで停止する。直前 item と同じ行の
- *   コメントはその item の trailing コメントとして既に付与されているため読み飛ばす。
- */
-function skipCDNSeparator(
-  text: string,
-  from: number,
-  options: FromCDNSeqOptions | undefined,
-  stopAtComments: 'none' | 'after-newline' | 'all' = 'none'
-): { offset: number; hadSeparator: boolean; commaOffset: number } {
-  let i = from;
-  let hadSeparator = false;
-  let seenComma = false;
-  let seenNewline = false;
-  let commaOffset = -1;
-  const stopHere = (): boolean =>
-    stopAtComments === 'all' ||
-    (stopAtComments === 'after-newline' && seenNewline);
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\x1e') {
-      hadSeparator = true;
-      i++;
-      continue;
-    }
-    if (ch === '\n') {
-      hadSeparator = true;
-      seenNewline = true;
-      i++;
-      continue;
-    }
-    if (ch === '#') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const nl = text.indexOf('\n', i + 1);
-      i = nl < 0 ? text.length : nl + 1;
-      seenNewline = true;
-      continue;
-    }
-    if (ch === '/' && text[i + 1] === '/') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const nl = text.indexOf('\n', i + 2);
-      i = nl < 0 ? text.length : nl + 1;
-      seenNewline = true;
-      continue;
-    }
-    if (ch === '/' && text[i + 1] === '*') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const end = text.indexOf('*/', i + 2);
-      if (end < 0) {
-        const msg = 'unterminated /* comment in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, i, options, true);
-        i = text.length;
-      } else {
-        if (text.slice(i, end).includes('\n')) seenNewline = true;
-        i = end + 2;
-      }
-      continue;
-    }
-    if (ch === '/' && text[i + 1] !== '/') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const end = text.indexOf('/', i + 1);
-      if (end < 0) {
-        const msg = 'unterminated / comment in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, i, options, true);
-        i = text.length;
-      } else {
-        if (text.slice(i, end).includes('\n')) seenNewline = true;
-        i = end + 1;
-      }
-      continue;
-    }
-    if (ch === ',' && !seenComma) {
-      hadSeparator = true;
-      seenComma = true;
-      commaOffset = i;
-      i++;
-      continue;
-    }
-    break;
-  }
-  return { offset: i, hadSeparator, commaOffset };
+    console.warn(
+      `CDN sequence warning at offset ${warning.offset}: ${warning.message}`
+    );
 }
 
 /** Map JSON.stringify `space` argument to ToCDNOptions.indent. */
