@@ -29,10 +29,9 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { CborArray } from '../ast/CborArray';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 
 const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
 
 /** Marker for an elision within the flattened argument list. */
 const ELLIPSIS = Symbol('ellipsis');

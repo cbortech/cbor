@@ -14,6 +14,7 @@ import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { float16BitsToFloat64 } from '../utils/float16';
 import { bytesToHex } from '../utils/hex';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 import {
   MT_UINT,
   MT_NINT,
@@ -68,16 +69,6 @@ function aiToNonCanonicalEWLen(
   if (ai === AI_8BYTE && value <= 0xffff_ffff) return 3;
   return undefined;
 }
-
-const textDecoderStrict = new TextDecoder('utf-8', {
-  fatal: true,
-  ignoreBOM: true,
-});
-
-const textDecoderLenient = new TextDecoder('utf-8', {
-  fatal: false,
-  ignoreBOM: true,
-});
 
 function decodeError(msg: string): never {
   throw new Error(`CBOR decode error: ${msg}`);
@@ -502,7 +493,7 @@ function decodeItemInner(
         text = asciiText;
       } else {
         try {
-          text = textDecoderStrict.decode(bytes);
+          text = utf8Strict.decode(bytes);
         } catch {
           utf8Warning = strictViolation(
             'invalid UTF-8 sequence in text string',
@@ -510,7 +501,7 @@ function decodeItemInner(
             options
           );
           // Only reached in non-strict mode — decode with replacement characters
-          text = textDecoderLenient.decode(bytes);
+          text = utf8Lenient.decode(bytes);
         }
       }
       const textNode = new CborTextString(text, { encodingWidth });

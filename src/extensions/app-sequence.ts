@@ -1,8 +1,7 @@
 import type { CborItem } from '../ast/CborItem';
 import { CborByteString } from '../ast/CborByteString';
 import { CborTextString } from '../ast/CborTextString';
-
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+import { utf8Strict } from '../utils/utf8';
 
 /**
  * The text that `prefix<<...>>` is given in place of `prefix'...'`: a single

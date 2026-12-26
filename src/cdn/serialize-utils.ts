@@ -13,6 +13,7 @@ import type {
 import { isAsParsed } from '../ast/source-check';
 import { bytesToHex as toHex, hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 import { Tokenizer, type Token, type SqstrToken } from './tokenizer';
 
 /**
@@ -943,8 +944,6 @@ export function isPrefixedLiteralText(rendered: string): boolean {
   return first.type !== 'APP_STRING' || isMultiWordText(first.value);
 }
 
-const textDecoderForRenderedLiteral = new TextDecoder();
-
 /**
  * True when `rendered` — a leaf entry's own, already-rendered CDN text —
  * counts as multi-word for `inlineLeafContainers`'s purposes, determined by
@@ -1294,7 +1293,7 @@ function isMultiWordTokenRange(
     case 'SQSTR': {
       const bytes = (token as SqstrToken)._sqstrBytes;
       return bytes !== undefined
-        ? isMultiWordText(textDecoderForRenderedLiteral.decode(bytes))
+        ? isMultiWordText(utf8Lenient.decode(bytes))
         : false;
     }
     case 'BYTES_HEX':
@@ -1365,19 +1364,17 @@ function decodeStringishTokenText(token: Token): string | null {
       return token.value;
     case 'SQSTR': {
       const bytes = (token as SqstrToken)._sqstrBytes;
-      return bytes !== undefined
-        ? textDecoderForRenderedLiteral.decode(bytes)
-        : null;
+      return bytes !== undefined ? utf8Lenient.decode(bytes) : null;
     }
     case 'BYTES_HEX':
       try {
-        return textDecoderForRenderedLiteral.decode(hexToBytes(token.value));
+        return utf8Lenient.decode(hexToBytes(token.value));
       } catch {
         return null;
       }
     case 'BYTES_B64':
       try {
-        return textDecoderForRenderedLiteral.decode(base64ToBytes(token.value));
+        return utf8Lenient.decode(base64ToBytes(token.value));
       } catch {
         return null;
       }
@@ -1501,15 +1498,10 @@ function _stripFullByteCommentSyntax(content: string): string {
   return out;
 }
 
-const _utf8Strict = new TextDecoder('utf-8', {
-  fatal: true,
-  ignoreBOM: true, // "ignore" as in: not treat it specially, but keep it
-});
-
 /** Decode bytes as UTF-8; returns null if the bytes are not valid UTF-8. */
 function _tryDecodeUtf8(bytes: Uint8Array): string | null {
   try {
-    return _utf8Strict.decode(bytes);
+    return utf8Strict.decode(bytes);
   } catch {
     return null;
   }
