@@ -707,7 +707,9 @@ export class CborCriExt extends CborArray {
       options,
       this.appSeqSource,
       undefined,
-      this.appSeqSourceFeatures
+      this.appSeqSourceFeatures,
+      undefined,
+      this
     );
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
@@ -743,7 +745,8 @@ export class CborTaggedCriExt extends CborTag {
       this.appSeqSource,
       this.ednSource,
       this.appSeqSourceFeatures,
-      this.appSeqEncodingEditsComplete
+      this.appSeqEncodingEditsComplete,
+      this
     );
     if (decision === 'verbatim') return this.appSeqSource!;
     if (decision === 'source')

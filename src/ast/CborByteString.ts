@@ -1,5 +1,6 @@
 import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
 import { CborItem } from './CborItem';
+import { copyBytes, matchesAt, type BytesCopy } from './source-check';
 import { MT_BYTES } from '../cbor/constants';
 import {
   writeHeadTo,
@@ -83,6 +84,11 @@ export class CborByteString extends CborItem {
   readonly ednCommentSyntax: ByteCommentSyntax | undefined;
   /** Part boundaries of the original `+` concatenation chain, if any. */
   readonly ednParts: readonly CborByteStringPart[] | undefined;
+  /**
+   * @internal
+   * The bytes that `ednSource`/`ednParts` were given for. Not enumerable.
+   */
+  declare readonly _sourceBytes?: BytesCopy;
 
   constructor(
     value: Uint8Array,
@@ -101,6 +107,54 @@ export class CborByteString extends CborItem {
     this.ednSource = options?.ednSource;
     this.ednCommentSyntax = options?.ednCommentSyntax;
     this.ednParts = options?.ednParts;
+    if (this.ednSource !== undefined || this.ednParts !== undefined)
+      Object.defineProperty(this, '_sourceBytes', { value: copyBytes(value) });
+  }
+
+  /**
+   * @internal
+   * `ednSource`, unless the contents of `value` were changed since.
+   */
+  get _currentSource(): string | undefined {
+    return this._hasSameLength && this._isUnchanged(this.value, 0)
+      ? this.ednSource
+      : undefined;
+  }
+
+  /**
+   * @internal
+   * `ednParts` if there is more than one, with their bytes taken from `value`
+   * as it is now, and without the source of those that were changed.
+   */
+  get _currentParts(): readonly CborByteStringPart[] | undefined {
+    const parts = this.ednParts;
+    if (parts === undefined || parts.length < 2) return undefined;
+    // Where the parts begin and end is only known for the original length
+    if (!this._hasSameLength) return undefined;
+    let offset = 0;
+    const current = parts.map((part) => {
+      const start = offset;
+      offset += part.bytes.length;
+      const bytes = this.value.subarray(start, offset);
+      return this._isUnchanged(bytes, start)
+        ? { ...part, bytes }
+        : { ...part, bytes, source: undefined };
+    });
+    return offset === this.value.length ? current : undefined;
+  }
+
+  /**
+   * @internal
+   * `value` can get shorter or longer, if its `ArrayBuffer` is resizable.
+   */
+  get _hasSameLength(): boolean {
+    return this._sourceBytes?.length === this.value.length;
+  }
+
+  /** @internal Whether `bytes`, a part of `value`, are the original ones. */
+  _isUnchanged(bytes: Uint8Array, offset: number): boolean {
+    const copy = this._sourceBytes;
+    return copy !== undefined && matchesAt(bytes, copy, offset);
   }
 
   /**
@@ -137,20 +191,19 @@ export class CborByteString extends CborItem {
     _path?: readonly unknown[]
   ): string {
     const indentStr = resolveIndent(options);
-    if (
-      options?.preserveConcatenation &&
-      // Preserved concatenation is a layout feature; single-line mode joins
-      // the parts into one literal instead.
-      indentStr !== null &&
-      this.ednParts !== undefined &&
-      this.ednParts.length > 1
-    ) {
+    // Preserved concatenation is a layout feature; single-line mode joins
+    // the parts into one literal instead.
+    const parts =
+      options?.preserveConcatenation && indentStr !== null
+        ? this._currentParts
+        : undefined;
+    if (parts !== undefined) {
       const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
         canonicalEncodingWidth(BigInt(this.value.length))
       );
       let encoding = options?.bstrEncoding ?? this.ednEncoding;
       if (options?.appPrefix === false && encoding !== 'hex') encoding = 'hex';
-      const literals = this.ednParts.map((part) => {
+      const literals = parts.map((part) => {
         const source = options?.preserveByteString
           ? preservedSource(part.source, options, part.commentSyntax)
           : undefined;
@@ -161,7 +214,7 @@ export class CborByteString extends CborItem {
       const midComments = shouldEmitComments(options)
         ? danglingCommentsByGap(
             this.comments?.dangling,
-            this.ednParts,
+            parts,
             resolveCommentStyle(options)
           )
         : undefined;
@@ -179,7 +232,7 @@ export class CborByteString extends CborItem {
       return joinConcatParts(literals, indentStr, _depth, midComments);
     }
     const preservedWhole = options?.preserveByteString
-      ? preservedSource(this.ednSource, options, this.ednCommentSyntax)
+      ? preservedSource(this._currentSource, options, this.ednCommentSyntax)
       : undefined;
     if (
       preservedWhole !== undefined &&

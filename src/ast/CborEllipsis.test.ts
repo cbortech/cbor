@@ -9,6 +9,8 @@ import { CborMap } from './CborMap';
 import { CborTag } from './CborTag';
 import { CborSimple } from './CborSimple';
 import { CborUint } from './CborUint';
+import { b32 } from '../extensions/b32';
+import type { ToCDNOptions } from '../types';
 
 // ─── Subtree elision: standalone ... ─────────────────────────────────────────
 
@@ -936,5 +938,113 @@ describe('CborEllipsis — toCDN with modernConcat', () => {
     expect(CBOR.format('"a" + ... + "b"', { ...opts, indent: 2 })).toBe(
       't1<<"a", ..., "b">>'
     );
+  });
+});
+
+describe('an elision is only written in a notation that stands for the same items', () => {
+  const indent = 2;
+  const OPTIONS: ToCDNOptions[] = [
+    {},
+    { indent },
+    { sqstr: 'none', bstrEncoding: 'base64' },
+    { preserveByteString: true },
+    { preserveConcatenation: true, indent },
+    { preserveAll: true, indent },
+    { modernConcat: true },
+    { modernConcat: true, preserveAll: true, indent },
+  ];
+  const parse = (text: string) => CBOR.fromCDN(text, { extensions: [b32] });
+  const elision = (text: string) => {
+    const node = parse(text) as CborEllipsis;
+    return { node, items: (node.content as CborArray).items };
+  };
+
+  test('an empty byte string in a literal', () => {
+    const { node, items } = elision("h'0102...03'");
+    items[0] = parse("h''");
+    expect(node.toCDN({ sqstr: 'none' })).toBe("h'' + ... + h'03'");
+    expect(node.toCDN({ preserveAll: true, indent })).toBe("h'' + ... + h'03'");
+    expect(node.toCDN({ modernConcat: true, sqstr: 'none' })).toBe(
+      "888([h'',...,h'03'])"
+    );
+  });
+
+  test('only the literal with the empty byte string is taken apart', () => {
+    const { node, items } = elision("h'AB /c/ ...02' + ... + h'0102...03'");
+    items[4] = parse("h''");
+    expect(node.toCDN({ preserveAll: true, indent })).toBe(
+      "h'AB /c/ ...02' + ... + h'' + ... + h'03'"
+    );
+  });
+
+  test('placeholders that change places', () => {
+    const { node, items } = elision("h'...' + ...");
+    expect(node.toCDN({ preserveAll: true, indent })).toBe("h'...' + ...");
+    items.reverse();
+    for (const options of [
+      { preserveConcatenation: true },
+      { preserveAll: true, indent },
+    ])
+      expect(node.toCDN(options)).toBe('... + ...');
+  });
+
+  // All the lists of up to three items. The notations must give the same
+  // CBOR, whether the list was put into a parsed elision or read from CBOR.
+  const ITEMS = [
+    '...',
+    "h'...'",
+    "h''",
+    "h'01'",
+    "b32'AEBA'",
+    '""',
+    '"a"',
+    '1',
+  ];
+  const lists: string[][] = [];
+  for (const a of ITEMS)
+    for (const b of ITEMS) {
+      lists.push([a, b]);
+      for (const c of ITEMS) lists.push([a, b, c]);
+    }
+  /** `h'...'` stands for the placeholder in it here. */
+  const item = (text: string) =>
+    text === "h'...'" ? elision(text).items[0]! : parse(text);
+  // With two and with three items, as `realBoundary` depends on the number
+  const sources = [
+    "h'AB...'",
+    "h'...' + ...",
+    '... + ...',
+    "h'AB...CD'",
+    "h'AB' + ... + h'CD'",
+    '"x" + ... + "y"',
+  ];
+
+  test.each(sources)('items put into %s', (source) => {
+    for (const list of lists) {
+      const { node, items } = elision(source);
+      items.splice(0, Infinity, ...list.map(item));
+      for (const options of OPTIONS) {
+        const cdn = node.toCDN(options);
+        expect(parse(cdn).toCBOR(), `${list}: ${cdn}`).toEqual(node.toCBOR());
+      }
+    }
+  });
+
+  test('items read from CBOR', () => {
+    for (const list of lists) {
+      if (list.includes("h'...'")) continue;
+      const cbor = parse(`888([${list.join(',')}])`).toCBOR();
+      for (const options of OPTIONS) {
+        const cdn = CBOR.fromCBOR(cbor).toCDN(options);
+        expect(parse(cdn).toCBOR(), `${list}: ${cdn}`).toEqual(cbor);
+      }
+    }
+  });
+
+  test('strings with an encoding indicator', () => {
+    const { node, items } = elision('"a" + ... + "b"');
+    items[0] = parse('"a"_1');
+    expect(node.toCDN()).toBe('888(["a"_1,...,"b"])');
+    expect(node.toCDN({ encodingIndicators: 'never' })).toBe('"a" + ... + "b"');
   });
 });

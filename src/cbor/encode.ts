@@ -51,9 +51,28 @@ function headSizeForWidth(ew: EncodingWidth): number {
  *
  * @internal
  */
+/** Where in a writer's output a node was written. */
+export interface ByteSpan {
+  start: number;
+  end: number;
+}
+
 export class CborWriter {
   private buf: Uint8Array;
   private len = 0;
+
+  /**
+   * When set, the output is only for comparing nodes, not CBOR to be used:
+   * `CborItem._encode()` fills in the span of each key in here, and nodes
+   * that would need a writer of their own (`<<...>>`) write something
+   * equivalent in place, so that this works for the nodes inside them too.
+   */
+  spans?: Map<object, ByteSpan | undefined>;
+
+  /** The number of bytes written so far. */
+  get length(): number {
+    return this.len;
+  }
 
   constructor(initialCapacity = 256) {
     this.buf = new Uint8Array(initialCapacity);

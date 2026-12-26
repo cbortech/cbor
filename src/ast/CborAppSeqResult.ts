@@ -8,6 +8,7 @@ import {
 } from './CborItem';
 import type { Occurrence, CdnOverrideTrackerBox } from './CborItem';
 import type { CborWriter } from '../cbor/encode';
+import { isAsParsed } from './source-check';
 import {
   isMultiWordRenderedLiteral,
   resolveIndent,
@@ -57,6 +58,9 @@ import {
  * any) this call itself received via `options` — the exact wrapper this
  * call is nested inside, never a sibling reached only through shared
  * top-level `options`.
+ *
+ * If the inner item was changed after parsing, the source no longer applies,
+ * and the item is rendered as it is now.
  *
  * CBOR encoding and JS conversion always delegate to the inner item so the
  * wrapper is fully transparent for those operations.
@@ -115,7 +119,8 @@ export class CborAppSeqResult extends CborItem {
     const sourceEligible =
       options?.appPrefix !== false &&
       mode === 'auto' &&
-      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource));
+      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
+      isAsParsed(this);
     if (!sourceEligible)
       // Transparent wrapper — the inner item shares this wrapper's own path
       // (see CdnItemContext.path) and gets its own itemOptions resolved

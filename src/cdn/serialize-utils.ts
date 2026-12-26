@@ -5,7 +5,12 @@
 
 import type { CborComment, CborComments, ToCDNOptions } from '../types';
 import type { EncodingWidth } from '../cbor/encode';
-import type { AppSeqEncodingEdit, AppSeqSourceFeatures } from '../ast/CborItem';
+import type {
+  AppSeqEncodingEdit,
+  AppSeqSourceFeatures,
+  CborItem,
+} from '../ast/CborItem';
+import { isAsParsed } from '../ast/source-check';
 import { bytesToHex as toHex, hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
 import { Tokenizer, type Token, type SqstrToken } from './tokenizer';
@@ -1496,7 +1501,10 @@ function _stripFullByteCommentSyntax(content: string): string {
   return out;
 }
 
-const _utf8Strict = new TextDecoder('utf-8', { fatal: true });
+const _utf8Strict = new TextDecoder('utf-8', {
+  fatal: true,
+  ignoreBOM: true, // "ignore" as in: not treat it specially, but keep it
+});
 
 /** Decode bytes as UTF-8; returns null if the bytes are not valid UTF-8. */
 function _tryDecodeUtf8(bytes: Uint8Array): string | null {
@@ -1794,13 +1802,17 @@ export type AppSeqRenderDecision =
  * `encodingIndicators: 'always'`/`'never'`, so incomplete coverage would
  * silently leave the uncovered node's own indicator unchanged; `'structural'`
  * is used instead, since it re-derives every nested indicator recursively.
+ *
+ * Pass the node itself as `node`: if its content was changed after parsing,
+ * the source no longer says what it contains, so it isn't used.
  */
 export function decideTaggedAppSeqRendering(
   options: ToCDNOptions | undefined,
   appSeqSource: string | undefined,
   ednSource: string | undefined,
   sourceFeatures?: AppSeqSourceFeatures,
-  editsComplete?: boolean
+  editsComplete?: boolean,
+  node?: CborItem
 ): AppSeqRenderDecision {
   if (!options?.preserveAppPrefix || appSeqSource === undefined)
     return 'normal';
@@ -1818,7 +1830,10 @@ export function decideTaggedAppSeqRendering(
       (sourceFeatures?.rawString && options?.preserveRawString === false) ||
       (sourceFeatures?.concatenation &&
         options?.preserveConcatenation === false);
-    return innerSourceOverridden ? 'normal' : 'adjusted';
+    // The caller writes the node's own indicator, so that may have changed
+    return innerSourceOverridden || (node && !isAsParsed(node, true))
+      ? 'normal'
+      : 'adjusted';
   }
   const commentsNeedEditing =
     wantsCommentsStripped(options) ||
@@ -1833,6 +1848,7 @@ export function decideTaggedAppSeqRendering(
     (sourceFeatures?.concatenation && options?.preserveConcatenation === false);
   if (siblingOverridden) return 'structural';
   if (mode !== 'auto' && editsComplete === false) return 'structural';
+  if (node && !isAsParsed(node)) return 'structural';
   return mode !== 'auto' || commentsNeedEditing ? 'source' : 'verbatim';
 }
 
