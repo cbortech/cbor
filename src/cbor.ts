@@ -26,7 +26,7 @@ import { CddlMismatchError } from './cddl/errors';
 import { compile as compileCDDL, CddlSchema } from './cddl/schema';
 import {
   validateItem,
-  type TagRecord,
+  type TagTracing,
   type ValidateOptions as CddlValidateOptions,
 } from './cddl/validator';
 import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
@@ -88,13 +88,19 @@ function assertCddl(
       item = inferImplicitTags(schema, item, validationOptions, (tag, inner) =>
         tagFromJS(tag, inner, jsOptions)
       );
-    const trail: TagRecord[] = [];
-    const result = validateItem(schema, item, validationOptions, { trail });
+    const tracing: TagTracing = { trail: [] };
+    const result = validateItem(schema, item, validationOptions, tracing);
     if (!result.valid) {
       throw new CddlMismatchError(result.errors, result.warnings);
     }
-    markImplicitTags(schema, item, validationOptions, trail);
-    annotateERefKeys(item, schema, validationOptions, decodeOptions);
+    markImplicitTags(schema, item, validationOptions, tracing.trail);
+    annotateERefKeys(
+      item,
+      schema,
+      validationOptions,
+      decodeOptions,
+      tracing.passedOn
+    );
   }
   return item;
 }

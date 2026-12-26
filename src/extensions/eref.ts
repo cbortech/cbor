@@ -80,6 +80,8 @@ import {
   traceMapGroup,
   type CddlEnv,
   type MapMember,
+  validateItem,
+  type TagTracing,
   type ValidateOptions,
 } from '../cddl/validator';
 import {
@@ -315,6 +317,9 @@ export function createERefExtension(schema: CddlSchema): CborExtension {
  * field is ignored; the inner decode is always strict, and content that
  * doesn't decode that way is simply left as its bytes.
  *
+ * `passedOn` is what validation reported for `item` (`TagTracing.passedOn`);
+ * without it, `item` is validated again to find out.
+ *
  * Mutates `item` (and its descendants) in place; call only on a tree the
  * caller exclusively owns and has not yet handed to anyone else — this is
  * exactly the state a freshly decoded/parsed/constructed item is in right
@@ -325,7 +330,8 @@ export function annotateERefKeys(
   item: CborItem,
   schema: CddlSchema,
   ruleOrOptions?: string | ValidateOptions,
-  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>
+  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>,
+  passedOn?: boolean
 ): void {
   const options =
     typeof ruleOrOptions === 'string' ? { rule: ruleOrOptions } : ruleOrOptions;
@@ -342,6 +348,7 @@ export function annotateERefKeys(
         extensions: decodeOptions?.extensions,
         builtinExtensions: decodeOptions?.builtinExtensions,
       },
+      passOn: passedOn ?? isPassedOn(item, schema, options),
       seen: new WeakSet(),
     },
     candidates,
@@ -349,11 +356,26 @@ export function annotateERefKeys(
   );
 }
 
+function isPassedOn(
+  item: CborItem,
+  schema: CddlSchema,
+  options: ValidateOptions | undefined
+): boolean {
+  const tracing: TagTracing = { trail: [] };
+  validateItem(schema, item, options, tracing);
+  return tracing.passedOn ?? false;
+}
+
 interface AnnotateContext {
   readonly schema: CddlSchema;
   readonly options: ValidateOptions | undefined;
   /** Forwarded to each embedded-content decode (see `annotateERefKeys()`). */
   readonly decodeOptions: FromCBOROptions;
+  /**
+   * Whether validation had to pass on map entries. If not, whatever `item`
+   * could match only by doing so is not what governed it.
+   */
+  readonly passOn: boolean;
   readonly seen: WeakSet<CborItem>;
 }
 
@@ -514,7 +536,8 @@ function tagContentTypes(
       ctx.schema,
       tag,
       { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
-      ctx.options
+      ctx.options,
+      ctx.passOn
     );
     if (matches === false) continue;
     if (t1.op || t1.target.kind !== 'tagged') return undefined;
@@ -554,7 +577,8 @@ function embeddedTypes(
       ctx.schema,
       item,
       { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
-      ctx.options
+      ctx.options,
+      ctx.passOn
     );
     if (matches === false) continue;
     const ctl = t1.op?.kind === 'ctl' ? t1.op.name : undefined;
@@ -689,7 +713,7 @@ function traceMapEntries(
   if (!groups) return undefined;
   const owners: (readonly (MapMember | false)[])[] = [];
   for (const g of groups) {
-    const t = traceMapGroup(ctx.schema, map, g, ctx.options);
+    const t = traceMapGroup(ctx.schema, map, g, ctx.options, ctx.passOn);
     if (t === undefined) return undefined;
     if (t) owners.push(t);
   }
@@ -743,9 +767,13 @@ function elementCandidates(
     if (!scope) return undefined;
     scopes.push(scope);
   }
-  return matchingElementTypes(ctx.schema, scopes, items, ctx.options).map(
-    (types) => types.map((type) => ({ type, env: undefined }))
-  );
+  return matchingElementTypes(
+    ctx.schema,
+    scopes,
+    items,
+    ctx.options,
+    ctx.passOn
+  ).map((types) => types.map((type) => ({ type, env: undefined })));
 }
 
 /**

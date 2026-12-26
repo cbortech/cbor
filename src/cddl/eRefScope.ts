@@ -38,9 +38,10 @@
  * `* tstr => any` catch-all, RFC 9290's own idiom for "any other field") no
  * longer blocks every name in that same alternative — only a member key at
  * or after it in the alternative's own declared order. `cddl/validator.ts`
- * assigns each wire key to a group entry greedily, in declaration order —
- * an entry earlier in the source always gets first claim on any key it can
- * match, before a later, more permissive one (the wildcard) ever sees it —
+ * assigns each wire key to a group entry in declaration order — an entry
+ * earlier in the source gets first claim on any key it can match, before a
+ * later, more permissive one (the wildcard) ever sees it, and only passes
+ * the key on where the map wouldn't match otherwise (`mapAssignment.ts`) —
  * so a name declared *before* the wildcard is exactly as safe as if the
  * wildcard weren't there at all, while one declared *after* it isn't (the
  * wildcard could have already claimed that wire key first) — see
@@ -331,7 +332,8 @@ export function matchingElementTypes(
   schema: CddlSchema,
   arrayScopes: readonly ERefArrayScope[],
   items: readonly CborItem[],
-  options?: ValidateOptions
+  options?: ValidateOptions,
+  passOn?: boolean
 ): readonly (readonly CddlType[])[] {
   const none = items.map(() => []);
   if (arrayScopes.length === 0) return none;
@@ -344,7 +346,7 @@ export function matchingElementTypes(
     items.length,
     (type, i) =>
       possible[i]!.has(type) &&
-      itemMatchesType(schema, items[i]!, type, options) !== false
+      itemMatchesType(schema, items[i]!, type, options, passOn) !== false
   );
   return matching?.map((types) => [...types]) ?? none;
 }
@@ -502,11 +504,11 @@ function boundNames(
  * a range/control operator. An alternative with such an entry is *open*.
  *
  * CDDL map-group matching in this library (`cddl/validator.ts`'s own
- * `exploreMap`) assigns each wire key to a group entry *greedily, in
- * declaration order*: an earlier entry of an alternative always gets first
- * claim on any wire key it can match, before a later, more permissive entry
- * (a wildcard, say) ever gets a chance at it — this is a documented,
- * deliberate heuristic ("put wildcard members last"), not backtracked. So
+ * `exploreMap`) assigns each wire key to a group entry *in declaration
+ * order*: an earlier entry of an alternative gets first claim on any wire
+ * key it can match, before a later, more permissive entry (a wildcard, say)
+ * ever gets a chance at it, and only passes the key on where the map
+ * wouldn't match otherwise (see `mapAssignment.ts`). So
  * an entry *before* the first open one is safe to resolve exactly as
  * written: no wire key it could match was ever at risk of being consumed by
  * something less specific first. An entry *after* it, though, might never
