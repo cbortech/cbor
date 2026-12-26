@@ -46,6 +46,7 @@ import {
   adjustAppSeqIndicator,
   escapeAppString,
 } from '../cdn/serialize-utils';
+import { stringFromAppSequence } from './app-sequence';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -92,7 +93,6 @@ function pctDecode(s: string): string {
 }
 
 const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
 
 function pctEncodeChar(c: string): string {
   return Array.from(
@@ -781,15 +781,6 @@ export class CborTaggedCriExt extends CborTag {
 
 // ─── Builder ──────────────────────────────────────────────────────────────────
 
-function stringFromAppSequence(items: CborItem[]): string {
-  if (items.length !== 1)
-    throw new SyntaxError('cri<<...>>: expected exactly one item');
-  const item = items[0];
-  if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborByteString) return utf8Strict.decode(item.value);
-  throw new SyntaxError('cri<<...>>: expected a text string or byte string');
-}
-
 function buildCriValue(prefix: string, uri: string): CborItem {
   const criItems = uriToCriItems(uri);
   const arr = new CborCriExt(criItems);
@@ -820,7 +811,7 @@ export const cri: CborExtension = {
   },
 
   parseAppSequence(prefix: string, items: CborItem[]): CborItem {
-    return buildCriValue(prefix, stringFromAppSequence(items));
+    return buildCriValue(prefix, stringFromAppSequence('cri', items));
   },
 
   parseTag(tag: bigint, value: CborItem): CborItem | undefined {

@@ -1,5 +1,7 @@
 import { describe, test, expect } from 'vitest';
+import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
+import { Tag } from '../tag';
 import { CborTag } from '../ast/CborTag';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborTextString } from '../ast/CborTextString';
@@ -94,5 +96,24 @@ describe('tag 24: embedded CBOR (RFC 8949 §3.4.5.1)', () => {
     expect(r.content).toBeInstanceOf(CborEmbeddedCBOR);
     expect((r.content as CborEmbeddedCBOR).encodingWidth).toBe(1);
     expect(r.toCDN()).toBe('24(<<1>>_1)');
+  });
+
+  test('invalid content is the same kind of error with and without options', () => {
+    const errors = [
+      () => CBOR.fromCBOR(hex('d81841ff')),
+      () => CBOR.fromCBOR(hex('d81841ff'), {}),
+      () => CBOR.fromJS(Tag.set(hex('ff'), 24n)),
+      () => CBOR.fromJS(Tag.set(hex('ff'), 24n), {}),
+    ].map((f) => {
+      try {
+        f();
+      } catch (e) {
+        return e as Error;
+      }
+    });
+    for (const error of errors) {
+      expect(error?.message).toMatch(/^CBOR decode error: unexpected break/);
+      expect(Object.getPrototypeOf(error)).toBe(Error.prototype);
+    }
   });
 });

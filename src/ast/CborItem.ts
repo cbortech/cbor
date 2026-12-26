@@ -816,7 +816,12 @@ export abstract class CborItem {
     const raw = merged?.indent ?? 3;
     const indentStr = typeof raw === 'string' ? raw : ' '.repeat(raw);
     const marker = (merged?.commentStyle ?? '--') + ' ';
-    const lines = this._toHexDump(0, merged);
+    // `indent` is that of the lines, so not for values within a comment. These
+    // have to fit on one line, as the next would be read as hex digits.
+    const lines = this._toHexDump(
+      0,
+      merged && { ...merged, indent: undefined }
+    );
     // A plain loop, not Math.max(...spread): spreading one argument per line
     // overflows the call stack for items with hundreds of thousands of lines.
     let maxPrefixLen = 0;
@@ -828,7 +833,12 @@ export abstract class CborItem {
     return lines
       .map((l) => {
         const prefix = indentStr.repeat(l.depth) + l.hex;
-        return prefix.padEnd(col) + marker + l.comment;
+        // Whole runs of white space: a pattern for those with a line break in
+        // them would start over at each space
+        const comment = /[\r\n]/.test(l.comment)
+          ? l.comment.replace(/\s+/g, (s) => (/[\r\n]/.test(s) ? ' ' : s))
+          : l.comment;
+        return prefix.padEnd(col) + marker + comment;
       })
       .join('\n');
   }

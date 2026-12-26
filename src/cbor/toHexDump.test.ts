@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest';
+import type { CBOROptions } from '../types';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -310,5 +311,50 @@ describe('toHexDump — RFC 9277 tag labels', () => {
     const bytes = CBOR.fromHexDumpSeq('d9d9f7 da4f50534e 80').next().value!;
     const dump = bytes.toHexDump({ commentStyle: '#' });
     expect(CBOR.fromHexDump(dump).toCBOR()).toEqual(bytes.toCBOR());
+  });
+});
+
+describe('toHexDump() with options for toCDN()', () => {
+  // As defaults of a `CBOR` instance, or passed on by `toHex()`
+  test.each([
+    ['"a\\nb"', { splitNewline: true }],
+    ['"[1, [2, 3], 4]"', { splitCdn: true }],
+    ['"a" + "b"', { preserveConcatenation: true }],
+    ["h'01' + h'02'", { preserveConcatenation: true, modernConcat: true }],
+    ['`a\nb`', { preserveAll: true }],
+    ["h'01 # c\n 02'", { preserveAll: true, comments: true }],
+  ] as const)('every line is one of the dump: %s', (text, options) => {
+    const item = CBOR.fromCDN(`{"k": [${text}]}`, { preserveComments: true });
+    const cbor = new CBOR({ ...options, indent: 2 } as CBOROptions);
+    const dump = cbor.fromCDN(item.toCDN()).toHexDump();
+    const direct = item.toHexDump({ ...options, indent: 2 } as object);
+    for (const lines of [dump.split('\n'), direct.split('\n')]) {
+      expect(lines).toHaveLength(4);
+      for (const line of lines)
+        expect(line).toMatch(/^ *([0-9A-F]{2} ?)+ +-- /);
+    }
+    expect(CBOR.fromHexDump(direct).toCBOR()).toEqual(item.toCBOR());
+  });
+
+  test('many spaces next to a line break', () => {
+    // Took quadratic time when the pattern was tried at each space
+    const n = 200_000;
+    const cbor = new CBOR({
+      encodingIndicators: 'always',
+      itemOptions: () => ({ indent: 2, splitNewline: true }),
+    });
+    const item = cbor.fromCDN(`ilts<<"${' '.repeat(n)}a\\nb">>`);
+    const dump = item.toHexDump();
+    expect(dump).not.toContain('\n');
+    expect(dump).toContain(`"${' '.repeat(n)}a\\n`);
+  });
+
+  test('a line break written by an extension', () => {
+    class Lines extends CborUint {
+      override _toCDN() {
+        return '1 #\n  2';
+      }
+    }
+    expect(new Lines(1n).toHexDump()).toBe('01  -- 1 # 2');
   });
 });

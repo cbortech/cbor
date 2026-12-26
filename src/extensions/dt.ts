@@ -23,8 +23,6 @@ import { CborFloat } from '../ast/CborFloat';
 import { CborTag } from '../ast/CborTag';
 import type { EncodingWidth } from '../cbor/encode';
 import { autoSelectFloatPrecision } from '../cbor/encode';
-import { CborTextString } from '../ast/CborTextString';
-import { CborByteString } from '../ast/CborByteString';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
@@ -33,6 +31,7 @@ import {
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
 } from '../cdn/serialize-utils';
+import { stringFromAppSequence } from './app-sequence';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -75,21 +74,6 @@ export function epochToRfc3339(
   return parsed?.float === float && Object.is(parsed.seconds, epochSeconds)
     ? text
     : undefined;
-}
-
-/**
- * Extract a date-time string from a single-item app-sequence.
- * Accepts CborTextString (dt<<"...">> ) and CborByteString (dt<<'...'>> , UTF-8).
- */
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-
-function stringFromAppSequence(items: CborItem[]): string {
-  if (items.length !== 1)
-    throw new SyntaxError('dt<<...>>: expected exactly one item');
-  const item = items[0];
-  if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborByteString) return utf8Strict.decode(item.value);
-  throw new SyntaxError('dt<<...>>: expected a text string or byte string');
 }
 
 // RFC 3339 §5.6: date-time = full-date "T" full-time, where full-time requires
@@ -528,7 +512,7 @@ export function createDtExtension(options?: {
       items: CborItem[],
       onError?: (msg: string) => void
     ): CborItem {
-      const str = stringFromAppSequence(items);
+      const str = stringFromAppSequence('dt', items);
       if (prefix === PREFIX_DT_TAGGED) return makeTagged(str, onError);
       return parseDtAppString(str, onError);
     },

@@ -270,18 +270,20 @@ export const float: CborExtension = {
         `float'...' hex content has odd length (${hex.length} digits)`
       );
     const bytes = hexToBytes(hex);
+    // Checks the length, too
+    const natural = floatFromBytes(bytes);
     const ew = options?.encodingWidth;
-    if (ew === undefined) return floatFromBytes(bytes);
+    if (ew === undefined) return natural;
     if (ew !== 1 && ew !== 2 && ew !== 3) {
       const msg = `float'...' encoding indicator _${ew} is not valid; use _1, _2, or _3`;
       if (onError) {
         onError(msg);
-        return floatFromBytes(bytes);
+        return natural;
       }
       throw new SyntaxError(msg);
     }
     const naturalWidth = bytes.length === 2 ? 1 : bytes.length === 4 ? 2 : 3;
-    if (ew === naturalWidth) return floatFromBytes(bytes);
+    if (ew === naturalWidth) return natural;
     const fallbackOnError =
       onError ??
       ((msg: string) => {

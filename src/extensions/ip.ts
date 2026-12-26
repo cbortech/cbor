@@ -27,7 +27,6 @@ import { CborByteString } from '../ast/CborByteString';
 import { CborTag } from '../ast/CborTag';
 import { CborArray } from '../ast/CborArray';
 import { CborUint } from '../ast/CborUint';
-import { CborTextString } from '../ast/CborTextString';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
 import {
   resolveEiSuffix,
@@ -36,22 +35,12 @@ import {
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
 } from '../cdn/serialize-utils';
+import { stringFromAppSequence } from './app-sequence';
 
 const PREFIX_IP = 'ip';
 const PREFIX_IP_TAGGED = 'IP';
 const TAG_IPV4 = 52n;
 const TAG_IPV6 = 54n;
-
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-
-function stringFromAppSequence(items: CborItem[]): string {
-  if (items.length !== 1)
-    throw new SyntaxError('ip<<...>>: expected exactly one item');
-  const item = items[0];
-  if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborByteString) return utf8Strict.decode(item.value);
-  throw new SyntaxError('ip<<...>>: expected a text string or byte string');
-}
 
 // ─── Address parsing ──────────────────────────────────────────────────────────
 
@@ -342,7 +331,7 @@ export const ip: CborExtension = {
   },
 
   parseAppSequence(prefix: string, items: CborItem[]): CborItem {
-    return buildIpValue(prefix, stringFromAppSequence(items));
+    return buildIpValue(prefix, stringFromAppSequence('ip', items));
   },
 
   parseTag(tag: bigint, value: CborItem): CborItem | undefined {
