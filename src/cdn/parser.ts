@@ -54,12 +54,11 @@ import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { rememberEncodings } from '../ast/source-check';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 
-// Shared codec instances — constructing TextEncoder/TextDecoder per call is
-// measurably expensive in hot parsing paths.
+// Shared — constructing a TextEncoder per call is measurably expensive in hot
+// parsing paths.
 const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
 
 // ─── Public entry point ───────────────────────────────────────────────────────
 

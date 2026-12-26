@@ -27,9 +27,9 @@ import {
 } from '../cdn/serialize-utils';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
+import { utf8Lenient } from '../utils/utf8';
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 let didWarnCborEdnTextStringFormat = false;
 
 /** CBOR Major Type 3 — definite-length UTF-8 text string. */
@@ -1124,7 +1124,7 @@ function collectCdnBreakpoints(
         // no-op: part of an already-exempt byte-leading chain
       } else {
         const bytes = (token as SqstrToken)._sqstrBytes;
-        const decoded = bytes ? textDecoder.decode(bytes) : null;
+        const decoded = bytes ? utf8Lenient.decode(bytes) : null;
         if (prevType === 'PLUS' && chainKind === 'text') {
           if (decoded === null) chainBroken = true;
           else chainTexts.push(decoded);
@@ -1158,9 +1158,9 @@ function collectCdnBreakpoints(
         let decoded: string | null = null;
         try {
           if (token.type === 'BYTES_HEX') {
-            decoded = textDecoder.decode(hexToBytes(token.value));
+            decoded = utf8Lenient.decode(hexToBytes(token.value));
           } else if (token.type === 'BYTES_B64') {
-            decoded = textDecoder.decode(base64ToBytes(token.value));
+            decoded = utf8Lenient.decode(base64ToBytes(token.value));
           }
         } catch {
           decoded = null;

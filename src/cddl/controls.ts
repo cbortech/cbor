@@ -12,6 +12,7 @@ import type { CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborFloat } from '../ast/CborFloat';
 import { decodeCBOR } from '../cbor/decoder';
+import { utf8Strict } from '../utils/utf8';
 import { textValue, byteValue, intValueOf } from './equal';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
 
@@ -49,7 +50,6 @@ export type ControlHandler = (
 ) => boolean;
 
 const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
 
 /** Synthesize a literal value for computed operators (.plus, .cat). */
 const synthValue = (

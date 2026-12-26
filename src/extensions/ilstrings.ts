@@ -31,10 +31,9 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { escapeAppString } from '../cdn/serialize-utils';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 
 const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
 
 function concatBytes(parts: Uint8Array[]): Uint8Array {
   let total = 0;
