@@ -132,6 +132,7 @@ export class CborIpExt extends CborByteString {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, _depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,
@@ -175,6 +176,7 @@ export class CborIpPrefixExt extends CborArray {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,

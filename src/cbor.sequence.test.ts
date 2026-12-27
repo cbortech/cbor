@@ -319,8 +319,8 @@ describe('CBOR.fromCDNSeq', () => {
       ]);
     });
 
-    test('comments after the last item are dropped', () => {
-      expect(roundtrip('1\n# footer\n')).toEqual(['1']);
+    test('comments after the last item belong to it', () => {
+      expect(roundtrip('1\n# footer\n')).toEqual(['1\n# footer']);
     });
 
     test('comment-only input yields no items', () => {

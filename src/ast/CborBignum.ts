@@ -19,6 +19,7 @@
 import type { ToCDNOptions, ToJSOptions } from '../types';
 import { CborTag } from './CborTag';
 import { CborByteString } from './CborByteString';
+import { hasInnerComments, showsComments } from '../cdn/serialize-utils';
 import { bytesToHex } from '../utils/hex';
 
 export const BIGNUM_UINT_TAG = 2n;
@@ -68,6 +69,7 @@ function isPlainInteger(
 ): boolean {
   const { value, encodingWidth } = node.content;
   if (value[0] === 0 || !exceedsUint64(value)) return false;
+  if (showsComments(options) && hasInnerComments(node)) return false;
   // Widths are to be left out anyway under 'never'.
   return (
     options?.encodingIndicators === 'never' ||

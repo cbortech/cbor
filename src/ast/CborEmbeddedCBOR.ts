@@ -63,6 +63,10 @@ export class CborEmbeddedCBOR extends CborItem {
     writer.writeBytes(content);
   }
 
+  override get _holdsComments(): boolean {
+    return true;
+  }
+
   override _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -89,7 +93,7 @@ export class CborEmbeddedCBOR extends CborItem {
       canonicalCount: () => BigInt(this._content(options).length),
       hasEntryComments: (i) => hasPreservedComments(this.items[i]),
       renderEntry: (i) =>
-        this.items[i]._toCDN(
+        this.items[i]._render(
           childOptions(i),
           depth + 1,
           dispatch ? [...basePath, i] : undefined
@@ -109,7 +113,8 @@ export class CborEmbeddedCBOR extends CborItem {
           dispatch ? [...basePath, i] : undefined
         ),
       entryLeadingNode: (i) => this.items[i],
-      entryTrailing: (i, style) => formatTrailingComments(this.items[i], style),
+      entryTrailing: (i, unwritten, options, indent) =>
+        formatTrailingComments(this.items[i], unwritten, options, indent),
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

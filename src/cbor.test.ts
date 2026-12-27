@@ -2584,7 +2584,7 @@ describe('CBOR.format()', () => {
         indent: 2,
         preserveComments: true,
       })
-    ).toBe('{\n  "a": 1, # value # done\n  "b": 2\n}');
+    ).toBe('{\n  # value\n  "a": 1, # done\n  "b": 2\n}');
   });
 
   test('preserves trailing comment after final map entry comma', () => {
@@ -2612,7 +2612,7 @@ describe('CBOR.format()', () => {
     ).toBe('{\n  "a": 1 / key comment /\n}');
   });
 
-  test('moves comments between map key and value to the entry end', () => {
+  test('moves comments between map key and value out of the entry', () => {
     expect(
       CBOR.format('{ "key": // comment\n"value" }', {
         indent: 2,
@@ -2625,7 +2625,7 @@ describe('CBOR.format()', () => {
         indent: 2,
         preserveComments: true,
       })
-    ).toBe('{\n  "a": 1 # comment1 // comment2\n}');
+    ).toBe('{\n  # comment1\n  "a": 1 // comment2\n}');
   });
 
   test('places dangling map comments before the closing brace', () => {

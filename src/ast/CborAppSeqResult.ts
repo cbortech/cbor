@@ -1,4 +1,9 @@
-import type { ToCDNOptions, ToCBOROptions, ToJSOptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToCBOROptions,
+  ToJSOptions,
+} from '../types';
 import {
   CborItem,
   needsItemDispatch,
@@ -12,6 +17,7 @@ import { isAsParsed } from './source-check';
 import {
   isMultiWordRenderedLiteral,
   resolveIndent,
+  type RenderedCdn,
 } from '../cdn/serialize-utils';
 
 /**
@@ -110,28 +116,92 @@ export class CborAppSeqResult extends CborItem {
     this.inner._encode(writer, options);
   }
 
+  /** Whether to write the source, unless an `itemOptions` callback objects. */
+  private _sourceEligible(options: ToCDNOptions | undefined): boolean {
+    return (
+      options?.appPrefix !== false &&
+      (options?.encodingIndicators ?? 'auto') === 'auto' &&
+      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
+      isAsParsed(this)
+    );
+  }
+
+  /** The comments left to write if `inner` is written instead of the source. */
+  private _commentsAroundInner(
+    unwrittenInInner: readonly CborComment[]
+  ): readonly CborComment[] {
+    return [
+      ...(this.inner.comments?.leading ?? []),
+      ...unwrittenInInner,
+      ...(this.inner.comments?.trailing ?? []),
+      ...(this.comments?.dangling ?? []),
+    ].sort((a, b) => a.start - b.start);
+  }
+
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = this._commentsAroundInner(
+      this.inner._unwrittenComments(options)
+    );
+    return comments.length > 0 && this._sourceEligible(options) ? [] : comments;
+  }
+
+  /** `_unwrittenComments()` assumes that no callback objects. */
+  override _mayLeaveComments(options: ToCDNOptions | undefined): boolean {
+    if (!needsCdnItemDispatch(options)) return false;
+    // `inner` may get other options, so its own source doesn't count
+    const { inner } = this;
+    return (
+      inner._mayLeaveComments(options) ||
+      this._commentsAroundInner(
+        inner._holdsComments ? [] : (inner.comments?.dangling ?? [])
+      ).length > 0
+    );
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
     path?: readonly unknown[]
   ): string {
-    const mode = options?.encodingIndicators ?? 'auto';
-    const sourceEligible =
-      options?.appPrefix !== false &&
-      mode === 'auto' &&
-      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
-      isAsParsed(this);
-    if (!sourceEligible)
+    return this._render(options, depth, path).text;
+  }
+
+  override _render(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn {
+    const inner = this._renderInner(options, depth, path);
+    return inner
+      ? {
+          text: inner.text,
+          unwritten: this._commentsAroundInner(inner.unwritten),
+        }
+      : {
+          text: this.ednSource,
+          unwritten: [],
+        };
+  }
+
+  /** `inner`, or `undefined` if the source is to be written. */
+  private _renderInner(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn | undefined {
+    if (!this._sourceEligible(options))
       // Transparent wrapper — the inner item shares this wrapper's own path
       // (see CdnItemContext.path) and gets its own itemOptions resolved
       // against it (`_resolveCdnOptions` is a no-op when itemOptions isn't
       // in play, so this is always safe to call).
-      return this.inner._toCDN(
+      return this.inner._render(
         this.inner._resolveCdnOptions(options, path ?? [], { parent: this }),
         depth,
         path
       );
-    if (!needsCdnItemDispatch(options)) return this.ednSource;
+    if (!needsCdnItemDispatch(options)) return undefined;
     // itemOptions is configured, so some descendant *could* override
     // something the verbatim source doesn't reflect — but "undefined
     // everywhere = no change" must still hold. Render through the normal
@@ -159,13 +229,13 @@ export class CborAppSeqResult extends CborItem {
       ...options,
       [CDN_OVERRIDE_TRACKER]: tracker,
     };
-    const rendered = this.inner._toCDN(
+    const rendered = this.inner._render(
       this.inner._resolveCdnOptions(tracked, path ?? [], { parent: this }),
       depth,
       path
     );
     if (tracker.applied && ancestorTracker) ancestorTracker.applied = true;
-    return tracker.applied ? rendered : this.ednSource;
+    return tracker.applied ? rendered : undefined;
   }
 
   _toJS(

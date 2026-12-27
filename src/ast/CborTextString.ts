@@ -18,11 +18,13 @@ import {
   resolveEiSuffix,
   canonicalEncodingWidth,
   convertCommentText,
+  commentsOutsideGaps,
   groupCommentsByGap,
   isMultiWordText,
   joinAppSeqParts,
   pushAll,
   shouldEmitComments,
+  keepingCommentedParts,
   resolveCommentStyle,
 } from '../cdn/serialize-utils';
 import { hexToBytes } from '../utils/hex';
@@ -109,6 +111,19 @@ export class CborTextString extends CborItem {
     writer.writeTextString(MT_TEXT, this.value, this.encodingWidth);
   }
 
+  /** Those between the parts are written there. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = super._unwrittenComments(options);
+    return comments.length === 0
+      ? comments
+      : commentsOutsideGaps(
+          comments,
+          this.ednParts !== undefined ? this.ednPartSpans : undefined
+        );
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -120,7 +135,7 @@ export class CborTextString extends CborItem {
     return formatTextString(
       this.value,
       suffix,
-      options,
+      keepingCommentedParts(options, !!this.comments?.dangling?.length),
       depth,
       this.ednParts,
       this.ednSource,

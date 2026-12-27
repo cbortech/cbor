@@ -308,6 +308,17 @@ export function groupCommentsByGap(
   return anyFound ? gaps : undefined;
 }
 
+/** Those of `comments` that `groupCommentsByGap` finds no gap for. */
+export function commentsOutsideGaps(
+  comments: readonly CborComment[],
+  parts: readonly { start?: number; end?: number }[] | undefined
+): readonly CborComment[] {
+  const gaps = groupCommentsByGap(comments, parts);
+  if (gaps === undefined) return comments;
+  const inGaps = new Set(gaps.flat());
+  return comments.filter((comment) => !inGaps.has(comment));
+}
+
 /**
  * Split an item's leading comments into ones that get their own line above
  * it, and a trailing run of comments the parser found on the same source
@@ -341,16 +352,117 @@ export function splitLeadingComments(
   };
 }
 
+/**
+ * A node as text, and the comments from within it that are not part of that
+ * because the notation has no place for them.
+ */
+export interface RenderedCdn {
+  text: string;
+  unwritten: readonly CborComment[];
+}
+
+/** `options` are those that `item` itself is written with. */
 export function formatTrailingComments(
   item: Commented,
-  style?: 'c-style' | 'cdn-style' | undefined
+  unwritten: readonly CborComment[],
+  options: ToCDNOptions | undefined,
+  indent: string
 ): string {
-  const comments = item.comments?.trailing ?? [];
-  if (comments.length === 0) return '';
-  return (
-    ' ' +
-    comments.map((comment) => convertCommentText(comment, style)).join(' ')
+  return joinTrailingComments(
+    trailingComments(item, unwritten),
+    resolveCommentStyle(options),
+    indent
   );
+}
+
+/**
+ * The comments to write after `item`: its own trailing ones, and before them
+ * those from within it that are `unwritten`.
+ */
+export function trailingComments(
+  item: Commented,
+  unwritten: readonly CborComment[]
+): readonly CborComment[] {
+  const trailing = item.comments?.trailing ?? [];
+  return unwritten.length === 0
+    ? trailing
+    : [
+        ...unwritten.map((comment) => ({ ...comment, sameLine: undefined })),
+        ...trailing,
+      ];
+}
+
+/**
+ * Comments that go after something on the same line, except for those that
+ * can't: nothing can follow a line comment.
+ */
+export function joinTrailingComments(
+  comments: readonly CborComment[],
+  style: 'c-style' | 'cdn-style' | undefined,
+  indent: string
+): string {
+  let ownLine = false;
+  return comments
+    .map((comment) => {
+      ownLine ||= comment.sameLine === false;
+      const separator = ownLine ? `\n${indent}` : ' ';
+      // Not only the next one: a comment that follows one on a line of its own
+      // would get another line when this is parsed and written again
+      ownLine ||= comment.kind === 'line';
+      return separator + convertCommentText(comment, style).trimEnd();
+    })
+    .join('');
+}
+
+/**
+ * All comments on `node`, for a caller that shows its contents in some other
+ * way than by rendering it, so that nothing in it is written at all.
+ */
+export function allComments(node: Commented): readonly CborComment[] {
+  const { leading, dangling, trailing } = node.comments ?? {};
+  return [...(leading ?? []), ...(dangling ?? []), ...(trailing ?? [])];
+}
+
+/**
+ * Whether there are comments inside of the brackets of `tag` that a notation
+ * without brackets would have no place for. Only values and arrays of them
+ * have such a notation, so this doesn't look into other tags, maps etc.: they
+ * would be searched again for each tag around them.
+ */
+export function hasInnerComments(tag: CborItem): boolean {
+  if (tag.comments?.dangling?.length) return true;
+  const { content } = tag as { content?: CborItem };
+  const stack = content ? [content] : [];
+  for (let item = stack.pop(); item; item = stack.pop()) {
+    if (hasPreservedComments(item)) return true;
+    const { items, inner } = item as {
+      items?: readonly CborItem[];
+      inner?: CborItem;
+    };
+    if (items) pushAll(stack, items);
+    if (inner) stack.push(inner);
+  }
+  return false;
+}
+
+/**
+ * `options` for a `+` chain that has comments between its parts, if they are
+ * to be written: joining the parts would leave no place for them.
+ */
+export function keepingCommentedParts(
+  options: ToCDNOptions | undefined,
+  hasCommentsBetween: boolean
+): ToCDNOptions | undefined {
+  return hasCommentsBetween &&
+    !options?.preserveConcatenation &&
+    showsComments(options)
+    ? { ...options, preserveConcatenation: true }
+    : options;
+}
+
+/** Whether `options` are such that comments are written at all. */
+export function showsComments(options: ToCDNOptions | undefined): boolean {
+  return shouldEmitComments(options) && resolveIndent(options) !== null;
 }
 
 export function formatDanglingComments(
@@ -407,12 +519,12 @@ export function resolveSeparators(
  * dangling comments. Single-line output (no `indent`) always strips
  * comments — line comments can only be terminated by a newline.
  *
- * Entries are accessed through per-index callbacks (not materialised entry
- * objects) so the common no-comments/no-blank-line path allocates nothing
- * per entry. `hasEntryComments` and `entryTrailing` are consulted only when
- * `preserveComments` is set; `entryLeadingNode` is also consulted when
- * `preserveBlankLines` is set, independently of `preserveComments`, to read
- * its `blankLineBefore` flag. `renderEntry` receives the resolved `colSep`
+ * Entries are accessed through per-index callbacks. All are rendered first, as
+ * that tells which comments they leave to be written here, which matters for
+ * the layout. `hasEntryComments` and `entryTrailing` are consulted only with
+ * `indent`; `entryLeadingNode` is also consulted when `preserveBlankLines` is
+ * set, independently of `preserveComments`, to read its `blankLineBefore`
+ * flag. `renderEntry` receives the resolved `colSep`
  * (': ' or ':' depending on compact mode) for rendering map pairs.
  */
 export function serializeContainer(p: {
@@ -461,7 +573,7 @@ export function serializeContainer(p: {
    */
   hasEntryComments: (i: number) => boolean;
   /** Render entry `i` at child depth (`item` or `key: value`). */
-  renderEntry: (i: number, colSep: string) => string;
+  renderEntry: (i: number, colSep: string) => RenderedCdn;
   /**
    * Whether entry `i` contains no nested array/map, so it may stay on the
    * container's line under `inlineLeafContainers` (or always, when
@@ -508,7 +620,12 @@ export function serializeContainer(p: {
   /** Pre-formatted trailing comment text for entry `i` (starts with ' ', or ''). */
   entryTrailing: (
     i: number,
-    style: 'c-style' | 'cdn-style' | undefined
+    /** What `renderEntry` left out. */
+    unwritten: readonly CborComment[],
+    /** Those of the entry, if it has its own (see `entryOptions`). */
+    options: ToCDNOptions | undefined,
+    /** Of the entry, for comments that need lines of their own. */
+    indent: string
   ) => string;
   /**
    * Per-entry options for entry `i`'s own comment handling (whether to
@@ -526,6 +643,14 @@ export function serializeContainer(p: {
   const indentStr = resolveIndent(options);
   const preserveComments = shouldEmitComments(options);
   const commentStyle = resolveCommentStyle(options);
+  const { inlineSep, multilineSep, trailSep, colSep } = resolveSeparators(
+    options,
+    indentStr === null
+  );
+  // Which comments the entries leave to be written here is only known once
+  // they are rendered, and the layout depends on it.
+  const entries: RenderedCdn[] = [];
+  for (let i = 0; i < count; i++) entries.push(p.renderEntry(i, colSep));
   // Whether *any* comment will actually end up visible — not merely
   // captured — decides whether to go multi-line at all. The container's own
   // layout comments (its dangling comments) follow the container-wide
@@ -540,7 +665,7 @@ export function serializeContainer(p: {
   if (indentStr !== null) {
     for (let i = 0; i < count; i++) {
       if (
-        p.hasEntryComments(i) &&
+        (entries[i]!.unwritten.length > 0 || p.hasEntryComments(i)) &&
         shouldEmitComments(p.entryOptions ? p.entryOptions(i) : options)
       ) {
         anyEntryHasVisibleComments = true;
@@ -563,10 +688,6 @@ export function serializeContainer(p: {
       }
     }
   }
-  const { inlineSep, multilineSep, trailSep, colSep } = resolveSeparators(
-    options,
-    indentStr === null
-  );
   const eiPosition = p.eiPosition ?? 'open';
   const eiRaw = p.indefiniteLength
     ? ''
@@ -598,7 +719,7 @@ export function serializeContainer(p: {
     let inner = '';
     for (let i = 0; i < count; i++) {
       if (i > 0) inner += inlineSep;
-      inner += p.renderEntry(i, colSep);
+      inner += entries[i]!.text;
     }
     return singleLine(inner);
   }
@@ -608,15 +729,13 @@ export function serializeContainer(p: {
   // renders without a line break. `alwaysInlineLeaf` runs the same probe
   // unconditionally (see its doc) — the container-specific option value
   // doesn't otherwise change what the probe checks.
-  // Entries rendered here via `renderEntry` are reused below if the probe
-  // fails, so *this* function never calls `renderEntry` more than once per
-  // entry per parent render. This doesn't extend to what `entryIsLeaf`/
+  // *This* function never calls `renderEntry` more than once per entry per
+  // parent render (see `entries`). This doesn't extend to what `entryIsLeaf`/
   // `entryIsMultiWordText` do internally, though: `CborTag`'s
   // `_isMultiWordText` deliberately renders `this.content` once here (via
   // its prefixed-literal fallback) and `renderEntry` renders it again for
   // real — an accepted double-render, not an oversight (see CborTag.ts for
   // why an instance-level cache to avoid it turned out to be unsafe).
-  let probed: string[] | null = null;
   if (
     (options?.inlineLeafContainers || p.alwaysInlineLeaf) &&
     count > 0 &&
@@ -633,7 +752,6 @@ export function serializeContainer(p: {
     // strict rule but is an ordinary leaf under the loose one — e.g.
     // `<<h'00'>>` stays inline, but `(_ h'00')`/`[h'00']` still disqualify.
     const strict = !!p.entryIsLeaf;
-    const rendered: string[] = [];
     let flat = true;
     for (let i = 0; i < count; i++) {
       if (p.entryIsLeaf && !p.entryIsLeaf(i)) {
@@ -644,8 +762,7 @@ export function serializeContainer(p: {
         flat = false;
         break;
       }
-      const s = p.renderEntry(i, colSep);
-      rendered.push(s);
+      const s = entries[i]!.text;
       if (s.includes('\n')) {
         flat = false;
         break;
@@ -655,8 +772,7 @@ export function serializeContainer(p: {
         break;
       }
     }
-    if (flat) return singleLine(rendered.join(inlineSep));
-    probed = rendered;
+    if (flat) return singleLine(entries.map((e) => e.text).join(inlineSep));
   }
 
   // multi-line
@@ -678,26 +794,22 @@ export function serializeContainer(p: {
     // `commentStyle` above, so an `itemOptions` override on this one entry
     // (e.g. `{ preserveComments: false, comments: 'strip' }`) takes effect
     // for it specifically.
-    const ePreserveComments = shouldEmitComments(
-      p.entryOptions ? p.entryOptions(i) : options
-    );
-    const eCommentStyle = resolveCommentStyle(
-      p.entryOptions ? p.entryOptions(i) : options
-    );
+    const eOptions = p.entryOptions ? p.entryOptions(i) : options;
+    const ePreserveComments = shouldEmitComments(eOptions);
     let inlinePrefix = '';
     if (ePreserveComments) {
       const { ownLines, inlinePrefix: prefix } = splitLeadingComments(
         p.entryLeadingNode(i),
         childIndent,
-        eCommentStyle
+        resolveCommentStyle(eOptions)
       );
       pushAll(lines, ownLines);
       inlinePrefix = prefix;
     }
     const sep = i < count - 1 ? multilineSep : trailSep;
-    const entry = probed?.[i] ?? p.renderEntry(i, colSep);
+    const { text, unwritten } = entries[i]!;
     lines.push(
-      `${childIndent}${inlinePrefix}${entry}${sep}${ePreserveComments ? p.entryTrailing(i, eCommentStyle) : ''}`
+      `${childIndent}${inlinePrefix}${text}${sep}${ePreserveComments ? p.entryTrailing(i, unwritten, eOptions, childIndent) : ''}`
     );
   }
   if (preserveComments)
@@ -720,9 +832,10 @@ export function serializeContainer(p: {
  * requested/applicable (no indent, no `preserveComments`, or neither the
  * child nor the wrapper has any).
  *
- * `renderChild` is called with the child's depth exactly once, resolved
- * *before* calling it: `depth + 1` when comments force multi-line
- * rendering, `depth` otherwise (matching a plain value's existing
+ * `renderChild` is called with the child's depth exactly once, as rendering
+ * twice would add up when tags are nested. So the depth has to be resolved
+ * *before* calling it: `depth + 1` when comments force (or, see
+ * `CborItem._mayLeaveComments`, may turn out to force) multi-line rendering, `depth` otherwise (matching a plain value's existing
  * "transparent" nesting — `tag(content)` doesn't indent `content` an extra
  * level when there's nothing to justify going multi-line for).
  *
@@ -736,12 +849,12 @@ export function serializeContainer(p: {
  * dangling comments even when its `entryOptions` resolves per-entry ones.
  */
 export function renderSingleChildWithComments(
-  child: Commented,
+  child: CborItem,
   wrapper: Commented,
   options: ToCDNOptions | undefined,
   childOptions: ToCDNOptions | undefined,
   depth: number,
-  renderChild: (childDepth: number) => string,
+  renderChild: (childDepth: number) => RenderedCdn,
   openChar: '(',
   closeChar: ')'
 ): string {
@@ -756,11 +869,24 @@ export function renderSingleChildWithComments(
   // the wrapper has none of its own collapses back to the single-line form,
   // and one showing the child's comments still goes multi-line even when
   // the wrapper-level `options` alone would not have.
-  const hasComments =
+  const hasKnownComments =
     indentStr !== null &&
-    ((childShowsComments && hasPreservedComments(child)) ||
+    ((childShowsComments &&
+      (hasPreservedComments(child) ||
+        child._unwrittenComments(childOptions).length > 0)) ||
       (preserveComments && hasContainerLayoutComments(wrapper)));
-  if (!hasComments) return `${openChar}${renderChild(depth)}${closeChar}`;
+  const { text, unwritten } = renderChild(
+    hasKnownComments ||
+      (indentStr !== null &&
+        childShowsComments &&
+        child._mayLeaveComments(childOptions))
+      ? depth + 1
+      : depth
+  );
+  const hasComments =
+    hasKnownComments ||
+    (indentStr !== null && childShowsComments && unwritten.length > 0);
+  if (!hasComments) return `${openChar}${text}${closeChar}`;
   const commentStyle = resolveCommentStyle(options);
   const childCommentStyle = resolveCommentStyle(childOptions);
   const childIndent = indentOf(indentStr!, depth + 1);
@@ -770,12 +896,42 @@ export function renderSingleChildWithComments(
     : { ownLines: [] as string[], inlinePrefix: '' };
   const lines = [
     ...ownLines,
-    `${childIndent}${inlinePrefix}${renderChild(depth + 1)}${childShowsComments ? formatTrailingComments(child, childCommentStyle) : ''}`,
+    `${childIndent}${inlinePrefix}${text}${childShowsComments ? formatTrailingComments(child, unwritten, childOptions, childIndent) : ''}`,
     ...(preserveComments
       ? formatDanglingComments(wrapper, childIndent, commentStyle)
       : []),
   ];
   return `${openChar}\n${lines.join('\n')}\n${closeIndent}${closeChar}`;
+}
+
+/**
+ * `(text)` with comments before and after `text`, for something that has no
+ * node of its own. Laid out like the content of a tag.
+ */
+export function encloseWithComments(
+  text: string,
+  before: readonly CborComment[],
+  after: readonly CborComment[],
+  options: ToCDNOptions | undefined,
+  depth: number
+): string {
+  const indentStr = resolveIndent(options)!;
+  const style = resolveCommentStyle(options);
+  const childIndent = indentOf(indentStr, depth + 1);
+  const { ownLines, inlinePrefix } = splitLeadingComments(
+    {
+      comments: {
+        leading: before.map((c) => ({ ...c, sameLine: c.kind === 'block' })),
+      },
+    },
+    childIndent,
+    style
+  );
+  const lines = [
+    ...ownLines,
+    `${childIndent}${inlinePrefix}${text}${joinTrailingComments(after, style, childIndent)}`,
+  ];
+  return `(\n${lines.join('\n')}\n${indentOf(indentStr, depth)})`;
 }
 
 // ─── Byte string encoding ─────────────────────────────────────────────────────
@@ -1806,8 +1962,21 @@ export function decideTaggedAppSeqRendering(
   editsComplete?: boolean,
   node?: CborItem
 ): AppSeqRenderDecision {
+  const keepsComments =
+    node && options?.appPrefix !== false && showsComments(options);
+  // Comments in `prefix<<...>>` go before all options that would rewrite it
+  if (
+    keepsComments &&
+    ednSource === undefined &&
+    appSeqSource !== undefined &&
+    node.appSeqComments?.length
+  )
+    return isAsParsed(node, true) ? 'adjusted' : 'structural';
   if (!options?.preserveAppPrefix || appSeqSource === undefined)
-    return 'normal';
+    // There is no place for the comments of `N(...)` in `prefix'...'`
+    return keepsComments && ednSource !== undefined && hasInnerComments(node)
+      ? 'structural'
+      : 'normal';
   if (resolveIndent(options) === null && /[\r\n]/.test(appSeqSource))
     return 'normal';
   const isRawTagSource = ednSource !== undefined;
@@ -1860,17 +2029,8 @@ export function decideTaggedAppSeqRendering(
  * tokens flush against each other), not about what those tokens are. A
  * comma on either side never needs a separator of its own, since it's
  * already a valid separator by itself.
- *
- * `text`/`start`/`end` share one coordinate space (the source being edited
- * and the comment's offsets within it).
  */
-function stripCommentReplacement(
-  text: string,
-  start: number,
-  end: number
-): string {
-  const before = start > 0 ? text[start - 1]! : '';
-  const after = end < text.length ? text[end]! : '';
+function stripCommentReplacement(before: string, after: string): string {
   const needsSeparator = (ch: string) => ch !== '' && !/[\s,]/.test(ch);
   return needsSeparator(before) && needsSeparator(after) ? ' ' : '';
 }
@@ -1886,22 +2046,57 @@ function rewriteAppSeqComments(
   const stripComments =
     wantsCommentsStripped(options) || resolveIndent(options) === null;
   const style = requestedCommentStyle(options);
-  let text = appSeqSource;
-  // Apply replacements from right to left so an earlier comment's offsets
-  // are unaffected by a later replacement. Account for characters already
-  // removed before a following comment.
-  const ordered = [...comments].sort((a, b) => b.start - a.start);
-  for (const comment of ordered) {
-    const shift =
-      removedAt !== undefined && comment.start >= removedAt ? -2 : 0;
-    const start = comment.start + shift;
-    const end = comment.end + shift;
-    const replacement = stripComments
-      ? stripCommentReplacement(text, start, end)
-      : convertCommentText(comment, style);
-    text = text.slice(0, start) + replacement + text.slice(end);
+  if (!stripComments && style === undefined) return appSeqSource;
+  return applySourceEdits(
+    appSeqSource,
+    comments.map((comment) => {
+      const shift =
+        removedAt !== undefined && comment.start >= removedAt ? -2 : 0;
+      return {
+        start: comment.start + shift,
+        end: comment.end + shift,
+        replacement: stripComments
+          ? stripCommentReplacement
+          : convertCommentText(comment, style),
+      };
+    })
+  );
+}
+
+interface SourceEdit {
+  start: number;
+  end: number;
+  /** The new text, or how to get it from the characters around it. */
+  replacement: string | ((before: string, after: string) => string);
+}
+
+/**
+ * Apply edits that don't overlap, from right to left, so that `after` is what
+ * follows once the later edits are done. An insertion goes before a text that
+ * is replaced at the same offset. The pieces are joined only at the end, as
+ * there can be a lot of comments.
+ */
+function applySourceEdits(source: string, edits: SourceEdit[]): string {
+  const pieces: string[] = [];
+  let from = source.length;
+  let after = '';
+  const add = (piece: string) => {
+    if (piece === '') return;
+    pieces.push(piece);
+    after = piece[0]!;
+  };
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  for (const { start, end, replacement } of edits) {
+    add(source.slice(end, from));
+    add(
+      typeof replacement === 'string'
+        ? replacement
+        : replacement(source[start - 1] ?? '', after)
+    );
+    from = start;
   }
-  return text;
+  add(source.slice(0, from));
+  return pieces.reverse().join('');
 }
 
 /** Apply comment/EI options directly to a preserved raw-tag source. */
@@ -1911,11 +2106,7 @@ export function adjustRawAppSeqSource(
   comments: readonly CborComment[] | undefined,
   encodingEdits: readonly AppSeqEncodingEdit[] | undefined
 ): string {
-  const replacements: {
-    start: number;
-    end: number;
-    replacement: string;
-  }[] = [];
+  const replacements: SourceEdit[] = [];
   if (hasExplicitCommentRequest(options) && comments?.length) {
     const stripComments =
       wantsCommentsStripped(options) || resolveIndent(options) === null;
@@ -1925,7 +2116,7 @@ export function adjustRawAppSeqSource(
         start: comment.start,
         end: comment.end,
         replacement: stripComments
-          ? stripCommentReplacement(appSeqSource, comment.start, comment.end)
+          ? stripCommentReplacement
           : convertCommentText(comment, style),
       });
   }
@@ -1938,13 +2129,7 @@ export function adjustRawAppSeqSource(
         replacement: mode === 'always' ? edit.always : edit.never,
       });
 
-  // Right-to-left edits keep every stored source offset valid. At the same
-  // offset, replace a non-empty span before performing a zero-width insert.
-  replacements.sort((a, b) => b.start - a.start || b.end - a.end);
-  let text = appSeqSource;
-  for (const edit of replacements)
-    text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
-  return text;
+  return applySourceEdits(appSeqSource, replacements);
 }
 
 /**

@@ -1306,6 +1306,11 @@ export interface ToCDNOptions {
    * *both* unset keeps the spelling's comments exactly as originally
    * written, since nothing was explicitly requested.
    *
+   * Where comments are emitted, a spelling with comments inside is kept even
+   * without this option (a raw tag stays a raw tag), since `prefix'...'` has
+   * no place for them. An app-sequence is then also kept if an option such as
+   * `preserveByteString: false` would otherwise rewrite it.
+   *
    * Named after `app-prefix` (§6.1 of draft-ietf-cbor-edn-literals-27; e.g.
    * `dt`, `DT`, `ip`, `IP`), the identifier that `app-string`/`app-sequence`
    * notation is built from. The raw tag literal case is still covered: it's
@@ -1431,6 +1436,9 @@ export interface ToCDNOptions {
    * characters. Has no effect on values that did not originate from a CDN
    * concatenation, and only takes effect when `indent` enables
    * pretty-printing (single-line output joins the parts into one literal).
+   *
+   * Where comments are emitted, a chain with comments between its parts is
+   * kept even without this option.
    *
    * Also applies within an elision (`...`, §5.2 of
    * draft-ietf-cbor-edn-literals-27): a `+`-joined fragment on either side of
@@ -1635,8 +1643,11 @@ export interface CborComment {
    * Also `true` for a `dangling` comment inside a concatenated text string
    * that ends the source line of whatever precedes it (`"a" + // note`,
    * `"a" /* note *\/ +`), as opposed to one starting a line between two parts.
-   * `toCDN()` keeps such a comment at the end of the line. `undefined` for every
-   * other `trailing`/`dangling` comment, where it doesn't apply.
+   * `toCDN()` keeps such a comment at the end of the line.
+   *
+   * `false` for a `trailing` comment on a later line than the end of a text or
+   * sequence's last item, which is put on a line of its own again. `undefined`
+   * for every other `trailing`/`dangling` comment, where it doesn't apply.
    */
   sameLine?: boolean;
 }

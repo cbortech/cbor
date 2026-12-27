@@ -1,10 +1,16 @@
-import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToJSOptions,
+  ToCBOROptions,
+} from '../types';
 import { CborItem, needsCdnItemDispatch } from './CborItem';
 import type { AnnotatedLine } from './CborItem';
 import { CborTextString } from './CborTextString';
 import { MT_TEXT, AI_INDEFINITE, BREAK_CODE } from '../cbor/constants';
 import type { CborWriter } from '../cbor/encode';
 import {
+  allComments,
   formatTrailingComments,
   hasPreservedComments,
   pushAll,
@@ -50,6 +56,18 @@ export class CborIndefiniteTextString extends CborItem {
     return this.chunks.some((c) => c._isMultiWordText(options));
   }
 
+  /** Without the brackets, the chunks are written as one. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    return options?.encodingIndicators === 'never'
+      ? [
+          ...this.chunks.flatMap(allComments),
+          ...(this.comments?.dangling ?? []),
+        ]
+      : [];
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -61,12 +79,17 @@ export class CborIndefiniteTextString extends CborItem {
     }
     const basePath = path ?? [];
     const dispatch = needsCdnItemDispatch(options);
-    const childOptions = (i: number): ToCDNOptions | undefined =>
-      dispatch
+    const childOptions = (i: number): ToCDNOptions | undefined => {
+      const own = dispatch
         ? this.chunks[i]._resolveCdnOptions(options, [...basePath, i], {
             parent: this,
           })
         : options;
+      // `(_ ...)` can't contain `t1<<...>>` or `b1<<...>>`
+      return own?.modernConcat && !useIlts
+        ? { ...own, modernConcat: false }
+        : own;
+    };
     // `ilts<<...>>` (draft-27 §3.6) replaces the legacy `(_ ...)` marker
     // notation; falls back to it when `appPrefix` disables app-string
     // notation entirely.
@@ -85,7 +108,7 @@ export class CborIndefiniteTextString extends CborItem {
       encodingWidth: undefined,
       hasEntryComments: (i) => hasPreservedComments(this.chunks[i]),
       renderEntry: (i) =>
-        this.chunks[i]._toCDN(
+        this.chunks[i]._render(
           childOptions(i),
           depth + 1,
           dispatch ? [...basePath, i] : undefined
@@ -106,8 +129,8 @@ export class CborIndefiniteTextString extends CborItem {
           dispatch ? [...basePath, i] : undefined
         ),
       entryLeadingNode: (i) => this.chunks[i],
-      entryTrailing: (i, style) =>
-        formatTrailingComments(this.chunks[i], style),
+      entryTrailing: (i, unwritten, options, indent) =>
+        formatTrailingComments(this.chunks[i], unwritten, options, indent),
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

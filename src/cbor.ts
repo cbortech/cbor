@@ -518,8 +518,8 @@ export class CBOR {
    *
    * `preserveComments` が有効な場合、item 間のコメントは次の item の
    * leading コメントとして、item と同じ行にあるコメントはその item の
-   * trailing コメントとして付与される(カンマの後ろにあるものも含む)。最後の item の後の行にだけ
-   * コメントが残る場合、そのコメントはどの item にも属さず破棄される。
+   * trailing コメントとして付与される(カンマの後ろにあるものも含む)。最後の item より後の行にある
+   * コメントは、最後の item の trailing コメント(`sameLine: false`)として付与される。
    */
   static *fromCDNSeq(
     text: string,

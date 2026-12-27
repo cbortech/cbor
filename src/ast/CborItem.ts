@@ -15,11 +15,12 @@ import type {
 } from '../types';
 import { CBOR_OMIT } from '../types';
 import {
-  convertCommentText,
-  resolveIndent,
+  decideTaggedAppSeqRendering,
+  formatTrailingComments,
   splitLeadingComments,
-  shouldEmitComments,
   resolveCommentStyle,
+  showsComments,
+  type RenderedCdn,
 } from '../cdn/serialize-utils';
 import { CborWriter } from '../cbor/encode';
 import { bytesToSpacedHexUpper } from '../utils/hex';
@@ -152,6 +153,8 @@ function normalizeCdnOverride(
  * `_toJS()`/`_toJSChild()` so that not using `itemOptions` never allocates a
  * path array.
  */
+const NO_COMMENTS: readonly CborComment[] = [];
+
 const EMPTY_PATH: readonly unknown[] = Object.freeze([]);
 
 /**
@@ -747,19 +750,15 @@ export abstract class CborItem {
     if (merged) merged = resolveDeprecatedAppPrefixAliases(merged);
     if (merged?.preserveAll) merged = expandPreserveAll(merged);
     const eff = this._resolveCdnOptions(merged, EMPTY_PATH, {});
-    const body = this._toCDN(eff, 0, EMPTY_PATH);
+    const { text, unwritten } = this._render(eff, 0, EMPTY_PATH);
     // Single-line output strips comments: `#`/`//` comments need a newline
     // to terminate, so they cannot be emitted without breaking the guarantee
     // that single-line output contains no newlines.
-    if (!shouldEmitComments(eff) || resolveIndent(eff) === null) return body;
+    if (!showsComments(eff)) return text;
     const style = resolveCommentStyle(eff);
     const { ownLines, inlinePrefix } = splitLeadingComments(this, '', style);
-    const trailing = this.comments?.trailing ?? [];
-    const bodyWithTrailing =
-      trailing.length === 0
-        ? body
-        : `${body} ${trailing.map((c) => convertCommentText(c, style).trimEnd()).join(' ')}`;
-    return [...ownLines, `${inlinePrefix}${bodyWithTrailing}`].join('\n');
+    const trailing = formatTrailingComments(this, unwritten, eff, '');
+    return [...ownLines, `${inlinePrefix}${text}${trailing}`].join('\n');
   }
 
   /**
@@ -912,6 +911,67 @@ export abstract class CborItem {
     depth: number,
     path?: readonly unknown[]
   ): string;
+
+  /**
+   * @internal
+   * `_toCDN()`, along with the comments from within this node that are not
+   * part of the text, for the caller to put after it. Which ones that are can
+   * depend on what happens while rendering, so this is the only reliable way
+   * to know. Nodes don't keep anything of it for later calls.
+   */
+  _render(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn {
+    return {
+      text: this._toCDN(options, depth, path),
+      unwritten: this._unwrittenComments(options),
+    };
+  }
+
+  /**
+   * @internal
+   * The comments from within this node that `_toCDN()` certainly doesn't write
+   * with these options, for decisions to make before rendering.
+   */
+  _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const dangling = this.comments?.dangling;
+    if (!dangling?.length) return NO_COMMENTS;
+    if (this._holdsComments) return NO_COMMENTS;
+    return this.appSeqComments?.length &&
+      options?.appPrefix !== false &&
+      decideTaggedAppSeqRendering(
+        options,
+        this.appSeqSource,
+        undefined,
+        this.appSeqSourceFeatures,
+        undefined,
+        this
+      ) === 'adjusted'
+      ? NO_COMMENTS
+      : dangling;
+  }
+
+  /**
+   * @internal
+   * Whether `_unwrittenComments()` may turn out to have missed some comments
+   * once this is rendered. If it does not, the text is one that is the same at
+   * any depth.
+   */
+  _mayLeaveComments(_options: ToCDNOptions | undefined): boolean {
+    return false;
+  }
+
+  /**
+   * @internal
+   * Whether there are brackets that `_toCDN()` writes the comments in.
+   */
+  get _holdsComments(): boolean {
+    return false;
+  }
 
   /**
    * @internal
