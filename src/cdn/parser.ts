@@ -46,7 +46,6 @@ import { b32, h32 } from '../extensions/b32';
 import cbordata from '../extensions/cbordata';
 import { isDecodeError } from '../cbor/decoder';
 import { parseHexFloat } from '../utils/hexfloat';
-import { bytesEqual } from '../utils/bytes';
 import { hexToBytes } from '../utils/hex';
 import { LineIndex } from '../utils/lines';
 import { base64ToBytes } from '../utils/base64';
@@ -1447,17 +1446,13 @@ class CDNParser {
           throw errorAt(e, tok);
         }
         reportViolations();
+        // Kept as bytes. The tag made below has the warnings with their
+        // positions in the text.
         if (
-          violations.length > 0 &&
           ext === cbordata &&
-          content instanceof CborByteString &&
           result instanceof CborTag &&
-          result.content instanceof CborEmbeddedCBOR &&
-          // Without the header: what replaces invalid UTF-8 is longer, and may
-          // not fit in the encoding width of `content`
-          !bytesEqual(result.content.items[0].toCBOR(), content.value)
+          result.content === content
         )
-          // Some of the bytes were skipped or replaced
           result = undefined;
         if (result !== undefined) {
           if (result instanceof CborTag) {

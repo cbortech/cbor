@@ -196,6 +196,21 @@ function fitsLiteral(
   );
 }
 
+/**
+ * Whether the array has an encoding to show, e.g. `[_ ...]` or `[_1 ...]`. Only
+ * the tag notation has a place for it: the others stand for an array of
+ * definite length in shortest form.
+ */
+function hasShownEncoding(
+  array: CborArray,
+  options: ToCDNOptions | undefined
+): boolean {
+  return (
+    options?.encodingIndicators !== 'never' &&
+    (array.indefiniteLength || array.encodingWidth !== undefined)
+  );
+}
+
 /** Whether `a + ... + b` stands for exactly these items. */
 function fitsConcatenation(
   items: readonly CborItem[],
@@ -294,15 +309,24 @@ export class CborEllipsis extends CborTag {
 
   /** Subtree elision: 888(null) */
   constructor(fromByteLiteral?: boolean, literalSource?: string);
-  /** String/bytes elision: 888([items...]) */
-  constructor(items: CborItem[], realBoundary?: readonly boolean[]);
+  /**
+   * String/bytes elision: 888([items...]). An existing array is kept as it
+   * is, with its encoding.
+   */
+  constructor(items: CborItem[] | CborArray, realBoundary?: readonly boolean[]);
   constructor(
-    itemsOrFromByteLiteral?: CborItem[] | boolean,
+    itemsOrFromByteLiteral?: CborItem[] | CborArray | boolean,
     realBoundaryOrLiteralSource?: readonly boolean[] | string
   ) {
-    if (Array.isArray(itemsOrFromByteLiteral)) {
-      const items = itemsOrFromByteLiteral;
-      super(CPA888_TAG, new CborArray(itemsOrFromByteLiteral));
+    if (
+      Array.isArray(itemsOrFromByteLiteral) ||
+      itemsOrFromByteLiteral instanceof CborArray
+    ) {
+      const array = Array.isArray(itemsOrFromByteLiteral)
+        ? new CborArray(itemsOrFromByteLiteral)
+        : itemsOrFromByteLiteral;
+      const { items } = array;
+      super(CPA888_TAG, array);
       this.fromByteLiteral = false;
       this.literalSource = undefined;
       this.realBoundary = realBoundaryOrLiteralSource as
@@ -329,36 +353,44 @@ export class CborEllipsis extends CborTag {
     }
   }
 
-  override _toCDN(options: ToCDNOptions | undefined, depth: number): string {
-    return this._render(options, depth).text;
+  override _toCDN(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): string {
+    return this._render(options, depth, path).text;
   }
 
   override _render(
     options: ToCDNOptions | undefined,
-    depth: number
+    depth: number,
+    path?: readonly unknown[]
   ): RenderedCdn {
     const unwritten: CborComment[] = [];
-    return { text: this._write(options, depth, unwritten), unwritten };
+    return { text: this._write(options, depth, unwritten, path), unwritten };
   }
 
   /** `unwritten` gets the comments that the caller has to write. */
   private _write(
     options: ToCDNOptions | undefined,
     depth: number,
-    unwritten: CborComment[]
+    unwritten: CborComment[],
+    path: readonly unknown[] | undefined
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth);
+    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
     if (this.content instanceof CborSimple) {
       // Subtree elision → "...", unless there are comments in `888(null)`
       return this.comments?.dangling?.length && showsComments(options)
-        ? super._toCDN(options, depth)
+        ? super._toCDN(options, depth, path)
         : '...';
     }
     if (this.content instanceof CborArray) {
+      if (hasShownEncoding(this.content, options))
+        return super._toCDN(options, depth, path);
       let hasCommentsBetween = false;
       if (showsComments(options)) {
         const placement = this._commentPlacement(options);
-        if (placement === 'inside') return super._toCDN(options, depth);
+        if (placement === 'inside') return super._toCDN(options, depth, path);
         hasCommentsBetween = placement === 'between';
         options = keepingCommentedParts(options, hasCommentsBetween);
       }
@@ -390,12 +422,14 @@ export class CborEllipsis extends CborTag {
         // no boundary information to preserve in the first place.
         const compactHex = this._compactHexElided();
         if (compactHex !== undefined)
-          return hasCommentsBetween ? super._toCDN(options, depth) : compactHex;
+          return hasCommentsBetween
+            ? super._toCDN(options, depth, path)
+            : compactHex;
       }
       // The tag notation can show anything. A lone placeholder is written as
       // `...` on purpose, though.
       if (!fits && !(items.length === 1 && isPlaceholder(items[0]!)))
-        return super._toCDN(options, depth);
+        return super._toCDN(options, depth, path);
       // Otherwise (text elision, or bytes elision mixed with something
       // else): frag + ... + frag, single-line unless a comment needs the
       // extra room — see `joinElisionParts`. Under `modernConcat`, the same
@@ -461,12 +495,16 @@ export class CborEllipsis extends CborTag {
         depth
       );
     }
-    return super._toCDN(options, depth);
+    return super._toCDN(options, depth, path);
   }
 
   /** What the last part leaves is left to the caller. */
   override _mayLeaveComments(options: ToCDNOptions | undefined): boolean {
-    if (!(this.content instanceof CborArray)) return false;
+    if (
+      !(this.content instanceof CborArray) ||
+      hasShownEncoding(this.content, options)
+    )
+      return false;
     const { items } = this.content;
     return (
       !!items[items.length - 1]?._mayLeaveComments(options) &&

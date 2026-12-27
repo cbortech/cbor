@@ -95,6 +95,81 @@ describe('ellipsis — appPrefix: false falls back to tag notation', () => {
   });
 });
 
+describe('ellipsis — an array with another encoding', () => {
+  const cases = [
+    ['888([_ "a", ...])', 'd903789f6161d90378f6ff'],
+    ['888([_ ...])', 'd903789fd90378f6ff'],
+    ['888([_i "a", ...])', 'd90378826161d90378f6'],
+    ['888([_1 "a", ...])', 'd903789900026161d90378f6'],
+    ["888([_ h'01', ...])", 'd903789f4101d90378f6ff'],
+  ] as const;
+  const bytesOf = (hex: string) =>
+    Uint8Array.from(hex.match(/../g)!, (b) => parseInt(b, 16));
+
+  test.each(cases)('%s is an elision that keeps its bytes', (cdn, hex) => {
+    const bytes = bytesOf(hex);
+    const nodes = [CBOR.fromCBOR(bytes), CBOR.fromCDN(cdn)];
+    for (const node of nodes) {
+      expect(node).toBeInstanceOf(CborEllipsis);
+      expect(node.toCBOR()).toEqual(bytes);
+      for (const options of [{}, { modernConcat: true }, { indent: 2 }])
+        expect(CBOR.fromCDN(node.toCDN(options)).toCBOR()).toEqual(bytes);
+    }
+    expect(nodes[1]!.toCDN()).toBe(cdn.replace(', ', ','));
+  });
+
+  test('is only shown if encoding indicators are', () => {
+    for (const [cdn] of cases.filter(([cdn]) => cdn.includes('"a"')))
+      expect(CBOR.fromCDN(cdn).toCDN({ encodingIndicators: 'never' })).toBe(
+        '"a" + ...'
+      );
+  });
+
+  test.each(cases.filter(([cdn]) => cdn.includes('"a"')))(
+    '%s matches the same types as with the usual encoding',
+    (cdn, hex) => {
+      const read = (cddl: string) => [
+        () => CBOR.fromCDN(cdn, { cddl }),
+        () => CBOR.fromCBOR(bytesOf(hex), { cddl }),
+        () => CBOR.fromCDN('888(["a", ...])', { cddl }),
+      ];
+      for (const f of read('root = tstr')) expect(f).not.toThrow();
+      const nested = { cddl: 'root = [tstr, { * tstr => tstr }]' };
+      expect(() =>
+        CBOR.fromCDN(`[${cdn}, {${cdn}: ${cdn}}]`, nested)
+      ).not.toThrow();
+    }
+  );
+
+  test.each(cases)('%s can be concatenated', (cdn) => {
+    const usual = cdn.replace(/\[_\w? /, '[');
+    for (const prefix of ['t1', 'b1'])
+      expect(CBOR.fromCDN(`${prefix}<<${cdn}, "b">>`).toCBOR()).toEqual(
+        CBOR.fromCDN(`${prefix}<<${usual}, "b">>`).toCBOR()
+      );
+  });
+
+  test('comments are kept', () => {
+    const cdn = `/1/ 888(/2/ [_ /3/ "a" /4/, /5/ ... /6/] /7/) /8/`;
+    const out = CBOR.format(cdn, { indent: 2, preserveComments: true });
+    expect(out.match(/\/\d\//g)).toEqual(
+      [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `/${n}/`)
+    );
+    expect(CBOR.fromCDN(out).toCBOR()).toEqual(CBOR.fromCDN(cdn).toCBOR());
+  });
+
+  test('itemOptions gets the paths of the items', () => {
+    const paths: string[] = [];
+    CBOR.fromCDN('[888([_ "a", ...])]').toCDN({
+      itemOptions: (_node, { path }) => {
+        paths.push(path.join('/'));
+        return undefined;
+      },
+    });
+    expect(new Set(paths)).toEqual(new Set(['', '0', '0/0', '0/1']));
+  });
+});
+
 describe('ellipsis — invalid 888 shapes stay plain CborTag', () => {
   test.each([
     ['non-elision content', '888(42)'],

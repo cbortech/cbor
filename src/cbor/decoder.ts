@@ -82,23 +82,41 @@ export function isDecodeError(error: unknown): error is Error {
   return error instanceof Error && decodeErrors.has(error);
 }
 
+/** See `losesBytes()`. */
+const lossyWarnings = new WeakSet<DecodeWarning>();
+
 /**
- * Report `warning` to `options.onWarning`. An error of a decoder that the callback has
- * used itself is not about the bytes that are decoded here.
+ * Whether `warning`, as passed to `onWarning`, is about bytes that the decoded
+ * node does not encode to: they were skipped, or replaced by others.
  */
-export function callOnWarning(
-  options: FromCBOROptions,
-  warning: DecodeWarning
+export function losesBytes(warning: DecodeWarning): boolean {
+  return lossyWarnings.has(warning);
+}
+
+/**
+ * Pass `warning` to `onWarning`, or print it. An error of a decoder that the
+ * callback has used itself is not about the bytes that are decoded here.
+ */
+export function reportViolation(
+  warning: DecodeWarning,
+  options: FromCBOROptions | undefined
 ): void {
+  if (!options?.onWarning) {
+    if (!options?.silent)
+      console.warn(
+        `CBOR strict violation at offset ${warning.offset}: ${warning.message}`
+      );
+    return;
+  }
   try {
-    options.onWarning?.(warning);
+    options.onWarning(warning);
   } catch (e) {
     if (e instanceof Error) decodeErrors.delete(e);
     throw e;
   }
 }
 
-/** Call `parseTag()`, with the same rule for errors as `callOnWarning()`. */
+/** Call `parseTag()`, with the same rule for errors as `reportViolation()`. */
 function callParseTag(
   ext: CborExtension,
   tag: bigint,
@@ -123,19 +141,18 @@ function decodeError(msg: string): never {
 /**
  * Emit a CBOR validity violation warning and, unless `strict: false`, throw.
  * Returns the created `DecodeWarning` (only reachable in non-strict mode).
+ * `lossy` says that the decoded node will not have the encoding of the input.
  * For truly malformed data that cannot be recovered, use `decodeError` instead.
  */
 function strictViolation(
   msg: string,
   offset: number,
-  options: FromCBOROptions | undefined
+  options: FromCBOROptions | undefined,
+  lossy = false
 ): DecodeWarning {
   const warning: DecodeWarning = { message: msg, offset };
-  if (options?.onWarning) {
-    callOnWarning(options, warning);
-  } else if (!options?.silent) {
-    console.warn(`CBOR strict violation at offset ${offset}: ${msg}`);
-  }
+  if (lossy) lossyWarnings.add(warning);
+  reportViolation(warning, options);
   if (options?.strict !== false) decodeError(msg);
   return warning;
 }
@@ -542,7 +559,8 @@ function decodeItemInner(
           utf8Warning = strictViolation(
             'invalid UTF-8 sequence in text string',
             dataOffset,
-            options
+            options,
+            true
           );
           // Only reached in non-strict mode — decode with replacement characters
           text = utf8Lenient.decode(bytes);
@@ -697,7 +715,8 @@ function decodeItemInner(
           const w = strictViolation(
             `simple value ${simpleVal} must be encoded in initial byte (0–31 reserved for extended encoding)`,
             offset - 1,
-            options
+            options,
+            simpleVal < 24
           );
           // Only reached in non-strict mode — decode the value as-is
           const simpleNode = new CborSimple(simpleVal);
@@ -822,7 +841,8 @@ export function decodeCBOR(
     const w = strictViolation(
       `${view.byteLength - nextOffset} trailing byte(s) after end of CBOR item`,
       nextOffset,
-      options
+      options,
+      true
     );
     // Only reached in non-strict mode (strictViolation throws in strict mode).
     addWarning(value, w);

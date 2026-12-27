@@ -1,7 +1,9 @@
 import { describe, test, expect, vi } from 'vitest';
+import type { DecodeWarning } from '../types';
 import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
 import { Tag } from '../tag';
+import { CborItem } from '../ast/CborItem';
 import { CborTag } from '../ast/CborTag';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborTextString } from '../ast/CborTextString';
@@ -70,17 +72,18 @@ describe('tag 24: embedded CBOR (RFC 8949 §3.4.5.1)', () => {
 
   test('strict: false: an inner recoverable warning is forwarded with its outer offset', () => {
     // d8 18 42 61 ff: tag(24, byte-string len 2) with payload [0x61, 0xff].
-    // The inner decode succeeds (text string of length 1) but the payload
-    // byte 0xff is invalid UTF-8 at outer offset 4 (inner offset 1, plus the
-    // payload's outer start at 3). The extension must translate that inner
-    // offset back to the outer position before forwarding to onWarning.
+    // The payload byte 0xff is invalid UTF-8 at outer offset 4 (inner offset
+    // 1, plus the payload's outer start at 3). The extension must translate
+    // that inner offset back to the outer position before forwarding to
+    // onWarning. U+FFFD would replace the byte, so the content is kept.
     const warnings: { message: string; offset: number }[] = [];
     const r = decodeCBOR(hex('d8184261ff'), {
       strict: false,
       onWarning: (w) => warnings.push(w),
     }) as CborTag;
     expect(r.tag).toBe(24n);
-    expect(r.content).toBeInstanceOf(CborEmbeddedCBOR);
+    expect(r.content).toBeInstanceOf(CborByteString);
+    expect(r.warnings).toEqual(warnings);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]!.message).toBe('invalid UTF-8 sequence in text string');
     expect(warnings[0]!.offset).toBe(4);
@@ -175,4 +178,80 @@ describe('tag 24: embedded CBOR (RFC 8949 §3.4.5.1)', () => {
       expect(onWarning).toHaveBeenCalledTimes(1);
     }
   );
+
+  test.each([
+    // [input, output, offsets of the warnings]
+    ['d818420101', "24(h'0101')", [4]],
+    ['d8184261ff', "24(h'61ff')", [4]],
+    ['d818438161ff', "24(h'8161ff')", [5]],
+    ['d818447f61ffff', "24(h'7f61ffff')", [5]],
+    ['d81842f805', "24(h'f805')", [3]],
+    ['d81841ff', "24(h'ff')", [3]],
+    // Only the inner content would lose bytes
+    ['d81845d818420102', "24(<<24(h'0102')>>)", [7]],
+    ['d81848d81845d818420102', "24(<<24(<<24(h'0102')>>)>>)", [10]],
+    ['d81846d81842010203', "24(h'd81842010203')", [7, 8]],
+    // Nothing would be lost
+    ['d81845a201010102', '24(<<{1:1,1:2}>>)', [6]],
+    ['d81842f818', '24(<<simple(24)>>)', [3]],
+  ])('strict: false keeps all bytes: %s', (input, output, offsets) => {
+    const warnings: DecodeWarning[] = [];
+    const node = CBOR.fromCBOR(hex(input), {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(node.toCDN()).toBe(output);
+    expect(node.toCBOR()).toEqual(hex(input));
+    expect(warnings.map((w) => w.offset)).toEqual(offsets);
+  });
+
+  test('strict: false: warnings are printed with the offset in the input', () => {
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      CBOR.fromCBOR(hex('d81845d818420102'), { strict: false, silent: true });
+      expect(spy).not.toHaveBeenCalled();
+      CBOR.fromCBOR(hex('d81845d818420102'), { strict: false });
+      expect(spy.mock.calls).toEqual([
+        [
+          'CBOR strict violation at offset 7: 1 trailing byte(s) after end of CBOR item',
+        ],
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('strict: false: an elision in the content keeps its encoding', () => {
+    // {1: 1, 1: 888([_ h'01', 888(null)])}
+    const input = 'd8184fa2010101d903789f4101d90378f6ff';
+    const options = { strict: false, silent: true };
+    expect(CBOR.fromCBOR(hex(input), options).toCBOR()).toEqual(hex(input));
+    expect(CBOR.fromCDN(`24(h'${input.slice(6)}')`, options).toCBOR()).toEqual(
+      hex(input)
+    );
+  });
+
+  test('strict: false: no level of nested content is encoded again', () => {
+    // That would take seconds for this input
+    const levels = 300;
+    let bytes = new Uint8Array(5 + 50000);
+    bytes.set([0x5a, 0, 0, 50000 >> 8, 50000 & 0xff]);
+    for (let i = 0; i < levels; i++) {
+      // 24(<<{1: 1, 1: bytes}>>)
+      const tag = new Uint8Array(7 + 4 + bytes.length);
+      tag.set([0xd8, 24, 0x5a, 0, 0, 0, 0, 0xa2, 1, 1, 1]);
+      new DataView(tag.buffer).setUint32(3, 4 + bytes.length);
+      tag.set(bytes, 11);
+      bytes = tag;
+    }
+    const toCBOR = vi.spyOn(CborItem.prototype, 'toCBOR');
+    try {
+      const onWarning = vi.fn();
+      CBOR.fromCBOR(bytes, { strict: false, onWarning });
+      expect(onWarning).toHaveBeenCalledTimes(levels);
+      expect(toCBOR).not.toHaveBeenCalled();
+    } finally {
+      toCBOR.mockRestore();
+    }
+  });
 });
