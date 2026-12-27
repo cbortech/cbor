@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'vitest';
+import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
 import { Tag } from '../tag';
@@ -116,4 +116,63 @@ describe('tag 24: embedded CBOR (RFC 8949 §3.4.5.1)', () => {
       expect(Object.getPrototypeOf(error)).toBe(Error.prototype);
     }
   });
+
+  test('fromJS() decodes the content with the enabled extensions', () => {
+    const value = Tag.set(hex('c100'), 24n);
+    expect(CBOR.fromJS(value).toCDN()).toBe("24(<<DT'1970-01-01T00:00:00Z'>>)");
+    expect(CBOR.fromJS(value, { builtinExtensions: false }).toCDN()).toBe(
+      '24(<<1(0)>>)'
+    );
+  });
+
+  test('strict: false: what an extension or onWarning throws is not changed', () => {
+    const error = new Error('mine');
+    const fail = () => {
+      throw error;
+    };
+    const extension = {
+      tagNumbers: [100n],
+      parseTag: (tag: bigint) => (tag === 100n ? fail() : undefined),
+    };
+    const warnings: unknown[] = [];
+    expect(() =>
+      CBOR.fromCBOR(hex('d81843d86400'), {
+        strict: false,
+        extensions: [extension],
+        onWarning: (w) => warnings.push(w),
+      })
+    ).toThrow(error);
+    expect(warnings).toEqual([]);
+
+    const onWarning = vi.fn(fail);
+    expect(() =>
+      CBOR.fromCBOR(hex('d818420101'), { strict: false, onWarning })
+    ).toThrow(error);
+    expect(onWarning).toHaveBeenCalledTimes(1);
+  });
+
+  // d8 18 41 ff: reported by tag 24 itself; the others by the decoder
+  test.each(['d818420101', 'd81841ff', 'd81845d818420101', 'd81844d81841ff'])(
+    'strict: false: onWarning may use a decoder that fails: %s',
+    (input) => {
+      let thrown: unknown;
+      const onWarning = vi.fn(() => {
+        try {
+          CBOR.fromCBOR(hex('ff'));
+        } catch (e) {
+          thrown = e;
+          throw e;
+        }
+      });
+      let caught: unknown;
+      try {
+        CBOR.fromCBOR(hex(input), { strict: false, onWarning });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught).toBe(thrown);
+      expect(onWarning).toHaveBeenCalledTimes(1);
+    }
+  );
 });

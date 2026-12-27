@@ -2,7 +2,7 @@ import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from '../cbor';
 import { parseCDN } from './parser';
 import { CdnSyntaxError } from './errors';
-import type { FromCDNOptions, ParseWarning } from '../types';
+import type { CborExtension, FromCDNOptions, ParseWarning } from '../types';
 import { toCDN } from './serializer';
 import { decodeCBOR } from '../cbor/decoder';
 import { CborUint } from '../ast/CborUint';
@@ -1686,6 +1686,184 @@ describe('parseCDN — position of errors', () => {
       onWarning: (w) => warnings.push(w),
     });
     expect(warnings).toMatchObject([{ message: 'no', offset: 4 }]);
+  });
+});
+
+// ─── Options for the content of tag 24 ────────────────────────────────────────
+
+describe("parseCDN — options apply to the bytes in 24(h'...')", () => {
+  const invalid: [string, string][] = [
+    ["24(h'ff')", 'unexpected break'],
+    ["24(h'')", 'unexpected end'],
+    ["24(h'0101')", 'trailing'],
+    ["24_1(h'0101')", 'trailing'],
+    ["24(h'61ff')", 'invalid UTF-8'],
+    ["24(h'd818420102')", 'trailing'],
+  ];
+
+  test.each(invalid)(
+    'strict: false keeps the bytes of %s and warns once',
+    (item, message) => {
+      const warnings: ParseWarning[] = [];
+      const node = parseCDN(`[1,\n ${item}, 2]`, {
+        strict: false,
+        onWarning: (w) => warnings.push(w),
+      }) as CborArray;
+      expect(node.toCDN({ preserveByteString: true })).toBe(`[1,${item},2]`);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toMatchObject({
+        message: expect.stringContaining(message),
+        offset: 5,
+        line: 2,
+        column: 2,
+      });
+      expect(node.items[1].warnings).toEqual(warnings);
+    }
+  );
+
+  test('strict: false still decodes what loses nothing', () => {
+    const options = { strict: false, silent: true };
+    expect(parseCDN("24(h'a201010102')", options).toCDN()).toBe(
+      '24(<<{1:1,1:2}>>)'
+    );
+    expect(parseCDN("24(h'd81841ff')", options).toCDN()).toBe(
+      "24(<<24(h'ff')>>)"
+    );
+  });
+
+  // U+FFFD takes three bytes, so what is decoded is longer than the content:
+  // 26 bytes don't fit in _i, and 257 bytes don't fit in _0
+  test.each([
+    `24(h'68${'ff'.repeat(8)}'_i)`,
+    `24(h'7855${'ff'.repeat(85)}'_0)`,
+  ])(
+    'invalid UTF-8 that is too long for the encoding width when replaced: %s',
+    (item) => {
+      expect(parseCDN(item, { strict: false, silent: true }).toCDN()).toBe(
+        item
+      );
+      expect(() => parseCDN(item, { silent: true })).toThrow(CdnSyntaxError);
+    }
+  );
+
+  test.each(["24(h'ff')", "24(h'68ffffffffffffffff'_i)"])(
+    'the rest of a sequence is read with strict: false: %s',
+    (item) => {
+      const items = CBOR.fromCDNSeq(`1 ${item} 2`, {
+        strict: false,
+        silent: true,
+      });
+      expect([...items].map((n) => n.toCDN())).toEqual(['1', item, '2']);
+    }
+  );
+
+  test('an error thrown by an extension is not taken for invalid bytes', () => {
+    class CustomError extends Error {}
+    for (const strict of [true, false])
+      for (const error of [
+        new TypeError('mine'),
+        new Error('mine'),
+        new CustomError('mine'),
+        'mine',
+      ]) {
+        const extension = {
+          tagNumbers: [100n],
+          parseTag: (tag: bigint) => {
+            if (tag === 100n) throw error;
+            return undefined;
+          },
+        };
+        const options = { extensions: [extension], strict, silent: true };
+        for (const item of ['100(0)', "24(h'd86400')", "24(h'd81843d86400')"]) {
+          let thrown: unknown;
+          try {
+            parseCDN(item, options);
+          } catch (e) {
+            thrown = e;
+          }
+          expect(thrown).toBe(error);
+        }
+      }
+  });
+
+  test('nothing is printed with silent or onWarning', () => {
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const [item] of invalid)
+        for (const strict of [true, false])
+          for (const options of [{ silent: true }, { onWarning: () => {} }]) {
+            const parse = () => parseCDN(item, { strict, ...options });
+            if (strict) expect(parse).toThrow(CdnSyntaxError);
+            else parse();
+          }
+      expect(spy).not.toHaveBeenCalled();
+
+      parseCDN("24(h'0101')", { strict: false });
+      expect(spy.mock.calls).toEqual([
+        [expect.stringMatching(/^CDN strict violation at line 1, column 1: /)],
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('an extension that decodes CBOR itself fails as it does outside of tag 24', () => {
+    const extension: CborExtension = {
+      tagNumbers: [100n],
+      parseTag: (tag, value, options) =>
+        tag === 100n
+          ? CBOR.fromCBOR((value as CborByteString).value, options)
+          : undefined,
+    };
+    for (const strict of [true, false]) {
+      const options = { extensions: [extension], strict, silent: true };
+      for (const item of [
+        "100(h'ff')",
+        "24(h'd86441ff')",
+        "24(h'd81844d86441ff')",
+      ]) {
+        const parse = () => parseCDN(item, options);
+        expect(parse).toThrow('CBOR decode error: unexpected break code');
+        expect(parse).not.toThrow(CdnSyntaxError);
+      }
+      expect(parseCDN("24(h'd8644101')", options).toCDN()).toBe('24(<<1>>)');
+    }
+  });
+
+  test('invalid bytes in nested tags 24 have a position', () => {
+    expect(() => parseCDN("24(h'd81843d81841ff')", { silent: true })).toThrow(
+      CdnSyntaxError
+    );
+  });
+
+  test('an error thrown by onWarning is not changed', () => {
+    const error = new Error('mine');
+    for (const strict of [true, false])
+      expect(() =>
+        parseCDN("24(h'0101')", {
+          strict,
+          onWarning: () => {
+            throw error;
+          },
+        })
+      ).toThrow(error);
+  });
+
+  test('the enabled extensions are used', () => {
+    expect(parseCDN("24(h'c100')").toCDN()).toBe(
+      "24(<<DT'1970-01-01T00:00:00Z'>>)"
+    );
+    expect(parseCDN("24(h'c100')", { builtinExtensions: false }).toCDN()).toBe(
+      '24(<<1(0)>>)'
+    );
+    const custom = {
+      tagNumbers: [100n],
+      parseTag: (tag: bigint) =>
+        tag === 100n ? new CborTextString('custom') : undefined,
+    };
+    expect(parseCDN("24(h'd86400')", { extensions: [custom] }).toCDN()).toBe(
+      '24(<<"custom">>)'
+    );
   });
 });
 

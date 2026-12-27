@@ -1,6 +1,7 @@
 import type { FromCBOROptions, DecodeWarning, CborExtension } from '../types';
 import type { CborItem } from '../ast/CborItem';
 import { resolveBuiltinExtensions } from '../extensions/builtins';
+import cbordata from '../extensions/cbordata';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -70,8 +71,53 @@ function aiToNonCanonicalEWLen(
   return undefined;
 }
 
+/** The errors that this decoder has created; their class is a plain `Error`. */
+const decodeErrors = new WeakSet<Error>();
+
+/**
+ * Whether `error` is about the bytes that were decoded, and not something
+ * that an extension or `onWarning` has thrown.
+ */
+export function isDecodeError(error: unknown): error is Error {
+  return error instanceof Error && decodeErrors.has(error);
+}
+
+/**
+ * Report `warning` to `options.onWarning`. An error of a decoder that the callback has
+ * used itself is not about the bytes that are decoded here.
+ */
+export function callOnWarning(
+  options: FromCBOROptions,
+  warning: DecodeWarning
+): void {
+  try {
+    options.onWarning?.(warning);
+  } catch (e) {
+    if (e instanceof Error) decodeErrors.delete(e);
+    throw e;
+  }
+}
+
+/** Call `parseTag()`, with the same rule for errors as `callOnWarning()`. */
+function callParseTag(
+  ext: CborExtension,
+  tag: bigint,
+  value: CborItem,
+  options: FromCBOROptions | undefined
+): CborItem | undefined {
+  try {
+    return ext.parseTag!(tag, value, options);
+  } catch (e) {
+    // The content of tag 24 belongs to the bytes that are decoded here
+    if (ext !== cbordata && e instanceof Error) decodeErrors.delete(e);
+    throw e;
+  }
+}
+
 function decodeError(msg: string): never {
-  throw new Error(`CBOR decode error: ${msg}`);
+  const error = new Error(`CBOR decode error: ${msg}`);
+  decodeErrors.add(error);
+  throw error;
 }
 
 /**
@@ -86,13 +132,11 @@ function strictViolation(
 ): DecodeWarning {
   const warning: DecodeWarning = { message: msg, offset };
   if (options?.onWarning) {
-    options.onWarning(warning);
+    callOnWarning(options, warning);
   } else if (!options?.silent) {
     console.warn(`CBOR strict violation at offset ${offset}: ${msg}`);
   }
-  if (options?.strict !== false) {
-    throw new Error(`CBOR decode error: ${msg}`);
-  }
+  if (options?.strict !== false) decodeError(msg);
   return warning;
 }
 
@@ -614,7 +658,7 @@ function decodeItemInner(
       const tagEncodingWidth = aiToNonCanonicalEW(ai, tagNum);
       const contentResult = decodeItem(view, contentStart, options, tagExts);
       for (const ext of tagExts) {
-        const result = ext.parseTag!(tagNum, contentResult.value, options);
+        const result = callParseTag(ext, tagNum, contentResult.value, options);
         if (result !== undefined) {
           if (result instanceof CborTag && tagEncodingWidth !== undefined)
             result.encodingWidth = tagEncodingWidth;

@@ -15,6 +15,7 @@ import type {
   CborComment,
   FromCDNOptions,
   CborExtension,
+  DecodeWarning,
   ParseWarning,
   FromCDNSeqOptions,
 } from '../types';
@@ -43,7 +44,9 @@ import {
 } from './serialize-utils';
 import { b32, h32 } from '../extensions/b32';
 import cbordata from '../extensions/cbordata';
+import { isDecodeError } from '../cbor/decoder';
 import { parseHexFloat } from '../utils/hexfloat';
+import { bytesEqual } from '../utils/bytes';
 import { hexToBytes } from '../utils/hex';
 import { LineIndex } from '../utils/lines';
 import { base64ToBytes } from '../utils/base64';
@@ -1421,14 +1424,41 @@ class CDNParser {
       const tagNum = intNode.value;
       const ext = this.extByTag.get(tagNum);
       if (ext?.parseTag) {
+        // Reported outside of the hook, so that what `onWarning` throws isn't
+        // taken for an error of the hook. The offsets are of bytes that the
+        // content denotes, not of the text.
+        const violations: DecodeWarning[] = [];
+        const reportViolations = () => {
+          for (const { message } of violations) this._warn(message, tok);
+        };
         let result: CborItem | undefined;
         try {
-          result = ext.parseTag(tagNum, content);
+          result = ext.parseTag(tagNum, content, {
+            extensions: this._options.extensions,
+            builtinExtensions: this._options.builtinExtensions,
+            strict: this._options.strict,
+            silent: this._options.silent,
+            onWarning: (w) => violations.push(w),
+          });
         } catch (e) {
-          // The decoder's errors for invalid bytes in `24(h'...')`
-          if (ext === cbordata && isPlain(e, Error)) throw positioned(e, tok);
+          reportViolations();
+          // Invalid bytes in `24(h'...')`
+          if (ext === cbordata && isDecodeError(e)) throw positioned(e, tok);
           throw errorAt(e, tok);
         }
+        reportViolations();
+        if (
+          violations.length > 0 &&
+          ext === cbordata &&
+          content instanceof CborByteString &&
+          result instanceof CborTag &&
+          result.content instanceof CborEmbeddedCBOR &&
+          // Without the header: what replaces invalid UTF-8 is longer, and may
+          // not fit in the encoding width of `content`
+          !bytesEqual(result.content.items[0].toCBOR(), content.value)
+        )
+          // Some of the bytes were skipped or replaced
+          result = undefined;
         if (result !== undefined) {
           if (result instanceof CborTag) {
             if (
@@ -2528,16 +2558,10 @@ class CDNParser {
  * `SyntaxError`. Other errors may be of a class that the caller looks for.
  */
 function errorAt(error: unknown, tok: Token): unknown {
-  return isPlain(error, SyntaxError) ? positioned(error, tok) : error;
-}
-
-function isPlain(
-  error: unknown,
-  type: ErrorConstructor | SyntaxErrorConstructor
-): error is Error {
-  return (
-    error instanceof type && Object.getPrototypeOf(error) === type.prototype
-  );
+  return error instanceof SyntaxError &&
+    Object.getPrototypeOf(error) === SyntaxError.prototype
+    ? positioned(error, tok)
+    : error;
 }
 
 function positioned(cause: Error, tok: Token): CdnSyntaxError {
