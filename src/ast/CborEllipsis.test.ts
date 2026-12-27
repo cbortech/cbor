@@ -9,7 +9,9 @@ import { CborMap } from './CborMap';
 import { CborTag } from './CborTag';
 import { CborSimple } from './CborSimple';
 import { CborUint } from './CborUint';
+import type { CborItem } from './CborItem';
 import { b32 } from '../extensions/b32';
+import { bytesToHex } from '../utils/hex';
 import type { ToCDNOptions } from '../types';
 
 // ─── Subtree elision: standalone ... ─────────────────────────────────────────
@@ -264,9 +266,13 @@ describe('CborEllipsis — toCDN', () => {
     );
   });
 
-  test("bytes elision with no byte fragment at all (h'...') falls back to the plain join", () => {
+  test("bytes elision with no byte fragment at all is h'...', as `...` is 888(null)", () => {
     const e = new CborEllipsis([new CborEllipsis()]);
-    expect(e.toCDN()).toBe('...');
+    expect(e.toCDN()).toBe("h'...'");
+    expect(e.toCDN({ modernConcat: true })).toBe("h'...'");
+    expect(new CborEllipsis([new CborEllipsis(), e]).toCDN()).toBe(
+      "... + h'...'"
+    );
   });
 
   test('preserveConcatenation has no effect without a realBoundary array (nothing to preserve) — stays compact', () => {
@@ -952,6 +958,8 @@ describe('an elision is only written in a notation that stands for the same item
     { preserveAll: true, indent },
     { modernConcat: true },
     { modernConcat: true, preserveAll: true, indent },
+    { encodingIndicators: 'always' },
+    { encodingIndicators: 'always', preserveAll: true, indent },
   ];
   const parse = (text: string) => CBOR.fromCDN(text, { extensions: [b32] });
   const elision = (text: string) => {
@@ -999,8 +1007,14 @@ describe('an elision is only written in a notation that stands for the same item
     '""',
     '"a"',
     '1',
+    // With an encoding that only some of the notations can show
+    "h'01'_1",
+    '"a"_i',
+    `h'01' + h'02'_1`,
+    '"a" + "b"_1',
+    '888_3(null)',
   ];
-  const lists: string[][] = [];
+  const lists: string[][] = ITEMS.map((a) => [a]);
   for (const a of ITEMS)
     for (const b of ITEMS) {
       lists.push([a, b]);
@@ -1019,26 +1033,90 @@ describe('an elision is only written in a notation that stands for the same item
     '"x" + ... + "y"',
   ];
 
+  // One `expect()` for all of them, as one for each takes most of the time
+  const wrong = (node: CborItem, list: string[], expected = node.toCBOR()) => {
+    const cbor = bytesToHex(expected);
+    return OPTIONS.map((options) => node.toCDN(options))
+      .filter((cdn) => bytesToHex(parse(cdn).toCBOR()) !== cbor)
+      .map((cdn) => `${list}: ${cdn}`);
+  };
+
   test.each(sources)('items put into %s', (source) => {
-    for (const list of lists) {
+    const failed = lists.flatMap((list) => {
       const { node, items } = elision(source);
       items.splice(0, Infinity, ...list.map(item));
-      for (const options of OPTIONS) {
-        const cdn = node.toCDN(options);
-        expect(parse(cdn).toCBOR(), `${list}: ${cdn}`).toEqual(node.toCBOR());
+      return wrong(node, list);
+    });
+    expect(failed).toEqual([]);
+  });
+
+  test('items read from CBOR', () => {
+    const failed = lists
+      .filter((list) => !list.includes("h'...'"))
+      .flatMap((list) => {
+        const cbor = parse(`888([${list.join(',')}])`).toCBOR();
+        // Not what the node gives, which may have lost something in reading
+        return wrong(CBOR.fromCBOR(cbor), list, cbor);
+      });
+    expect(failed).toEqual([]);
+  });
+
+  test.each([
+    // The encoding of a string, of the tag number or of the array
+    ["888([h'01'_1, ..., h'02'])", "888([h'01'_1,...,h'02'])", "h'01...02'"],
+    ['888(["a", ..., "b"_1])', '888(["a",...,"b"_1])', '"a" + ... + "b"'],
+    ['888_3(["a", ...])', '888_3(["a",...])', '"a" + ...'],
+    ["888_3([h'01', ...])", "888_3([h'01',...])", "h'01...'"],
+    ['888([_ ...])', '888([_ ...])', "h'...'"],
+    ['888_3(null)', '888_3(null)', '...'],
+    ['888(["a", 888_3(null)])', '888(["a",888_3(null)])', '"a" + ...'],
+    // One that the last part of a chain with a leading `...` can show
+    ['888([..., "a"_1])', '... + "a"_1', '... + "a"'],
+    ["888([..., h'01'_1])", "... + h'01'_1", "h'...01'"],
+    // None
+    ['888([...])', "h'...'", "h'...'"],
+    ["[h'...', ...]", "[h'...',...]", "[h'...',...]"],
+  ])('%s keeps its encoding', (source, shown, without) => {
+    const node = parse(source);
+    for (const n of [node, CBOR.fromCBOR(node.toCBOR())]) {
+      expect(n.toCDN({ sqstr: 'none' })).toBe(shown);
+      expect(n.toCDN({ sqstr: 'none', encodingIndicators: 'never' })).toBe(
+        without
+      );
+    }
+    expect(parse(shown).toCBOR()).toEqual(node.toCBOR());
+  });
+
+  test.each([
+    ['... + "a" + "b"_1', 'd9037882d90378f67900026162'],
+    ["... + h'01' + h'02'_1", 'd9037882d90378f65900020102'],
+  ])('%s keeps the encoding of the joined string', (source, hex) => {
+    const node = parse(source);
+    expect(bytesToHex(node.toCBOR())).toBe(hex);
+    expect(node.toCDN({ preserveConcatenation: true })).toBe(source);
+    const commented = source.replace(/ \+ (?=[^+]*$)/, ' + /c/ ');
+    for (const options of [
+      { preserveAll: true, indent },
+      { preserveComments: true, indent },
+    ]) {
+      for (const text of [source, commented]) {
+        const cdn = CBOR.format(text, options);
+        expect(bytesToHex(parse(cdn).toCBOR()), cdn).toBe(hex);
+        expect(cdn.includes('/c/')).toBe(text === commented);
       }
     }
   });
 
-  test('items read from CBOR', () => {
-    for (const list of lists) {
-      if (list.includes("h'...'")) continue;
-      const cbor = parse(`888([${list.join(',')}])`).toCBOR();
-      for (const options of OPTIONS) {
-        const cdn = CBOR.fromCBOR(cbor).toCDN(options);
-        expect(parse(cdn).toCBOR(), `${list}: ${cdn}`).toEqual(cbor);
-      }
-    }
+  test("a literal stays one with `encodingIndicators: 'always'`", () => {
+    const options: ToCDNOptions = { encodingIndicators: 'always' };
+    expect(parse("h'01...02'").toCDN(options)).toBe("h'01...02'");
+    expect(parse("888([h'01'_1, ...])").toCDN(options)).toBe(
+      "888_1([_i h'01'_1,...])"
+    );
+    const source = "h'AB /c/ ...02'";
+    expect(parse(source).toCDN({ ...options, preserveAll: true, indent })).toBe(
+      source
+    );
   });
 
   test('strings with an encoding indicator', () => {
