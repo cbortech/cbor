@@ -1,4 +1,4 @@
-import type { FromJSOptions } from '../types';
+import type { FromCBOROptions, FromJSOptions } from '../types';
 import { CBOR_OMIT } from '../types';
 import type { CborItem } from '../ast/CborItem';
 import type { CborExtension } from '../extensions/types';
@@ -177,8 +177,22 @@ export function tagFromJS(
   inner: CborItem,
   options?: FromJSOptions
 ): CborItem {
-  for (const ext of resolveExtensions(options).parseTag) {
-    const result = ext.parseTag!(tag, inner);
+  return _tagged(tag, inner, options, resolveExtensions(options));
+}
+
+function _tagged(
+  tag: bigint,
+  inner: CborItem,
+  options: FromJSOptions | undefined,
+  exts: ResolvedExtensions
+): CborItem {
+  // For what the content of tag 24 is decoded with
+  const decodeOptions: FromCBOROptions = {
+    extensions: options?.extensions,
+    builtinExtensions: options?.builtinExtensions,
+  };
+  for (const ext of exts.parseTag) {
+    const result = ext.parseTag!(tag, inner, decodeOptions);
     if (result !== undefined) return result;
   }
   return new CborTag(tag, inner);
@@ -255,11 +269,7 @@ function _fromJS(
   ) {
     const tag = (value as Record<symbol, bigint>)[Tag.symbol];
     const innerValue = _fromJS(value, options, false, exts, eRefScope);
-    for (const ext of exts.parseTag) {
-      const result = ext.parseTag!(tag, innerValue);
-      if (result !== undefined) return result;
-    }
-    return new CborTag(tag, innerValue);
+    return _tagged(tag, innerValue, options, exts);
   }
 
   // ── Null wrapper (from CborTag.toJS() of tagged null) ───────────────────────

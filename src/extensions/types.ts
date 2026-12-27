@@ -119,10 +119,11 @@ export interface CborExtension {
    * or EDN integer-tag parsing (`fromCDN`).
    * Return `undefined` to fall back to the default `CborTag` representation.
    *
-   * `options` is supplied only from the binary CBOR decoder; it is `undefined`
-   * when called from the CDN parser.  Extensions that perform nested CBOR
-   * decoding (e.g. tag 24) should forward these options to propagate
-   * `strict`, `onWarning`, and `silent` into the inner decode.
+   * Extensions that perform nested CBOR decoding (e.g. tag 24) should forward
+   * `options` to propagate `strict`, `onWarning`, `silent`, and the enabled
+   * extensions into the inner decode.  From `fromCDN()`, the warnings are
+   * reported with the position of the tag in the text instead of their own
+   * `offset`.  From `fromJS()`, only the extensions are given.
    */
   parseTag?(
     tag: bigint,

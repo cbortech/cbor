@@ -15,7 +15,7 @@ import type { DecodeWarning, FromCBOROptions } from '../types';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborTag } from '../ast/CborTag';
-import { decodeCBOR } from '../cbor/decoder';
+import { callOnWarning, decodeCBOR, isDecodeError } from '../cbor/decoder';
 
 export const TAG_CBOR_DATA = 24n;
 
@@ -58,20 +58,17 @@ const cbordata: CborExtension = {
         new CborEmbeddedCBOR([decoded], { encodingWidth: value.encodingWidth })
       );
     } catch (e) {
-      if (innerOptions?.strict !== false) {
-        // In strict mode, propagate inner violations to the outer decode.
-        throw e;
-      }
+      // In strict mode, propagate inner violations to the outer decode. What
+      // another extension or `onWarning` throws is not a violation.
+      if (innerOptions?.strict !== false || !isDecodeError(e)) throw e;
       // In non-strict mode, fall back to a plain CborTag, but still surface
       // the violation via onWarning — otherwise callers that rely on it to
       // detect problems (e.g. CBOR.validate()) would see no signal at all
       // for tag 24 content that isn't valid CBOR.
-      const message = `tag 24 content is not valid CBOR: ${
-        e instanceof Error ? e.message : String(e)
-      }`;
+      const message = `tag 24 content is not valid CBOR: ${e.message}`;
       const warning: DecodeWarning = { message, offset: payloadStart };
       if (options?.onWarning) {
-        options.onWarning(warning);
+        callOnWarning(options, warning);
       } else if (!options?.silent) {
         console.warn(
           `CBOR strict violation at offset ${warning.offset}: ${message}`
