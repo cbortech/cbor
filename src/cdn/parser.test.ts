@@ -1,4 +1,5 @@
 import { describe, test, expect, vi } from 'vitest';
+import { CBOR } from '../cbor';
 import { parseCDN } from './parser';
 import { CdnSyntaxError } from './errors';
 import type { FromCDNOptions, ParseWarning } from '../types';
@@ -1113,6 +1114,74 @@ describe('parseCDN — tags', () => {
     const n = parseCDN('1([1, 2])') as CborTag;
     expect(n.tag).toBe(1n);
     expect(n.content).toBeInstanceOf(CborArray);
+  });
+
+  describe('number followed by an indefinite-length string', () => {
+    test.each([
+      ["[1 (_ 'a', 'b')]", "[1, (_ 'a', 'b')]"],
+      ['[1\n(_ "a")]', '[1, (_ "a")]'],
+      ['[1 /c/ (_ "a")]', '[1, (_ "a")]'],
+      ['[1/c/(_ "a")]', '[1, (_ "a")]'],
+      ['[1 # c\n(_ "a")]', '[1, (_ "a")]'],
+      ['[1 ( /c/ _ "a")]', '[1, (_ "a")]'],
+      ['[-1 (_ "a")]', '[-1, (_ "a")]'],
+      ['[1_1 (_ "a")]', '[1_1, (_ "a")]'],
+      ['[0x10 (_ "a")]', '[16, (_ "a")]'],
+      ['[0x10_1 (_ "a")]', '[16_1, (_ "a")]'],
+      ['[18446744073709551616 (_ "a")]', '[18446744073709551616, (_ "a")]'],
+      ['[-18446744073709551617 (_ "a")]', '[-18446744073709551617, (_ "a")]'],
+      ['{1: 2 (_ "a"): 3}', '{1: 2, (_ "a"): 3}'],
+      ['<<1 (_ "a")>>', '<<1, (_ "a")>>'],
+    ])('%j equals %j', (spaced, separated) => {
+      expect(parseCDN(spaced).toCBOR()).toEqual(parseCDN(separated).toCBOR());
+    });
+
+    test('in a sequence', () => {
+      const items = [...CBOR.fromCDNSeq('1\n(_ "a")\n2')];
+      expect(items.map((item) => item.toCDN())).toEqual(['1', '(_ "a")', '2']);
+    });
+
+    test('(_7 ...) with strict: false', () => {
+      const n = parseCDN('[1 (_7 "a")]', { strict: false, silent: true });
+      expect(n.toCDN()).toBe('[1,(_ "a")]');
+    });
+
+    test.each([
+      '[1, (_ "a", "b"), -1, (_ h\'01\')]',
+      '{1: 2, (_ "a"): 3, 4: 16_1, (_ "b"): 5}',
+      '<<1, (_ "a")>>',
+      '100([18446744073709551616, (_ "a")])',
+    ])("the output of %j with commas: 'none' can be read", (text) => {
+      const node = parseCDN(text);
+      for (const indent of [undefined, 2]) {
+        const output = node.toCDN({ commas: 'none', indent });
+        expect(parseCDN(output).toCBOR()).toEqual(node.toCBOR());
+      }
+    });
+
+    test('directly after the number it is still an error', () => {
+      for (const strict of [true, false])
+        expect(() => parseCDN('[1(_ "a")]', { strict })).toThrow(
+          'unexpected token: "_"'
+        );
+    });
+
+    test('other content after a space is still a tag', () => {
+      for (const text of ['100 (2)', '100\n(2)', '100 /c/ (2)', '100 ( /c/ 2)'])
+        expect(parseCDN(text).toCDN()).toBe('100(2)');
+      expect(parseCDN('100 ((_ "a"))').toCDN()).toBe('100((_ "a"))');
+    });
+
+    test('comments around the paren are kept once', () => {
+      const n = parseCDN('[1 /c/ ( /d/ _ "a")]', { preserveComments: true });
+      const output = n.toCDN({ indent: 2, preserveComments: true });
+      expect(output.match(/\/c\//g)).toHaveLength(1);
+      expect(output.match(/\/d\//g)).toHaveLength(1);
+    });
+
+    test('an unterminated comment after the paren is reported', () => {
+      expect(() => parseCDN('[1 ( /c')).toThrow(/comment/);
+    });
   });
 });
 

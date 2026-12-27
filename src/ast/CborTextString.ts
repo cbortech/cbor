@@ -863,7 +863,7 @@ function collectCdnBreakpoints(
         // Still deciding — this is the integer's own encoding indicator;
         // wait for what follows it.
         chainContinuationResolved = true;
-      } else if (token.type === 'LPAREN') {
+      } else if (token.type === 'LPAREN' && !tokenizer.parenStartsChunks()) {
         // It's a tag after all (`100(...)`, `100_1(...)`): push into the
         // same bracket tracking as any other bracketed continuation —
         // `nesting` is incremented for this same `LPAREN` by the ordinary
@@ -966,7 +966,11 @@ function collectCdnBreakpoints(
       };
       stack.push({
         kind: token.type,
-        isTagParen: token.type === 'LPAREN' && prevType === 'INTEGER',
+        // In `1 (_ "a")` the paren starts an item of its own
+        isTagParen:
+          token.type === 'LPAREN' &&
+          prevType === 'INTEGER' &&
+          !tokenizer.parenStartsChunks(),
         isChainContinuationRoot: nextFrameIsChainContinuationRoot,
         openOffset: token.offset,
         ownCandidates: [],

@@ -248,6 +248,27 @@ export class Tokenizer {
     for (const warning of warnings) this.onEscapeWarning?.(...warning);
   }
 
+  /**
+   * Whether the `(` that was read last, by peek() or consume(), starts an
+   * indefinite-length string (`(_ ...)`). The content of a tag never starts
+   * with `_`, so this tells the two apart after a number.
+   */
+  parenStartsChunks(): boolean {
+    const { pos, line, col } = this;
+    const commentCount = this.comments.length;
+    try {
+      this._skipWS();
+      return this._ch() === '_';
+    } catch {
+      return false; // an unterminated comment, reported when it is read
+    } finally {
+      this.pos = pos;
+      this.line = line;
+      this.col = col;
+      this.comments.length = commentCount;
+    }
+  }
+
   /** Character offset just past the last character of the most recently consumed token. */
   get lastEndOffset(): number {
     return this._lastConsumedEndOffset;

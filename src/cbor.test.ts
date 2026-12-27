@@ -1564,6 +1564,24 @@ describe('CBOR.format()', () => {
     ).toBe('"[" +\n    "100(\\"two words\\")" +\n  "]"');
   });
 
+  test('splitCdn + inlineLeafContainers: an indefinite-length string after a number is not the content of a tag', () => {
+    const format = (cdn: string) =>
+      CBOR.fromJS(cdn).toCDN({
+        indent: 2,
+        splitCdn: true,
+        inlineLeafContainers: true,
+      });
+    expect(format('[1 (_ "two words")]')).toBe(
+      '"[" +\n    "1 (_ " +\n      "\\"two words\\"" +\n    ")" +\n  "]"'
+    );
+    // The same as after a number that cannot be a tag number
+    for (const start of ['', '... + ', '"x" '])
+      for (const chunks of ['"a"', '"two words"', "h'01', h'02'"])
+        expect(format(`[${start}1 (_ ${chunks}) "z"]`)).toBe(
+          format(`[${start}9.5 (_ ${chunks}) "z"]`).replace('9.5', '1')
+        );
+  });
+
   test('splitCdn + inlineLeafContainers: a `+`-concatenation chain inside the embedded CDN is checked by its combined content', () => {
     // Mirrors the real-AST test above (`ilts<<"one " + "word">>`): the
     // token-scan mirror used for splitCdn checked each TSTR in a
