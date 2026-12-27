@@ -1242,7 +1242,8 @@ function findMatchingClose(
  * whitespace (which leaves no token of its own), so finding the next
  * item's start means first walking to the end of the current one:
  * - `INTEGER [ENCODING_INDICATOR] LPAREN ... RPAREN` (a tag) — consumes
- *   the whole bracketed span.
+ *   the whole bracketed span. `1 (_ "a")` is taken as one item as well,
+ *   although it is two: neither of them counts as multi-word.
  * - Any other bracket opener (`(`, `[`, `{`, `<<`, an app-sequence) —
  *   consumes its whole matching span, then one trailing
  *   `ENCODING_INDICATOR` if present (e.g. `[1, 2]_1`, `<<1, 2>>_1`).

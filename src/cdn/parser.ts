@@ -1342,6 +1342,19 @@ class CDNParser {
     }
   }
 
+  /**
+   * Whether the next token is the `(` of a tag, after its number was consumed.
+   * In `[1 (_ 'a')]` it starts the next item instead. The grammar allows no
+   * space in `1(2)`, but `1 (2)` has no other meaning and is read as a tag.
+   */
+  private _peekTagParen(): boolean {
+    const tok = this.t.peek();
+    return (
+      tok.type === 'LPAREN' &&
+      (tok.offset === this.t.lastEndOffset || !this.t.parenStartsChunks())
+    );
+  }
+
   private parseIntegerOrTag(): CborItem {
     const commentStartIndex = this.t.comments.length;
     const tok = this.t.consume(); // INTEGER
@@ -1367,7 +1380,7 @@ class CDNParser {
     // Out-of-range integers become bignum tags per RFC 8949 §3.4.3.
     // Tag numbers must fit in uint64, so a value > UINT64_MAX before '(' is an error.
     if (n > 0xffff_ffff_ffff_ffffn) {
-      if (this.t.peek().type === 'LPAREN')
+      if (this._peekTagParen())
         this._fail('tag number exceeds maximum uint64', tok);
       // No indicator is wide enough
       if (encodingWidth !== undefined)
@@ -1397,7 +1410,7 @@ class CDNParser {
         : new CborNint(n, { encodingWidth, ednSource });
 
     // integer followed by '(' → tagged data item
-    if (this.t.peek().type === 'LPAREN') {
+    if (this._peekTagParen()) {
       if (!(intNode instanceof CborUint))
         this._fail('tag number must be non-negative', tok);
       this.t.consume(); // (
