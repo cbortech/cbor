@@ -7,6 +7,11 @@
 
 import { CdnSyntaxError } from './errors';
 import { bytesToHex } from '../utils/hex';
+import {
+  commentEnd,
+  commentMarkerAt,
+  type ByteCommentSyntax,
+} from '../utils/comments';
 import { positionAt } from '../utils/lines';
 
 export type TokenType =
@@ -430,49 +435,23 @@ export class Tokenizer {
    *
    * Supports / ... /, /* *\/, //, and # comment forms (§2.1).
    */
-  private _skipByteStringComment(quote: string): boolean {
-    const ch = this._ch();
-    if (ch === '/') {
-      const next = this.input[this.pos + 1] ?? '';
-      if (next === '/') {
-        this._advance();
-        this._advance();
-        while (!this._eof() && this._ch() !== '\n') {
-          if (this._ch() === '\\') {
-            this._advance();
-            if (!this._eof() && this._ch() !== '\n') this._advance();
-            continue;
-          }
-          if (this._ch() === quote) break;
-          this._advance();
-        }
-        return true;
-      }
-      if (next === '*') {
-        this._advance();
-        this._advance();
-        this._skipBlockCommentStar();
-        return true;
-      }
-      this._advance();
-      this._skipBlockCommentSlash();
-      return true;
+  private _skipByteStringComment(
+    quote: string,
+    syntax?: ByteCommentSyntax
+  ): boolean {
+    const marker = commentMarkerAt(this.input, this.pos, syntax);
+    if (marker === undefined) return false;
+    const { line, col } = this;
+    const end = commentEnd(this.input, this.pos, marker, { quote });
+    const stop = end === -1 ? this.input.length : end;
+    while (this.pos < stop) {
+      const isEscape = this._advance() === '\\';
+      if (marker !== '#' || syntax === 'hash-only') continue;
+      if (isEscape && this.pos < stop && this._advance() === 'u')
+        this._validateHexCommentUnicodeEscape(quote);
     }
-    if (ch === '#') {
-      while (!this._eof() && this._ch() !== '\n') {
-        if (this._ch() === '\\') {
-          this._advance(); // consume '\'
-          if (this._eof() || this._ch() === '\n') continue;
-          const escaped = this._advance();
-          if (escaped === 'u') this._validateHexCommentUnicodeEscape();
-          continue;
-        }
-        if (this._ch() === quote) break;
-        this._advance();
-      }
-      return true;
-    }
-    return false;
+    if (end === -1) this._fail('unterminated block comment', line, col);
+    return true;
   }
 
   /**
@@ -483,7 +462,7 @@ export class Tokenizer {
    * non-hex sequences (comments are informational, but surrogates are
    * always illegal).
    */
-  private _validateHexCommentUnicodeEscape(): void {
+  private _validateHexCommentUnicodeEscape(quote: string): void {
     const line = this.line,
       col = this.col;
 
@@ -491,7 +470,7 @@ export class Tokenizer {
     if (!this._eof() && this._ch() === '{') {
       this._advance(); // {
       let hex = '';
-      while (!this._eof() && this._ch() !== '}' && this._ch() !== '\n')
+      while (!this._eof() && !['}', '\n', quote].includes(this._ch()))
         hex += this._advance();
       if (!this._eof() && this._ch() === '}') this._advance(); // }
       const cp = parseInt(hex || '0', 16);
@@ -564,37 +543,17 @@ export class Tokenizer {
     tokenLine: number,
     tokenCol: number
   ): number {
-    const ch = raw[i];
-    if (ch === '/') {
-      i++;
-      if (raw[i] === '/') {
-        i++;
-        while (i < raw.length && raw[i] !== '\n') i++;
-        return i;
-      }
-      if (raw[i] === '*') {
-        i++;
-        while (i < raw.length) {
-          if (raw[i] === '*' && raw[i + 1] === '/') return i + 2;
-          i++;
-        }
-        return i; // EOF inside comment — fall through; caller will report
-      }
-      // / … / comment
-      while (i < raw.length && raw[i] !== '/') i++;
-      if (i >= raw.length)
-        this._fail(
-          `unterminated block comment in ${context}`,
-          tokenLine,
-          tokenCol
-        );
-      return i + 1; // consume closing /
-    }
-    if (ch === '#') {
-      while (i < raw.length && raw[i] !== '\n') i++;
-      return i;
-    }
-    return -1; // not a comment
+    const marker = commentMarkerAt(raw, i);
+    if (marker === undefined) return -1;
+    const end = commentEnd(raw, i, marker);
+    if (end !== -1) return end;
+    if (marker === '/')
+      this._fail(
+        `unterminated block comment in ${context}`,
+        tokenLine,
+        tokenCol
+      );
+    return raw.length;
   }
 
   /** Skip the rest of a CDN block comment after `/`, up to a closing `/`. */
@@ -1215,7 +1174,7 @@ export class Tokenizer {
       // Note: // is NOT treated as a comment because / is a valid B64DIGIT
       // (e.g. 0xFF 0xFF encodes to //8= in standard base64).
       if (ch === '#') {
-        while (i < raw.length && raw[i] !== '\n') i++;
+        i = commentEnd(raw, i, '#');
         continue;
       }
       // Run of data characters — consume in bulk up to the next terminator
@@ -1263,18 +1222,7 @@ export class Tokenizer {
       // Note: // is NOT treated as a comment here because / is a valid B64DIGIT;
       // treating // as a comment would corrupt base64 data that naturally contains
       // consecutive slashes (e.g. 0xFF 0xFF encodes to //8= in standard base64).
-      if (ch === '#') {
-        while (!this._eof() && this._ch() !== '\n') {
-          if (this._ch() === '\\') {
-            this._advance();
-            if (!this._eof() && this._ch() !== '\n') this._advance();
-            continue;
-          }
-          if (this._ch() === quote) break;
-          this._advance();
-        }
-        continue;
-      }
+      if (this._skipByteStringComment(quote, 'hash-only')) continue;
       // Run of data characters — consume in bulk up to the next terminator.
       // Newlines terminate the run, so a plain column update is safe.
       const runStart = this.pos;

@@ -12,7 +12,7 @@ import { CborUint } from './CborUint';
 import type { CborItem } from './CborItem';
 import { b32 } from '../extensions/b32';
 import { bytesToHex } from '../utils/hex';
-import type { ToCDNOptions } from '../types';
+import type { CdnItemContext, ToCDNOptions } from '../types';
 
 // ─── Subtree elision: standalone ... ─────────────────────────────────────────
 
@@ -271,7 +271,7 @@ describe('CborEllipsis — toCDN', () => {
     expect(e.toCDN()).toBe("h'...'");
     expect(e.toCDN({ modernConcat: true })).toBe("h'...'");
     expect(new CborEllipsis([new CborEllipsis(), e]).toCDN()).toBe(
-      "... + h'...'"
+      '... + 888([...])'
     );
   });
 
@@ -993,7 +993,7 @@ describe('an elision is only written in a notation that stands for the same item
       { preserveConcatenation: true },
       { preserveAll: true, indent },
     ])
-      expect(node.toCDN(options)).toBe('... + ...');
+      expect(node.toCDN(options)).toBe("... + h'...'");
   });
 
   // All the lists of up to three items. The notations must give the same
@@ -1013,6 +1013,11 @@ describe('an elision is only written in a notation that stands for the same item
     `h'01' + h'02'_1`,
     '"a" + "b"_1',
     '888_3(null)',
+    // An elision of its own, and strings that `+` can only follow
+    '888(["a", ...])',
+    "888([h'01', ...])",
+    't1<<"a">>',
+    '(_ "a")',
   ];
   const lists: string[][] = ITEMS.map((a) => [a]);
   for (const a of ITEMS)
@@ -1031,6 +1036,8 @@ describe('an elision is only written in a notation that stands for the same item
     "h'AB...CD'",
     "h'AB' + ... + h'CD'",
     '"x" + ... + "y"',
+    '... + "x" + ...',
+    "... + h'AB' + h'...'",
   ];
 
   // One `expect()` for all of them, as one for each takes most of the time
@@ -1041,14 +1048,18 @@ describe('an elision is only written in a notation that stands for the same item
       .map((cdn) => `${list}: ${cdn}`);
   };
 
-  test.each(sources)('items put into %s', (source) => {
-    const failed = lists.flatMap((list) => {
-      const { node, items } = elision(source);
-      items.splice(0, Infinity, ...list.map(item));
-      return wrong(node, list);
-    });
-    expect(failed).toEqual([]);
-  });
+  test.each(sources)(
+    'items put into %s',
+    (source) => {
+      const failed = lists.flatMap((list) => {
+        const { node, items } = elision(source);
+        items.splice(0, Infinity, ...list.map(item));
+        return wrong(node, list);
+      });
+      expect(failed).toEqual([]);
+    },
+    30_000
+  );
 
   test('items read from CBOR', () => {
     const failed = lists
@@ -1059,7 +1070,7 @@ describe('an elision is only written in a notation that stands for the same item
         return wrong(CBOR.fromCBOR(cbor), list, cbor);
       });
     expect(failed).toEqual([]);
-  });
+  }, 30_000);
 
   test.each([
     // The encoding of a string, of the tag number or of the array
@@ -1124,5 +1135,358 @@ describe('an elision is only written in a notation that stands for the same item
     items[0] = parse('"a"_1');
     expect(node.toCDN()).toBe('888(["a"_1,...,"b"])');
     expect(node.toCDN({ encodingIndicators: 'never' })).toBe('"a" + ... + "b"');
+  });
+});
+
+describe('an elision that starts with `...`', () => {
+  const NULL = 'd90378f6';
+  const parse = (text: string) => CBOR.fromCDN(text) as CborEllipsis;
+  const hex = (text: string) => bytesToHex(parse(text).toCBOR());
+
+  test.each([
+    ['... + "a"', `82${NULL}6161`],
+    ['... + "a" + ...', `83${NULL}6161${NULL}`],
+    ['... + "a" + `b` + ... + "c"', `84${NULL}626162${NULL}6163`],
+    [`... + "a" + h'62' + ...`, `83${NULL}626162${NULL}`],
+    ["... + h'01' + ...", `83${NULL}4101${NULL}`],
+    ["... + h'01...02' + 'a'", `84${NULL}4101${NULL}420261`],
+    ["... + b64'AQ==' + ... + h'02...'", `85${NULL}4101${NULL}4102${NULL}`],
+    ['... + ... + "a"', `83${NULL}${NULL}6161`],
+    ['... + 1 + "a" + ...', `84${NULL}016161${NULL}`],
+    ['... + [... + "a" + ...]', `82${NULL}81d9037883${NULL}6161${NULL}`],
+    // An elision that isn't part of the chain
+    ['... + 888(["a", ...])', `82${NULL}d90378826161${NULL}`],
+  ])('%s has one list of items', (text, items) => {
+    expect(hex(text)).toBe(`d90378${items}`);
+    expect(CBOR.fromCBOR(parse(text).toCBOR()).toCBOR()).toEqual(
+      parse(text).toCBOR()
+    );
+  });
+
+  test('it is the same as with t1/b1, and is one when read from CBOR', () => {
+    for (const [chain, call] of [
+      ['... + "a" + ...', 't1<<..., "a", ...>>'],
+      ["... + h'01' + ... + 'a'", "b1<<..., h'01', ..., 'a'>>"],
+    ] as const) {
+      expect(hex(chain)).toBe(hex(call));
+      const node = CBOR.fromCBOR(parse(chain).toCBOR());
+      expect(node).toBeInstanceOf(CborEllipsis);
+      expect(hex(node.toCDN())).toBe(hex(chain));
+    }
+  });
+
+  test('it is written with + again', () => {
+    const cases = [
+      '... + "a" + ...',
+      '... + "a" + "b" + ... + `c`',
+      "... + h'AB' + ...",
+      "... + 'x' + b64'AQ==' + h'01 ... 02' + ...",
+      '... + ... + "a" + ...',
+      "... + h'...' + h'01'",
+      '... + 100(1) + "a" + ...',
+      '... + /1/ "a" + /2/ ... + /3/ "b"',
+      "... + /1/ h'01 /2/ ...' + /3/ ...",
+    ];
+    for (const text of cases) {
+      const out = CBOR.format(text, { preserveAll: true, indent: 2 });
+      expect(out.replace(/\s+/g, ' ')).toBe(text);
+      expect(hex(CBOR.format(text))).toBe(hex(text));
+      expect(hex(CBOR.format(text, { modernConcat: true }))).toBe(hex(text));
+    }
+    expect(CBOR.format('... + "a" + ...')).toBe('... + "a" + ...');
+    expect(CBOR.format("... + h'01' + ...")).toBe("h'...01...'");
+  });
+
+  test('a comment in a literal is kept if b1<<...>> is not possible', () => {
+    const options = { modernConcat: true, preserveAll: true, indent: 2 };
+    for (const text of [
+      "... + ... + h'03 /c/ ...'",
+      "h'01' + ... + ... + h'03 /c/ ...'",
+    ])
+      expect(CBOR.format(text, options)).toBe(text);
+  });
+
+  // Literals after a value, whose comments are only in their source
+  test.each([
+    "... + b1<<'a'>> + h'... /c/ 02'",
+    "... + b1<<'a'>> + h'01 /c/ ...'",
+    "... + 1 + h'01 /c/ ...' + h'AA /d/ BB'",
+    "... + h'02'_1 + h'01 /c/ ...'",
+    "... + ip'1.2.3.4' + h'01 /c/ ...'",
+  ])('a comment in a literal is kept after a value: %s', (text) => {
+    const all = { preserveAll: true, indent: 2 };
+    for (const options of [
+      all,
+      { ...all, modernConcat: true },
+      { preserveByteString: true, preserveComments: true, indent: 2 },
+    ])
+      expect(CBOR.format(text, options)).toBe(text);
+    const always = CBOR.format(text, { ...all, encodingIndicators: 'always' });
+    expect(hex(always)).toBe(hex(text));
+    // Also if a callback is asked that changes nothing
+    const itemOptions = () => undefined;
+    expect(CBOR.format(text, { ...all, itemOptions })).toBe(text);
+  });
+
+  test('a byte string after a value keeps its encoding', () => {
+    expect(
+      CBOR.format("... + null + b64'Ag=='", { preserveConcatenation: true })
+    ).toBe("... + null + b64'Ag'");
+  });
+
+  test('other elisions and joined strings before a literal', () => {
+    for (const text of [
+      "... + 888([1, ...]) + h'01 /c/ ...'",
+      '... + 888(["a", ...]) + h\'01 /c/ ...\'',
+      "... + h'01' + h'02'_1 + h'01 /c/ ...'",
+      '... + 1 + ... + t1<<"a", ...>> + h\'01 /c/ 02\' + ...',
+    ])
+      for (const modernConcat of [false, true]) {
+        const options = { preserveAll: true, indent: 2, modernConcat };
+        const out = CBOR.format(text, options);
+        expect(out).toMatch(/h'01 \/c\/ /);
+        expect(hex(out), out).toBe(hex(text));
+      }
+  });
+
+  test('what can be joined depends on how t1<<...>> is written', () => {
+    const text = '... + t1<<"a">> + "b" + ...';
+    expect(CBOR.format(text)).toBe(text);
+    // Here it would be `... + "a" + "b" + ...`
+    expect(CBOR.format(text, { encodingIndicators: 'never' })).toBe(
+      '888([...,"a","b",...])'
+    );
+    // Neither would an elision remain one of its own
+    const elision = '... + t1<<"a", ...>> + "b"';
+    expect(CBOR.format(elision)).toBe(elision);
+    expect(CBOR.format(elision, { encodingIndicators: 'never' })).toBe(
+      '... + 888(["a",...]) + "b"'
+    );
+    expect(CBOR.format('... + "a"_1 + ...')).toBe('... + "a"_1 + ...');
+  });
+
+  test('a comment in a literal is kept with `preserveByteString` alone', () => {
+    const options = {
+      preserveByteString: true,
+      preserveComments: true,
+      indent: 2,
+    };
+    for (const text of [
+      "... + h'01 /c/ ...02'",
+      "... + ... + h'01 /c/ ...02'",
+      "h'00' + h'01 /c/ ...02'",
+      "... + h'00 /c/ 01'",
+    ])
+      expect(CBOR.format(text, options)).toBe(text);
+    // Without one, the bytes are shown as one literal
+    expect(CBOR.format("... + h'01 ...02'", options)).toBe("h'...01...02'");
+  });
+
+  test('a `_` after an ellipsis is skipped if not strict', () => {
+    const text = '... + ... _ + "a", 2';
+    const nodes = [...CBOR.fromCDNSeq(text, { strict: false, silent: true })];
+    expect(nodes.map((n) => n.toCDN())).toEqual(['... + ... + "a"', '2']);
+    expect(() => [...CBOR.fromCDNSeq(text)]).toThrow('bare _ is not a valid');
+  });
+
+  describe('comments in a literal that tag notation takes the place of', () => {
+    const options = { preserveAll: true, indent: 2 };
+    const lines = (...items: string[]) => `888([\n  ${items.join('\n  ')}\n])`;
+
+    test.each([
+      [
+        "... + 888_2(null) + h'01 /c/ ...02'",
+        lines('...,', '888_2(null),', "h'01',", '/c/ ...,', "h'02'"),
+      ],
+      [
+        "... + ip<<'1.2.3.4' /a/>> + h'... /c/ 02'",
+        lines('...,', "ip<<'1.2.3.4' /a/>>,", '...,', "/c/ h'02'"),
+      ],
+      [
+        "... + 888_2(null) + h'/a/ 01 # it\\'s\n ... // b\n 02 /* c */'",
+        lines(
+          '...,',
+          '888_2(null),',
+          "/a/ h'01',",
+          "# it's",
+          '...,',
+          '// b',
+          "h'02' /* c */"
+        ),
+      ],
+      [
+        // Several literals, with bytes that are joined
+        "... + 888_2(null) + h'AA /a/' + h'/b/ BB /c/ ... CC /d/' + h'DD /e/'",
+        lines(
+          '...,',
+          '888_2(null),',
+          "h'AA /a/' +",
+          "  h'bb',",
+          '/b/ /c/ ...,',
+          "/d/ h'cc' +",
+          "  h'DD /e/'"
+        ),
+      ],
+    ])('%s', (text, expected) => {
+      const formatted = CBOR.format(text, options);
+      expect(formatted).toBe(expected);
+      expect(hex(formatted)).toBe(hex(text));
+    });
+
+    test('with any options that lead to tag notation', () => {
+      const text = "... + 888(/a/ null) + h'01 /c/ ...02' + h'03 /d/'";
+      for (const other of [
+        {},
+        { appPrefix: false },
+        { encodingIndicators: 'always' },
+        { encodingIndicators: 'never' },
+        { modernConcat: true },
+        { preserveConcatenation: false },
+        { itemOptions: () => ({ sqstr: 'none' }) },
+      ] as ToCDNOptions[]) {
+        const formatted = CBOR.format(text, { ...options, ...other });
+        expect(formatted).toMatch(/^888(_1)?\(\[/);
+        expect(formatted.match(/\/[a-z]\//g)).toEqual(['/a/', '/c/', '/d/']);
+      }
+    });
+
+    test('are left out with the spelling of the literal', () => {
+      const text = "... + 888_2(null) + h'01 /c/ ...02'";
+      for (const other of [
+        { preserveByteString: false },
+        { preserveComments: false },
+        { indent: undefined },
+      ])
+        expect(CBOR.format(text, { ...options, ...other })).not.toContain(
+          '/c/'
+        );
+    });
+  });
+
+  describe('a literal of which only a part is left in the chain', () => {
+    const changed = (text: string, change: (items: CborItem[]) => void) => {
+      const node = parse(text);
+      change((node.content as CborArray).items);
+      return node;
+    };
+    const setWidth =
+      (...indices: number[]) =>
+      (items: CborItem[]) => {
+        for (const i of indices) (items[i] as CborByteString).encodingWidth = 1;
+      };
+
+    test.each<[string, (items: CborItem[]) => void, string]>([
+      ["... + h'01...02'", setWidth(1), "... + h'01'_1 + h'...02'"],
+      [
+        // Its bytes, but not the literal that they are joined with
+        "... + h'0A ...02' + h'0B ...' + h'0C ...'",
+        setWidth(1),
+        "... + h'0a'_1 + h'...02' + h'0B ...' + h'0C ...'",
+      ],
+      [
+        "... + h'01 ... 02 ... 03'",
+        (items) => {
+          setWidth(1)(items);
+          items[2] = new CborUint(5);
+        },
+        "... + h'01'_1 + 5 + h'02...03'",
+      ],
+    ])('%s', (text, change, expected) => {
+      const node = changed(text, change);
+      for (const options of [
+        { preserveAll: true },
+        { preserveAll: true, modernConcat: true },
+      ]) {
+        const written = node.toCDN(options);
+        expect(written).toBe(expected);
+        expect(hex(written)).toBe(bytesToHex(node.toCBOR()));
+      }
+    });
+
+    test.each([[[1]], [[1, 3]]])('keeps its comments (%j)', (indices) => {
+      const node = changed("... + h'01 /c/ ...02'", setWidth(...indices));
+      const written = node.toCDN({ preserveAll: true, indent: 2 });
+      expect(written).toContain('/c/ ...');
+      expect(hex(written)).toBe(bytesToHex(node.toCBOR()));
+    });
+
+    test('only a string literal can start a chain without `...`', () => {
+      const node = changed("... + b1<<h'09'>> + h'AB ... CD'", (items) =>
+        items.unshift(...items.splice(1, 1))
+      );
+      const written = node.toCDN({ preserveAll: true });
+      expect(hex(written)).toBe(bytesToHex(node.toCBOR()));
+    });
+  });
+
+  test('`itemOptions` gets no internal options', () => {
+    const seen: CdnItemContext['options'][] = [];
+    for (const text of [
+      '... + t1<<"a", ...>> + "b"',
+      "... + 888_2(null) + h'01 /c/ ...02'",
+    ])
+      CBOR.format(text, {
+        preserveAll: true,
+        indent: 2,
+        itemOptions: (_item, ctx) => {
+          seen.push(ctx.options);
+          return undefined;
+        },
+      });
+    expect(seen.length).toBeGreaterThan(5);
+    const other = parse('"x" + ...');
+    // Without the function from above, which would add to `seen`
+    for (const { itemOptions: _, ...options } of seen) {
+      expect(Object.getOwnPropertySymbols(options)).toEqual([]);
+      expect(other.toCDN(options as ToCDNOptions)).toBe('"x" + ...');
+    }
+  });
+
+  test('a warning is on the part that it is about', () => {
+    const lenient = (text: string) =>
+      CBOR.fromCDN(text, { strict: false, silent: true }) as CborEllipsis;
+    const warnings = (text: string) =>
+      (lenient(text).content as CborArray).items.map((item) =>
+        item.warnings?.map((w) => w.offset)
+      );
+    expect(warnings('... + ... _ + "a"')).toEqual([undefined, [10], undefined]);
+    expect(warnings('... + 1 _ + ... + "a"')).toEqual([
+      undefined,
+      [8],
+      undefined,
+      undefined,
+    ]);
+    // That about a string is on the whole chain, not on the next part
+    const text = `... + h'01' + ... + "b" _ + ...`;
+    expect(warnings(text)).toEqual(Array(5).fill(undefined));
+    expect(lenient(text).warnings?.map((w) => w.offset)).toEqual([20, 24]);
+  });
+
+  test('the kind of the first string counts', () => {
+    expect(() => parse(`... + 'a' + ... + "b"`)).toThrow(
+      'text string in a byte-string concatenation is not allowed'
+    );
+    expect(() => parse('... + "a" + ... + 1')).toThrow(
+      'expected string or byte string after +'
+    );
+  });
+
+  test('warnings about the strings are on the node', () => {
+    const node = CBOR.fromCDN(`... + 'a' + ... + "b"`, {
+      strict: false,
+      silent: true,
+    });
+    expect(node.warnings).toHaveLength(1);
+    expect(hex(node.toCDN())).toBe(hex("... + 'a' + ... + 'b'"));
+  });
+
+  test('a long chain needs no deep recursion', () => {
+    const n = 20_000;
+    const node = parse(`${'... + '.repeat(n)}"a" + ...`);
+    expect((node.content as CborArray).items).toHaveLength(n + 2);
+    const options = { indent: 2, inlineLeafContainers: true };
+    const text = new CborArray([node]).toCDN(options);
+    expect(text).toContain('... + "a" + ...');
+    expect(parse(text).toCBOR().length).toBe(node.toCBOR().length + 1);
   });
 });

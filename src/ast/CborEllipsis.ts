@@ -15,6 +15,9 @@ import { CborArray } from './CborArray';
 import { CborByteString, type CborByteStringPart } from './CborByteString';
 import { CborTextString } from './CborTextString';
 import { CborSimple } from './CborSimple';
+import { CborAppSeqResult } from './CborAppSeqResult';
+import { CborIndefiniteByteString } from './CborIndefiniteByteString';
+import { CborIndefiniteTextString } from './CborIndefiniteTextString';
 import type { CborItem } from './CborItem';
 import { copyBytes, matchesAt, type BytesCopy } from './source-check';
 import { bytesToHex } from '../utils/hex';
@@ -33,6 +36,10 @@ import {
   showsComments,
   keepingCommentedParts,
   resolveCommentStyle,
+  commentsInElidedLiteral,
+  ADDED_COMMENTS,
+  IN_CHAIN,
+  type AddedComments,
   type ByteCommentSyntax,
   type RenderedCdn,
 } from '../cdn/serialize-utils';
@@ -118,7 +125,9 @@ function preservedSource(
     shouldEmitComments(options) || commentSyntax === undefined
       ? source
       : stripByteLiteralComments(source, commentSyntax);
-  return isSafeForCurrentMode(stripped, indentStr) ? stripped : undefined;
+  return stripped !== undefined && isSafeForCurrentMode(stripped, indentStr)
+    ? stripped
+    : undefined;
 }
 
 /**
@@ -241,6 +250,95 @@ function needsTagNotation(
   );
 }
 
+/** The start of a literal that can be a part of a chain of strings. */
+const STRING_LITERAL = /^(?:h|b64)?["'`]/;
+
+/** What `t1<<...>>` or the like stands for. */
+function withoutAppSeq(item: CborItem): CborItem {
+  while (item instanceof CborAppSeqResult) item = item.inner;
+  return item;
+}
+
+/**
+ * The string that `item` is written as a literal of, if any, to which the
+ * following parts of a chain are joined. Only the text shows whether it is
+ * written like that, or e.g. as `t1<<...>>` or `ip'...'`.
+ */
+function joinedString(
+  item: CborItem,
+  options: ToCDNOptions | undefined
+): CborItem | undefined {
+  // Nothing is joined to a literal with an encoding indicator
+  if (hasStringWithWidth([item], options)) return undefined;
+  if (isText(item)) return item;
+  if (item instanceof CborByteString)
+    return item._currentParts !== undefined ||
+      STRING_LITERAL.test(item._render(options, 0).text)
+      ? item
+      : undefined;
+  const string = withoutAppSeq(item);
+  if (
+    !isBytes(string) &&
+    !isText(string) &&
+    !(string instanceof CborIndefiniteByteString) &&
+    !(string instanceof CborIndefiniteTextString)
+  )
+    return undefined;
+  const { text } = item._render(options, 0);
+  return STRING_LITERAL.test(text) && !/_[0-3i]?$/.test(text)
+    ? string
+    : undefined;
+}
+
+/**
+ * Where the chain of strings starts, which goes on to the end, or -1. After a
+ * leading `... +`, there can be any other values before it.
+ */
+function chainStart(
+  items: readonly CborItem[],
+  options: ToCDNOptions | undefined
+): number {
+  return items[0] === undefined || !isPlaceholder(items[0])
+    ? 0
+    : items.findIndex((item) => joinedString(item, options) !== undefined);
+}
+
+/**
+ * `options` for a part of a chain. The fragments of another elision would become
+ * those of the whole chain, unless it is written as `888([...])`.
+ */
+function partOptions(
+  item: CborItem,
+  options: ToCDNOptions | undefined
+): ToCDNOptions | undefined {
+  const part = withoutAppSeq(item);
+  return part instanceof CborEllipsis && !isPlaceholder(part)
+    ? ({ ...options, [IN_CHAIN]: true } as ToCDNOptions)
+    : options;
+}
+
+/** Whether there are comments within the literals that these come from. */
+function hasCommentsInLiterals(items: readonly CborItem[]): boolean {
+  // All the placeholders of one literal have the same source
+  const elided = new Set<string>();
+  const isCommented = (source?: string, syntax?: ByteCommentSyntax) =>
+    source !== undefined &&
+    syntax !== undefined &&
+    stripByteLiteralComments(source, syntax) !== source;
+  for (const item of items) {
+    if (item instanceof CborByteString) {
+      const parts = item._currentParts ?? [
+        { source: item._currentSource, commentSyntax: item.ednCommentSyntax },
+      ];
+      if (parts.some((p) => isCommented(p.source, p.commentSyntax)))
+        return true;
+    } else if (item instanceof CborEllipsis && item.literalSource) {
+      elided.add(item.literalSource);
+    }
+  }
+  return [...elided].some((source) => isCommented(source, 'full'));
+}
+
 /** Whether `a + ... + b` stands for exactly these items. */
 function fitsConcatenation(
   items: readonly CborItem[],
@@ -249,11 +347,13 @@ function fitsConcatenation(
   const [first, ...rest] = items;
   if (first === undefined) return false;
   if (isPlaceholder(first)) {
-    // Any value can follow a leading `... +`, but a string or an elision
-    // takes the rest of the chain with it, into a nested elision.
-    return !rest
-      .slice(0, -1)
-      .some((i) => isBytes(i) || isText(i) || i instanceof CborEllipsis);
+    // Any value can follow a leading `... +`
+    const start = chainStart(items, options);
+    if (start === -1 || start === items.length - 1) return true;
+    return fitsConcatenation(
+      [withoutAppSeq(items[start]!), ...items.slice(start + 1)],
+      options
+    );
   }
   const isSameKind = isBytes(first) ? isBytes : isText;
   return (
@@ -401,21 +501,32 @@ export class CborEllipsis extends CborTag {
     unwritten: CborComment[],
     path: readonly unknown[] | undefined
   ): string {
+    if (options && IN_CHAIN in options) {
+      const { [IN_CHAIN]: _, ...own } = options as typeof options & {
+        [IN_CHAIN]: true;
+      };
+      return this._asTag(own, depth, path);
+    }
     if (options?.appPrefix === false || needsTagNotation(this, options))
-      return super._toCDN(options, depth, path);
+      return this._asTag(options, depth, path);
     if (this.content instanceof CborSimple) {
       // Subtree elision → "...", unless there are comments in `888(null)`
       return this.comments?.dangling?.length && showsComments(options)
-        ? super._toCDN(options, depth, path)
+        ? this._asTag(options, depth, path)
         : '...';
     }
     if (this.content instanceof CborArray) {
       let hasCommentsBetween = false;
       if (showsComments(options)) {
         const placement = this._commentPlacement(options);
-        if (placement === 'inside') return super._toCDN(options, depth, path);
+        if (placement === 'inside') return this._asTag(options, depth, path);
         hasCommentsBetween = placement === 'between';
-        options = keepingCommentedParts(options, hasCommentsBetween);
+        options = keepingCommentedParts(
+          options,
+          hasCommentsBetween ||
+            (!options?.preserveConcatenation &&
+              this._showsCommentsInLiterals(options))
+        );
       }
       const preserveConcat = !!options?.preserveConcatenation;
       if (
@@ -430,6 +541,11 @@ export class CborEllipsis extends CborTag {
         if (preserved !== undefined) return preserved;
       }
       const { items } = this.content;
+      if (
+        this._showsCommentsInLiterals(options) &&
+        this._commentsInElided().size > 0
+      )
+        return this._asTag(options, depth, path);
       // The items may have been changed since they were parsed, or come from
       // CBOR, and not every combination of them can be shown as parts.
       const fits =
@@ -449,11 +565,11 @@ export class CborEllipsis extends CborTag {
         const compactHex = this._compactHexElided(options);
         if (compactHex !== undefined)
           return hasCommentsBetween
-            ? super._toCDN(options, depth, path)
+            ? this._asTag(options, depth, path)
             : compactHex;
       }
       // The tag notation can show anything.
-      if (!fits) return super._toCDN(options, depth, path);
+      if (!fits) return this._asTag(options, depth, path);
       // Otherwise (text elision, or bytes elision mixed with something
       // else): frag + ... + frag, single-line unless a comment needs the
       // extra room — see `joinElisionParts`. Under `modernConcat`, the same
@@ -475,10 +591,11 @@ export class CborEllipsis extends CborTag {
         .map((item, i) =>
           boundaryComments(items[i]!, item, preserveComments, style)
         );
+      const start = options?.modernConcat ? -1 : chainStart(items, options);
       const parts = items.map((item, i) => {
         const { text: part, unwritten: left } = preserveConcat
-          ? this._renderFragment(item, options, depth)
-          : item._render(options, depth);
+          ? this._renderFragment(item, partOptions(item, options), depth)
+          : item._render(partOptions(item, options), depth);
         // `_commentPlacement` has ruled out all that can be known in advance
         if (i === items.length - 1) pushAll(unwritten, left);
         else if (preserveComments)
@@ -486,8 +603,9 @@ export class CborEllipsis extends CborTag {
             ...left.map((c) => convertCommentText(c, style)),
             ...gapComments[i]!,
           ];
-        return !options?.modernConcat &&
-          items[0] instanceof CborByteString &&
+        return start !== -1 &&
+          i >= start &&
+          start < items.length - 1 &&
           item instanceof CborByteString
           ? chainableBytes(part, item.value, options)
           : part;
@@ -519,7 +637,80 @@ export class CborEllipsis extends CborTag {
         depth
       );
     }
+    return this._asTag(options, depth, path);
+  }
+
+  /**
+   * Write this as `888(...)`. The literals that the parts come from are not
+   * shown then, so that the comments in them are written by themselves.
+   */
+  private _asTag(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path: readonly unknown[] | undefined
+  ): string {
+    if (this._showsCommentsInLiterals(options)) {
+      const own = {
+        ...keepingCommentedParts(options, true),
+        [ADDED_COMMENTS]: this._commentsInElided(),
+      };
+      options = own as ToCDNOptions;
+    }
     return super._toCDN(options, depth, path);
+  }
+
+  /** Whether there are comments in the literals of the parts, to be shown. */
+  private _showsCommentsInLiterals(options: ToCDNOptions | undefined): boolean {
+    return (
+      this.content instanceof CborArray &&
+      !!options?.preserveByteString &&
+      showsComments(options) &&
+      hasCommentsInLiterals(this.content.items)
+    );
+  }
+
+  /**
+   * The comments in the `h'xx...yy'` literals that the items come from, by the
+   * item that they are next to.
+   */
+  private _commentsInElided(): AddedComments {
+    const added = new Map<
+      CborItem,
+      { leading: CborComment[]; trailing: CborComment[] }
+    >();
+    const { items } = this.content as CborArray;
+    let previous: CborEllipsis | undefined;
+    items.forEach((item, i) => {
+      if (!isPlaceholder(item)) return;
+      // All the placeholders of one literal have the same source
+      const isSameLiteral =
+        previous?.literalSource === item.literalSource &&
+        previous?.start === item.start;
+      previous = item;
+      if (item.literalSource === undefined || isSameLiteral) return;
+      const { comments, startsWithBytes, partCount } = commentsInElidedLiteral(
+        item.literalSource
+      );
+      const first = startsWithBytes ? i - 1 : i;
+      const end = Math.min(first + partCount, items.length);
+      // Bytes can be joined to those of the literals next to this one, with
+      // comments of their own
+      const isJoined = (part: CborItem | undefined) =>
+        part instanceof CborByteString && part._currentParts !== undefined;
+      for (const { comment, part } of comments) {
+        let index = Math.max(first + part, 0);
+        const isAfter = index >= end;
+        if (isAfter) index = end - 1;
+        else if (part === 0 && isJoined(items[index])) index++;
+        const target = items[index]!;
+        let entry = added.get(target);
+        if (!entry) added.set(target, (entry = { leading: [], trailing: [] }));
+        entry[isAfter && !isJoined(target) ? 'trailing' : 'leading'].push(
+          comment
+        );
+      }
+    });
+    return added;
   }
 
   /** What the last part leaves is left to the caller. */
@@ -543,9 +734,7 @@ export class CborEllipsis extends CborTag {
   ): 'between' | 'inside' | undefined {
     const { items } = this.content as CborArray;
     // Then the bytes are shown by this, not by the items
-    const showsBytes =
-      items.every((i) => isPlaceholder(i) || isBytes(i)) ||
-      (isBytes(items[0]!) && !options?.modernConcat);
+    const showsBytes = items.some(isBytes);
     if (
       // Those after the last part of a `+` chain are on the chain instead
       items[items.length - 1]?.comments?.trailing?.length ||
@@ -654,7 +843,14 @@ export class CborEllipsis extends CborTag {
       // own part boundaries must show regardless of indent, same as the
       // legacy `+` case just below.
       const text = useT1B1
-        ? joinAppSeqParts('b1', literals, '', indentStr, depth, internalGaps)
+        ? joinAppSeqParts(
+            'b1',
+            literals,
+            suffix,
+            indentStr,
+            depth,
+            internalGaps
+          )
         : joinElisionParts(literals, internalGaps, indentStr, depth) + suffix;
       return { text, unwritten: item._commentsNotInGaps };
     }
@@ -680,7 +876,14 @@ export class CborEllipsis extends CborTag {
           ) ?? [])
         : [];
       const text = useT1B1
-        ? joinAppSeqParts('t1', literals, '', indentStr, depth, internalGaps)
+        ? joinAppSeqParts(
+            't1',
+            literals,
+            suffix,
+            indentStr,
+            depth,
+            internalGaps
+          )
         : joinElisionParts(literals, internalGaps, indentStr, depth) + suffix;
       return { text, unwritten: item._unwrittenComments(options) };
     }
@@ -719,10 +922,13 @@ export class CborEllipsis extends CborTag {
    * `+`-joined literals (`ednParts.length > 1`, always a real boundary
    * internally — see the parser) is further split at each of those parts.
    *
+   * Between a leading `... +` and the byte strings, there can be any values,
+   * also byte strings with an encoding indicator.
+   *
    * Returns `undefined` when there's no `realBoundary` to work from, or an
-   * item isn't a plain `CborByteString` or subtree-elision placeholder
-   * (e.g. text elision), so the caller falls back to the compact literal or
-   * the simpler per-fragment `frag + ... + frag` rendering.
+   * item is anything else (e.g. text elision), so the caller falls back to
+   * the compact literal or the simpler per-fragment `frag + ... + frag`
+   * rendering.
    */
   private _renderPreservedBytesElision(
     options: ToCDNOptions | undefined,
@@ -730,11 +936,49 @@ export class CborEllipsis extends CborTag {
   ): string | undefined {
     const boundary = this.realBoundary;
     const items = (this.content as CborArray).items;
+    if (boundary?.length !== items.length || !items.some(isPlaceholder))
+      return undefined;
+    // The values before the chain of byte strings. If it starts with one that
+    // is written as what it stands for, no other string can come next to it.
+    const start = chainStart(items, options);
+    const hasJoinedValue = start !== -1 && !isBytes(items[start]!);
+    let valuesEnd = hasJoinedValue ? start + 1 : start;
+    if (start === -1) valuesEnd = items.length;
+    while (
+      !hasJoinedValue &&
+      valuesEnd > 0 &&
+      isPlaceholder(items[valuesEnd - 1]!)
+    )
+      valuesEnd--;
+    const chain = items.slice(valuesEnd);
     if (
-      boundary?.length !== items.length ||
-      hasAdjacentStrings(items) ||
-      !items.some(isPlaceholder) ||
-      hasStringWithWidth(items, options)
+      chain.length === 0 ||
+      !chain.every(
+        (item) =>
+          isPlaceholder(item) ||
+          (isBytes(item) && !hasStringWithWidth([item], options))
+      ) ||
+      hasAdjacentStrings(chain) ||
+      // Without a `h'xx...yy'`, all the parts can be written by themselves
+      (valuesEnd > 0 &&
+        !chain.some((item) => isPlaceholder(item) && item.fromByteLiteral)) ||
+      // Other values than literals can only come after a leading `... +`
+      (hasJoinedValue &&
+        (start === 0 ||
+          !isBytes(withoutAppSeq(items[start]!)) ||
+          isBytes(chain[0]!)))
+    )
+      return undefined;
+    // Whether the chain starts within what was one literal, because an item was
+    // changed. The source of that literal is not that of the rest of it.
+    let isRest = valuesEnd > 0 && !boundary[valuesEnd];
+    if (
+      // There is no place for the comments in a literal that is not shown
+      (isRest ||
+        items
+          .slice(0, valuesEnd)
+          .some((item) => isPlaceholder(item) && item.literalSource)) &&
+      this._showsCommentsInLiterals(options)
     )
       return undefined;
     const original = this._original;
@@ -752,7 +996,8 @@ export class CborEllipsis extends CborTag {
           fromByteLiteral: boolean;
           literalSource?: string;
           unchanged: boolean;
-        };
+        }
+      | { value: CborItem; unchanged: false };
     const groups: Segment[][] = [];
     // `gapComments[i]` holds already-converted comment text that sat
     // between `groups[i]` and `groups[i + 1]` in the source. Every
@@ -771,6 +1016,11 @@ export class CborEllipsis extends CborTag {
         current = [];
       }
     };
+    /** Go on with what comes after a real `+`. */
+    const startLiteral = (comments?: string[]) => {
+      flush(comments);
+      isRest = false;
+    };
 
     const preserveComments = shouldEmitComments(options);
     const style = resolveCommentStyle(options);
@@ -782,16 +1032,22 @@ export class CborEllipsis extends CborTag {
         (!(item instanceof CborByteString) ||
           item.value.length === original.bytes[i]!.length);
       const isUnchanged = (bytes: Uint8Array, offset: number) =>
-        sameItem && matchesAt(bytes, original!.bytes[i]!, offset);
-      if (i > 0 && boundary[i])
-        flush(boundaryComments(items[i - 1]!, item, preserveComments, style));
+        !isRest && sameItem && matchesAt(bytes, original!.bytes[i]!, offset);
+      if (i > 0 && (boundary[i] || i <= valuesEnd))
+        (i > valuesEnd ? startLiteral : flush)(
+          boundaryComments(items[i - 1]!, item, preserveComments, style)
+        );
       if (item instanceof CborEllipsis && item.content instanceof CborSimple) {
+        // `h'...'` would start the chain of byte strings
+        const isBare = i < valuesEnd;
         current.push({
           ellipsis: true,
-          fromByteLiteral: item.fromByteLiteral,
-          literalSource: item.literalSource,
-          unchanged: sameItem,
+          fromByteLiteral: !isBare && item.fromByteLiteral,
+          literalSource: isBare ? undefined : item.literalSource,
+          unchanged: sameItem && !isRest,
         });
+      } else if (i < valuesEnd) {
+        current.push({ value: item, unchanged: false });
       } else if (item instanceof CborByteString) {
         const parts = item._currentParts;
         if (parts !== undefined) {
@@ -815,7 +1071,7 @@ export class CborEllipsis extends CborTag {
             : undefined;
           let offset = firstPart.bytes.length;
           restParts.forEach((part, j) => {
-            flush(internalGaps?.[j]);
+            startLiteral(internalGaps?.[j]);
             current.push({
               bytes: part.bytes,
               source: part.source,
@@ -832,8 +1088,6 @@ export class CborEllipsis extends CborTag {
             unchanged: isUnchanged(item.value, 0),
           });
         }
-      } else {
-        return undefined;
       }
     }
     // The closing flush has no gap after it, so it bypasses `flush()`'s own
@@ -842,14 +1096,37 @@ export class CborEllipsis extends CborTag {
     if (current.length > 0) groups.push(current);
     if (groups.length === 0) return undefined;
 
+    // A preserved source spelling can itself contain embedded newlines
+    // (interior whitespace, or a surviving `#`/`//` line comment) — those
+    // are only safe to re-emit verbatim when `indent` enables multi-line
+    // output; see `preservedSource`. Otherwise fall back to freshly
+    // re-serializing the bytes.
+    const indentStr = resolveIndent(options);
+    // An ellipsis always came from an `h'xx...yy'` literal together with the
+    // rest of its group (see the parser: nothing but that literal's own atoms
+    // ever ends up fused together), so its `literalSource` is that whole
+    // group's original spelling.
+    const wholeSource = (group: Segment[]): string | undefined => {
+      if (!options?.preserveByteString || !group.every((s) => s.unchanged))
+        return undefined;
+      const elided = group.find((s) => 'ellipsis' in s && s.literalSource);
+      // Always came from a BYTES_HEX_ELIDED token (see `_elidedHexAtoms`),
+      // so its comment syntax is unconditionally hex's full syntax.
+      return elided && 'ellipsis' in elided
+        ? preservedSource(elided.literalSource, options, indentStr, 'full')
+        : undefined;
+    };
+
     // What was one literal is taken apart if it can't be one any more, e.g.
-    // because a byte string in it is empty now: `h'' + ... + h'03'`.
+    // because a byte string in it is empty now: `h'' + ... + h'03'`. Only a raw
+    // literal can have adjacent `...`.
     const isOneLiteral = (group: Segment[]) =>
       group.length === 1 ||
+      wholeSource(group) !== undefined ||
       isAlternating(
         group.map((s) => ({
           isPlaceholder: 'ellipsis' in s,
-          isEmpty: !('ellipsis' in s) && s.bytes.length === 0,
+          isEmpty: 'bytes' in s && s.bytes.length === 0,
         }))
       );
     if (!groups.every(isOneLiteral)) {
@@ -870,49 +1147,45 @@ export class CborEllipsis extends CborTag {
         if (i < gaps.length) gapComments.push(gaps[i]!);
       });
     }
-    const asAppSequence = !!options?.modernConcat && groups.length > 1;
-    if (asAppSequence && !fitsLiteral(items, isBytes, options))
-      return undefined;
-    // `... + ` can be followed by any value, but takes all the rest of the
-    // chain into a nested elision; `h'...' + ` starts a chain of byte strings.
-    const start = groups[0]!;
-    const isBareStart =
-      start.length === 1 &&
-      'ellipsis' in start[0]! &&
-      !start[0].fromByteLiteral &&
-      items.length === 2;
-    const isByteChain = !asAppSequence && !isBareStart;
+    // Where `b1<<...>>` can't stand for the items, `+` still keeps the literals
+    // with their comments, unlike the tag notation.
+    const asAppSequence =
+      !!options?.modernConcat &&
+      groups.length > 1 &&
+      fitsLiteral(items, isBytes, options);
+    // This is a chain of byte strings, unless there is only one, after nothing
+    // but `... + ` and values. `h'...'` is a byte string here.
+    const isByteChain =
+      !asAppSequence &&
+      !groups
+        .slice(0, -1)
+        .every(([s]) =>
+          'value' in s!
+            ? !hasJoinedValue || s.value !== items[start]
+            : 'ellipsis' in s! && !s.fromByteLiteral
+        );
 
     const encoding =
       options?.appPrefix === false ? 'hex' : (options?.bstrEncoding ?? 'hex');
-    // A preserved source spelling can itself contain embedded newlines
-    // (interior whitespace, or a surviving `#`/`//` line comment) — those
-    // are only safe to re-emit verbatim when `indent` enables multi-line
-    // output; see `preservedSource`. Otherwise fall back to freshly
-    // re-serializing the bytes.
-    const indentStr = resolveIndent(options);
-    const rendered = groups.map((group) => {
-      // A group with more than one segment, or a single ellipsis-only
-      // group, always came from exactly one `h'xx...yy'` literal (see the
-      // parser: nothing but that literal's own atoms ever ends up fused
-      // together) — so any ellipsis segment's `literalSource` is that
-      // whole group's original spelling.
-      if (options?.preserveByteString && group.every((s) => s.unchanged)) {
-        for (const s of group) {
-          if (!('ellipsis' in s)) continue;
-          // Always came from a BYTES_HEX_ELIDED token (see `_elidedHexAtoms`),
-          // so its comment syntax is unconditionally hex's full syntax.
-          const literalSource = preservedSource(
-            s.literalSource,
-            options,
-            indentStr,
-            'full'
-          );
-          if (literalSource !== undefined) return literalSource;
-        }
+    const rendered = groups.map((group, i) => {
+      if ('value' in group[0]!) {
+        const { value } = group[0];
+        const { text, unwritten } = this._renderFragment(
+          value,
+          partOptions(value, options),
+          depth
+        );
+        if (preserveComments)
+          gapComments[i] = [
+            ...unwritten.map((c) => convertCommentText(c, style)),
+            ...gapComments[i]!,
+          ];
+        return text;
       }
+      const literalSource = wholeSource(group);
+      if (literalSource !== undefined) return literalSource;
       const byteSegments = group.filter(
-        (s): s is Exclude<Segment, { ellipsis: true }> => !('ellipsis' in s)
+        (s): s is Extract<Segment, { bytes: Uint8Array }> => 'bytes' in s
       );
       if (byteSegments.length === 0) {
         // Isolated ellipsis-only group with no preserved source: bare
@@ -941,13 +1214,12 @@ export class CborEllipsis extends CborTag {
           : literal;
       }
       const hex = group
-        .map((s) => ('ellipsis' in s ? '...' : bytesToHex(s.bytes)))
+        .map((s) => ('bytes' in s ? bytesToHex(s.bytes) : '...'))
         .join('');
       return `h'${hex}'`;
     });
-    if (isByteChain && rendered[0] === '...') rendered[0] = "h'...'";
-    // ... in which `h'...'` would be an elision of its own
-    if (isBareStart && isPlaceholder(items[1]!)) rendered[1] = '...';
+    // By itself, `...` is `888(null)`
+    if (groups.length === 1 && rendered[0] === '...') rendered[0] = "h'...'";
     // `groups.length === 1` (nothing to concatenate — this method can also
     // be reached via `preserveByteString` alone, with no real `+` boundary
     // at all) has nothing for `modernConcat` to change: both branches
