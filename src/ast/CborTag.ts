@@ -97,6 +97,10 @@ export class CborTag extends CborItem {
     this.content._encode(writer, options);
   }
 
+  override get _holdsComments(): boolean {
+    return true;
+  }
+
   override _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -124,7 +128,7 @@ export class CborTag extends CborItem {
       options,
       contentOptions,
       depth,
-      (childDepth) => this.content._toCDN(contentOptions, childDepth, path),
+      (childDepth) => this.content._render(contentOptions, childDepth, path),
       '(',
       ')'
     );

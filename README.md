@@ -372,7 +372,8 @@ always joins the parts.
 precedence when the string content parses as CDN, while `splitNewline`
 combines with it by further splitting the preserved parts at newline
 characters. With `preserveComments`, a part boundary that carries a comment is
-kept even when `splitCdn` reflows the string.
+kept even without `preserveConcatenation`, or when `splitCdn` reflows the
+string.
 
 In a text string rendered as a plain `+` chain (no `...` elision, no
 `modernConcat`), a comment at the end of a line stays at the end of a line.
@@ -463,6 +464,30 @@ CBOR.format(text, { indent: 2 });
 CBOR.format(text, { indent: 2, preserveComments: true });
 // '{\n  "a": 1\n} # trailing comment'
 ```
+
+A comment stays inside the brackets it was written in. A tag with a comment
+inside keeps its `N(...)` notation, and an app-sequence its `prefix<<...>>`
+notation, because the shorter notation has no place for the comment:
+
+```ts
+CBOR.format("[IP<<'192.0.2.1'>>, 52(/* gateway */ h'c0000201')]", {
+  indent: 2,
+  preserveComments: true,
+});
+// [
+//   IP'192.0.2.1',
+//   52(
+//     /* gateway */ h'c0000201'
+//   )
+// ]
+```
+
+Comments after the last item belong to that item, also in a CDN sequence. A
+comment with no place of its own in the output follows the value it was in:
+one before an encoding indicator (`"a" /* c */ _1`), or in an app-sequence
+whose notation is not kept, e.g. because of `appPrefix: false`. One between a
+map key and its value follows the entry, or goes above it if it is a line
+comment that another one follows.
 
 To normalize every comment's marker instead of keeping the mix as originally
 written, use `comments` — `'c-style'` for `//` and `/* */`, or

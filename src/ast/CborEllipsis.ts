@@ -9,7 +9,7 @@
  * Note: CPA888 is a provisional tag number.
  */
 
-import type { ToCDNOptions } from '../types';
+import type { CborComment, ToCDNOptions } from '../types';
 import { CborTag } from './CborTag';
 import { CborArray } from './CborArray';
 import { CborByteString, type CborByteStringPart } from './CborByteString';
@@ -22,14 +22,19 @@ import {
   escapeString,
   resolveIndent,
   serializeBytes,
+  hasPreservedComments,
   stripByteLiteralComments,
   convertCommentText,
   danglingCommentsByGap,
   joinConcatParts,
   joinAppSeqParts,
+  pushAll,
   shouldEmitComments,
+  showsComments,
+  keepingCommentedParts,
   resolveCommentStyle,
   type ByteCommentSyntax,
+  type RenderedCdn,
 } from '../cdn/serialize-utils';
 
 export const CPA888_TAG = 888n;
@@ -325,12 +330,38 @@ export class CborEllipsis extends CborTag {
   }
 
   override _toCDN(options: ToCDNOptions | undefined, depth: number): string {
+    return this._render(options, depth).text;
+  }
+
+  override _render(
+    options: ToCDNOptions | undefined,
+    depth: number
+  ): RenderedCdn {
+    const unwritten: CborComment[] = [];
+    return { text: this._write(options, depth, unwritten), unwritten };
+  }
+
+  /** `unwritten` gets the comments that the caller has to write. */
+  private _write(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    unwritten: CborComment[]
+  ): string {
     if (options?.appPrefix === false) return super._toCDN(options, depth);
     if (this.content instanceof CborSimple) {
-      // Subtree elision → "..."
-      return '...';
+      // Subtree elision → "...", unless there are comments in `888(null)`
+      return this.comments?.dangling?.length && showsComments(options)
+        ? super._toCDN(options, depth)
+        : '...';
     }
     if (this.content instanceof CborArray) {
+      let hasCommentsBetween = false;
+      if (showsComments(options)) {
+        const placement = this._commentPlacement(options);
+        if (placement === 'inside') return super._toCDN(options, depth);
+        hasCommentsBetween = placement === 'between';
+        options = keepingCommentedParts(options, hasCommentsBetween);
+      }
       const preserveConcat = !!options?.preserveConcatenation;
       if (
         preserveConcat ||
@@ -358,7 +389,8 @@ export class CborEllipsis extends CborTag {
         // Also the fallback when `preserveConcatenation` is set but there is
         // no boundary information to preserve in the first place.
         const compactHex = this._compactHexElided();
-        if (compactHex !== undefined) return compactHex;
+        if (compactHex !== undefined)
+          return hasCommentsBetween ? super._toCDN(options, depth) : compactHex;
       }
       // The tag notation can show anything. A lone placeholder is written as
       // `...` on purpose, though.
@@ -378,16 +410,6 @@ export class CborEllipsis extends CborTag {
       // own internal boundary is shown, e.g. `_renderFragment` vs a fused
       // fragment's own plain `_toCDN()`, never *whether* the top-level chain
       // itself is shown as multiple parts).
-      const parts = items.map((item) => {
-        const part = preserveConcat
-          ? this._renderFragment(item, options, depth)
-          : item._toCDN(options, depth);
-        return !options?.modernConcat &&
-          items[0] instanceof CborByteString &&
-          item instanceof CborByteString
-          ? chainableBytes(part, item.value, options)
-          : part;
-      });
       const preserveComments = shouldEmitComments(options);
       const style = resolveCommentStyle(options);
       const gapComments = items
@@ -395,6 +417,23 @@ export class CborEllipsis extends CborTag {
         .map((item, i) =>
           boundaryComments(items[i]!, item, preserveComments, style)
         );
+      const parts = items.map((item, i) => {
+        const { text: part, unwritten: left } = preserveConcat
+          ? this._renderFragment(item, options, depth)
+          : item._render(options, depth);
+        // `_commentPlacement` has ruled out all that can be known in advance
+        if (i === items.length - 1) pushAll(unwritten, left);
+        else if (preserveComments)
+          gapComments[i] = [
+            ...left.map((c) => convertCommentText(c, style)),
+            ...gapComments[i]!,
+          ];
+        return !options?.modernConcat &&
+          items[0] instanceof CborByteString &&
+          item instanceof CborByteString
+          ? chainableBytes(part, item.value, options)
+          : part;
+      });
       if (options?.modernConcat) {
         // A group already collapsed to the compact `h'xx...yy'` form (via
         // `_compactHexElided`) never reaches here — only a byte fragment
@@ -423,6 +462,52 @@ export class CborEllipsis extends CborTag {
       );
     }
     return super._toCDN(options, depth);
+  }
+
+  /** What the last part leaves is left to the caller. */
+  override _mayLeaveComments(options: ToCDNOptions | undefined): boolean {
+    if (!(this.content instanceof CborArray)) return false;
+    const { items } = this.content;
+    return (
+      !!items[items.length - 1]?._mayLeaveComments(options) &&
+      !items.some(hasPreservedComments)
+    );
+  }
+
+  /**
+   * Where the comments are: `between` the parts, where there is a `+` for
+   * them, or elsewhere `inside` of `888([...])`, so that only that has a place
+   * for them.
+   */
+  private _commentPlacement(
+    options: ToCDNOptions | undefined
+  ): 'between' | 'inside' | undefined {
+    const { items } = this.content as CborArray;
+    // Then the bytes are shown by this, not by the items
+    const showsBytes =
+      items.every((i) => isPlaceholder(i) || isBytes(i)) ||
+      (isBytes(items[0]!) && !options?.modernConcat);
+    if (
+      // Those after the last part of a `+` chain are on the chain instead
+      items[items.length - 1]?.comments?.trailing?.length ||
+      items.some(
+        (i) =>
+          (showsBytes && i instanceof CborByteString
+            ? i._commentsNotInGaps
+            : i._unwrittenComments(options)
+          ).length > 0
+      ) ||
+      this.comments?.dangling?.length ||
+      hasPreservedComments(this.content) ||
+      items[0]?.comments?.leading?.length ||
+      items.some((i) => isPlaceholder(i) && i.comments?.dangling?.length)
+    )
+      return 'inside';
+    if (!items.some(hasPreservedComments)) return undefined;
+    // Without boundaries, byte strings are shown as one literal
+    return this.realBoundary === undefined && items.some(isBytes)
+      ? 'inside'
+      : 'between';
   }
 
   /**
@@ -467,7 +552,7 @@ export class CborEllipsis extends CborTag {
     item: CborItem,
     options: ToCDNOptions | undefined,
     depth: number
-  ): string {
+  ): RenderedCdn {
     const indentStr = resolveIndent(options);
     const preserveComments = shouldEmitComments(options);
     const style = resolveCommentStyle(options);
@@ -504,9 +589,10 @@ export class CborEllipsis extends CborTag {
       // gated behind multi-line `indent` there, while an elision fragment's
       // own part boundaries must show regardless of indent, same as the
       // legacy `+` case just below.
-      return useT1B1
+      const text = useT1B1
         ? joinAppSeqParts('b1', literals, '', indentStr, depth, internalGaps)
         : joinElisionParts(literals, internalGaps, indentStr, depth);
+      return { text, unwritten: item._commentsNotInGaps };
     }
     if (
       item instanceof CborTextString &&
@@ -529,11 +615,12 @@ export class CborEllipsis extends CborTag {
             style
           ) ?? [])
         : [];
-      return useT1B1
+      const text = useT1B1
         ? joinAppSeqParts('t1', literals, '', indentStr, depth, internalGaps)
         : joinElisionParts(literals, internalGaps, indentStr, depth);
+      return { text, unwritten: item._unwrittenComments(options) };
     }
-    return item._toCDN(options, depth);
+    return item._render(options, depth);
   }
 
   /**

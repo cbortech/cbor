@@ -1,4 +1,9 @@
-import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToJSOptions,
+  ToCBOROptions,
+} from '../types';
 import { CborItem } from './CborItem';
 import { copyBytes, matchesAt, type BytesCopy } from './source-check';
 import { MT_BYTES } from '../cbor/constants';
@@ -16,8 +21,10 @@ import {
   joinAppSeqParts,
   canonicalEncodingWidth,
   stripByteLiteralComments,
+  commentsOutsideGaps,
   danglingCommentsByGap,
   shouldEmitComments,
+  keepingCommentedParts,
   resolveCommentStyle,
   type ByteCommentSyntax,
 } from '../cdn/serialize-utils';
@@ -185,11 +192,34 @@ export class CborByteString extends CborItem {
     writer.writeBytes(this.value);
   }
 
+  /** Those between the parts are written there. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = super._unwrittenComments(options);
+    return comments.length === 0
+      ? comments
+      : commentsOutsideGaps(comments, this._currentParts);
+  }
+
+  /**
+   * @internal
+   * The comments that are lost when only the bytes of this are shown, as one
+   * literal or one for each of the parts: any but those between the parts.
+   */
+  get _commentsNotInGaps(): readonly CborComment[] {
+    const dangling = this.comments?.dangling;
+    return dangling?.length
+      ? commentsOutsideGaps(dangling, this._currentParts)
+      : [];
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     _depth: number,
     _path?: readonly unknown[]
   ): string {
+    options = keepingCommentedParts(options, !!this.comments?.dangling?.length);
     const indentStr = resolveIndent(options);
     // Preserved concatenation is a layout feature; single-line mode joins
     // the parts into one literal instead.

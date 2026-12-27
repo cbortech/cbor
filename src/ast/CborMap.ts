@@ -24,11 +24,15 @@ import {
   type EncodingWidth,
 } from '../cbor/encode';
 import {
-  convertCommentText,
+  joinTrailingComments,
+  resolveCommentStyle,
+  trailingComments,
   hasPreservedComments,
+  type RenderedCdn,
   isPrefixedLiteralText,
   pushAll,
   serializeContainer,
+  type Commented,
 } from '../cdn/serialize-utils';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
 import { setOwn } from '../utils/set-own';
@@ -68,6 +72,10 @@ export class CborMap extends CborItem {
       k._encode(writer, options);
       v._encode(writer, options);
     }
+  }
+
+  override get _holdsComments(): boolean {
+    return true;
   }
 
   override _toCDN(
@@ -122,19 +130,34 @@ export class CborMap extends CborItem {
       }
       return r;
     };
-    const kvCache: ([string, string] | undefined)[] = [];
-    const renderKV = (i: number): [string, string] => {
+    const kvCache: ([RenderedCdn, RenderedCdn] | undefined)[] = [];
+    const renderKV = (i: number): [RenderedCdn, RenderedCdn] => {
       let kv = kvCache[i];
       if (!kv) {
         const [k, v] = this.entries[i];
         const [key, kOpts, vOpts] = resolveKV(i);
         kv = [
-          k._toCDN(kOpts, depth + 1, dispatch ? basePath : undefined),
-          v._toCDN(vOpts, depth + 1, dispatch ? [...basePath, key] : undefined),
+          k._render(kOpts, depth + 1, dispatch ? basePath : undefined),
+          v._render(
+            vOpts,
+            depth + 1,
+            dispatch ? [...basePath, key] : undefined
+          ),
         ];
         kvCache[i] = kv;
       }
       return kv;
+    };
+    const commentsOf = (i: number) => {
+      const [k, v] = this.entries[i];
+      const [key, value] = renderKV(i);
+      if (
+        !hasPreservedComments(k) &&
+        !hasPreservedComments(v) &&
+        key.unwritten.length + value.unwritten.length === 0
+      )
+        return { leading: k, trailing: [] };
+      return entryComments(k, v, key.unwritten, value.unwritten);
     };
     return serializeContainer({
       node: this,
@@ -145,13 +168,16 @@ export class CborMap extends CborItem {
       count: this.entries.length,
       indefiniteLength: this.indefiniteLength,
       encodingWidth: this.encodingWidth,
-      hasEntryComments: (i) => {
-        const [key, value] = this.entries[i];
-        return hasPreservedComments(key) || hasPreservedComments(value);
-      },
+      hasEntryComments: (i) => this.entries[i].some(hasPreservedComments),
       renderEntry: (i, colSep) => {
-        const [kStr, vStr] = renderKV(i);
-        return `${kStr}${colSep}${vStr}`;
+        const [key, value] = renderKV(i);
+        return {
+          text: `${key.text}${colSep}${value.text}`,
+          unwritten:
+            key.unwritten.length + value.unwritten.length === 0
+              ? key.unwritten
+              : [...key.unwritten, ...value.unwritten],
+        };
       },
       entryIsLeaf: (i) => {
         const [k, v] = this.entries[i];
@@ -173,23 +199,15 @@ export class CborMap extends CborItem {
         // one embedded inside the other's own quoted content — so check
         // each side's own rendering here instead, same as the multi-word
         // check above already does for text/byte strings.
-        const [kStr, vStr] = renderKV(i);
-        return isPrefixedLiteralText(kStr) || isPrefixedLiteralText(vStr);
+        return renderKV(i).some(({ text }) => isPrefixedLiteralText(text));
       },
-      // Leading comments come from the key; the value's leading comments
-      // render inline after the entry (see entryTrailing).
-      entryLeadingNode: (i) => this.entries[i][0],
-      entryTrailing: (i, style) => {
-        const [k, v] = this.entries[i];
-        return formatMapEntryTrailingComments(
-          [
-            ...(k.comments?.trailing ?? []),
-            ...(v.comments?.leading ?? []),
-            ...(v.comments?.trailing ?? []),
-          ],
-          style
-        );
-      },
+      entryLeadingNode: (i) => commentsOf(i).leading,
+      entryTrailing: (i, _unwritten, entryOptions, indent) =>
+        joinTrailingComments(
+          commentsOf(i).trailing,
+          resolveCommentStyle(entryOptions),
+          indent
+        ),
       // The entry's own comment handling follows the key's resolved
       // options — same as entryLeadingNode's own choice of the key as the
       // entry's leading-comment anchor.
@@ -412,15 +430,42 @@ export class CborMap extends CborItem {
   }
 }
 
-function formatMapEntryTrailingComments(
-  comments: CborComment[],
-  style?: 'c-style' | 'cdn-style'
-): string {
-  if (comments.length === 0) return '';
-  return (
-    ' ' +
-    comments
-      .map((comment) => convertCommentText(comment, style).trimEnd())
-      .join(' ')
-  );
+/**
+ * Where the comments of an entry go. Those between the key and the value have
+ * no place of their own: they follow the entry, or precede it if there is a
+ * line comment among them, which would swallow the comments after it.
+ */
+function entryComments(
+  key: CborItem,
+  value: CborItem,
+  unwrittenInKey: readonly CborComment[],
+  unwrittenInValue: readonly CborComment[]
+): {
+  leading: Commented;
+  trailing: readonly CborComment[];
+} {
+  const between = [
+    ...trailingComments(key, unwrittenInKey),
+    ...(value.comments?.leading ?? []),
+  ].map((comment) => ({
+    ...comment,
+    text: comment.text.trimEnd(),
+    sameLine: undefined,
+  }));
+  const afterValue = trailingComments(value, unwrittenInValue);
+  const trailing = [...between, ...afterValue];
+  if (!trailing.slice(0, -1).some((comment) => comment.kind === 'line'))
+    return { leading: key, trailing };
+  return {
+    leading: {
+      blankLineBefore: key.blankLineBefore,
+      comments: {
+        leading: [
+          ...(key.comments?.leading ?? []),
+          ...between.map((comment) => ({ ...comment, sameLine: false })),
+        ],
+      },
+    },
+    trailing: afterValue,
+  };
 }

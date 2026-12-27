@@ -229,6 +229,7 @@ export class CborEpochDtExtUint extends CborUint {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, _depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,
@@ -273,6 +274,7 @@ export class CborEpochDtExtNint extends CborNint {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, _depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,
@@ -325,6 +327,7 @@ export class CborEpochDtExtFloat extends CborFloat {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, _depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,

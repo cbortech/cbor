@@ -711,6 +711,7 @@ export class CborCriExt extends CborArray {
       undefined,
       this
     );
+    if (decision === 'structural') return super._toCDN(options, depth, path);
     if (decision === 'adjusted')
       return adjustAppSeqIndicator(
         this.appSeqSource!,
@@ -756,11 +757,19 @@ export class CborTaggedCriExt extends CborTag {
         this.appSeqComments,
         this.appSeqEncodingEdits
       );
+    const inner = this.content as CborArray;
     // Like dt's content classes, cri's content (CborCriExt) re-switches to
     // its own app-string notation unless `appPrefix` is forced false here.
+    // Content that has no such notation is left alone, as the option would
+    // also change the app-sequences nested in it.
     if (decision === 'structural')
-      return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    const inner = this.content as CborArray;
+      return super._toCDN(
+        criText(inner) === undefined
+          ? options
+          : { ...options, appPrefix: false },
+        depth,
+        path
+      );
     // CRI'...'_N only encodes the tag's width. If the inner array uses a
     // non-canonical count header, fall back to generic tag notation to preserve it.
     if (inner.encodingWidth !== undefined)

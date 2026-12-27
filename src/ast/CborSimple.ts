@@ -3,6 +3,7 @@ import { CborItem } from './CborItem';
 import { Simple } from '../simple';
 import { MT_SIMPLE, AI_1BYTE } from '../cbor/constants';
 import type { CborWriter } from '../cbor/encode';
+import { encloseWithComments, showsComments } from '../cdn/serialize-utils';
 
 /**
  * CBOR Major Type 7 — simple value (0–255).
@@ -23,12 +24,21 @@ export class CborSimple extends CborItem {
    */
   readonly ednSource?: string;
 
+  /** Where the argument is in the CDN text, for the comments around it. */
+  #argumentStart = Infinity;
+
   constructor(value: number, options?: { ednSource?: string }) {
     super();
     if (!Number.isInteger(value) || value < 0 || value > 255)
       throw new RangeError('CborSimple value must be an integer in 0–255');
     this.value = value;
     this.ednSource = options?.ednSource;
+  }
+
+  /** @internal */
+  _setArgumentStart(offset: number): this {
+    this.#argumentStart = offset;
+    return this;
   }
 
   static readonly FALSE = new CborSimple(20);
@@ -47,7 +57,27 @@ export class CborSimple extends CborItem {
     writer.writeByte(this.value);
   }
 
-  _toCDN(options: ToCDNOptions | undefined, _depth: number): string {
+  override get _holdsComments(): boolean {
+    return true;
+  }
+
+  _toCDN(options: ToCDNOptions | undefined, depth: number): string {
+    if (this.comments?.dangling?.length && showsComments(options)) {
+      // Only `simple(...)` has a place for them
+      const { dangling } = this.comments;
+      const before = dangling.filter((c) => c.start < this.#argumentStart);
+      const argument =
+        options?.preserveNumberFormat && this.ednSource !== undefined
+          ? this.ednSource
+          : `${this.value}`;
+      return `simple${encloseWithComments(
+        argument,
+        before,
+        dangling.slice(before.length),
+        options,
+        depth
+      )}`;
+    }
     // A value written as simple(20) etc. is a different spelling choice from
     // the false/true/null/undefined keywords, even though it denotes the
     // same value — so preserveNumberFormat must keep simple(...) notation

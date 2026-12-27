@@ -55,6 +55,10 @@ export class CborArray extends CborItem {
     for (const item of this.items) item._encode(writer, options);
   }
 
+  override get _holdsComments(): boolean {
+    return true;
+  }
+
   override _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -84,7 +88,7 @@ export class CborArray extends CborItem {
       encodingWidth: this.encodingWidth,
       hasEntryComments: (i) => hasPreservedComments(this.items[i]),
       renderEntry: (i) =>
-        this.items[i]._toCDN(
+        this.items[i]._render(
           childOptions(i),
           depth + 1,
           dispatch ? [...basePath, i] : undefined
@@ -97,7 +101,8 @@ export class CborArray extends CborItem {
           dispatch ? [...basePath, i] : undefined
         ),
       entryLeadingNode: (i) => this.items[i],
-      entryTrailing: (i, style) => formatTrailingComments(this.items[i], style),
+      entryTrailing: (i, unwritten, options, indent) =>
+        formatTrailingComments(this.items[i], unwritten, options, indent),
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

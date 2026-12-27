@@ -60,6 +60,13 @@ import { utf8Lenient, utf8Strict } from '../utils/utf8';
 // parsing paths.
 const textEncoder = new TextEncoder();
 
+/**
+ * Where the notation is that a node keeps as its source. That can be a smaller
+ * part of the text than the node: `same<<float'3e00', 1.5>>` results in the
+ * item with the source `float'3e00'`.
+ */
+const sourceSpans = new WeakMap<CborItem, { start: number; end: number }>();
+
 // ─── Public entry point ───────────────────────────────────────────────────────
 
 /**
@@ -73,7 +80,14 @@ export function parseCDN(text: string, options?: FromCDNOptions): CborItem {
   });
   const node = new CDNParser(tokenizer, options ?? {}).parse();
   if (keepsComments(options))
-    addComments(node, tokenizer.comments, text, new LineIndex(text));
+    addComments(
+      node,
+      tokenizer.comments,
+      text,
+      new LineIndex(text),
+      // With `allowTrailing`, what follows is left alone, comments included
+      tokenizer.peek().type === 'EOF'
+    );
   return node;
 }
 
@@ -125,15 +139,16 @@ export function* parseCDNSeq(
       }
       // Drop the comments that are done with: there can be a lot of them
       if (keepsComments(options)) {
-        // Those on later lines belong to the next item
+        // Those on later lines belong to the next item, if there is one
+        const isLast = next.type === 'EOF';
         const line = lines.lineAt(end);
         let own = comments.length;
-        while (own > 0) {
+        while (own > 0 && !isLast) {
           const comment = comments[own - 1]!;
           if (comment.start < end || comment.line === line) break;
           own--;
         }
-        addComments(item, comments.splice(0, own), text, lines);
+        addComments(item, comments.splice(0, own), text, lines, isLast);
       } else {
         comments.splice(0);
       }
@@ -171,9 +186,10 @@ function addComments(
   node: CborItem,
   comments: readonly EdnComment[],
   source: string,
-  lines: LineIndex
+  lines: LineIndex,
+  isLast: boolean
 ): void {
-  attachComments(node, comments, source, lines);
+  attachComments(node, comments, source, lines, isLast);
   promoteEllipsisTailComments(node);
 }
 
@@ -437,11 +453,36 @@ function sourceSuffixEdit(
  * node's own indicator un-edited under `encodingIndicators: 'always'` /
  * `'never'`; the caller must fall back to structural re-serialization
  * instead so every nested indicator is actually applied. `ip` accepts an
- * arbitrary `CborArray` as tag content, so this bails out for any element
- * type beyond the ones explicitly handled below rather than assuming
- * coverage is complete.
+ * arbitrary `CborArray` as tag content, so this bails out for an array in the
+ * notation of an unknown kind of extension, and for any element type
+ * beyond the ones explicitly handled below, rather than assuming coverage is
+ * complete.
  */
 function collectContentEncodingEdits(
+  source: string,
+  sourceStart: number,
+  node: CborItem
+): AppSeqEncodingEdit[] | undefined {
+  const edits = collectOwnEncodingEdits(source, sourceStart, node);
+  // `ip<<'192.0.2.1'_1>>`: as in `adjustAppSeqIndicator`, the indicator of the
+  // item in there can be removed, but is not known to be added
+  const span = sourceSpans.get(node);
+  if (edits && span && node.appSeqInnerEnd !== undefined) {
+    const end = span.start + node.appSeqInnerEnd;
+    const indicator = source.slice(end - 2, end);
+    if (/^_[0-3i]$/.test(indicator))
+      edits.push({
+        start: end - 2 - sourceStart,
+        end: end - sourceStart,
+        always: indicator,
+        never: '',
+      });
+  }
+  return edits;
+}
+
+/** `collectContentEncodingEdits` without what is within an app-sequence. */
+function collectOwnEncodingEdits(
   source: string,
   sourceStart: number,
   node: CborItem
@@ -484,6 +525,17 @@ function collectContentEncodingEdits(
       const position = { line: 1, column: 1 };
       const tokenizer = new Tokenizer(source, { offset: node.start, position });
       const open = tokenizer.consume();
+      if (open.type !== 'LBRACKET') {
+        // `ip<<'192.0.2.0/24'>>` results in an array, too. What is in there
+        // has no encoding of its own, unlike with an extension that returns
+        // an array that was written as `[...]`.
+        if (node.appSeqSource === undefined) return undefined;
+        const width =
+          node.encodingWidth ??
+          canonicalEncodingWidth(BigInt(node.items.length));
+        const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
+        return edit ? [edit] : undefined;
+      }
       const next = tokenizer.peek();
       const hasIndicator = next.type === 'ENCODING_INDICATOR';
       const width =
@@ -515,7 +567,8 @@ function attachComments(
   root: CborItem,
   comments: readonly EdnComment[],
   source: string,
-  lines: LineIndex
+  lines: LineIndex,
+  isLast: boolean
 ): void {
   if (comments.length === 0) return;
   const nodes = collectNodes(root);
@@ -523,14 +576,17 @@ function attachComments(
   // Two sorted views over the pre-order node list, so each comment resolves
   // its neighbours in O(log N) instead of re-filtering and re-sorting the
   // whole list per comment.  Both sorts are stable, so nodes with equal keys
-  // keep their pre-order (parent before child) relative order.
-  const byStart = [...nodes].sort((a, b) => a.start - b.start || b.end - a.end);
+  // keep their pre-order (parent before child) relative order. In an elision
+  // like `h'...01' + h'02'`, that also tells which item is the first one at a
+  // position; it isn't the one that goes further than the others.
+  const byStart = [...nodes].sort((a, b) => a.start - b.start);
   const byEnd = [...nodes].sort((a, b) => a.end - b.end || a.start - b.start);
 
   // The tokenizer appends comments in source order; sort defensively so the
   // container sweep below stays correct for out-of-order callers.
   const ordered = [...comments].sort((a, b) => a.start - b.start);
   const endsLine = findLineEndingComments(source, ordered);
+  const indicatorEnds = findIndicatorsAfterComments(source, ordered);
 
   // Container-sweep state shared across comments (comments are processed in
   // ascending start order, so pushes and pops are monotone).
@@ -541,30 +597,6 @@ function attachComments(
 
   for (const [index, raw] of ordered.entries()) {
     const comment: CborComment = { ...raw };
-
-    // prev: node with the largest end <= comment start (ties: largest start).
-    // byEnd is (end asc, start asc), so this is the last index with
-    // end <= raw.start, found by upper-bound binary search.
-    let lo = 0;
-    let hi = byEnd.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (byEnd[mid].end <= raw.start) lo = mid + 1;
-      else hi = mid;
-    }
-    const prev = lo > 0 ? byEnd[lo - 1] : undefined;
-
-    if (prev) {
-      // Look for a colon only after the comment before, which can have one
-      // in it, too. That one has the same `prev` if it comes after that.
-      const gapStart = Math.max(prev.end, ordered[index - 1]?.end ?? 0);
-      const colon = source.slice(gapStart, raw.start).lastIndexOf(':');
-      if (colon >= 0) lastColon = gapStart + colon;
-    }
-    if (prev && lines.lineAt(prev.end) === raw.line && lastColon < prev.end) {
-      addComment(prev.node, 'trailing', comment);
-      continue;
-    }
 
     // container: innermost node with start < comment start and comment end
     // < node end.  Node spans nest properly and a comment never straddles a
@@ -591,9 +623,73 @@ function attachComments(
     const container =
       enclosing.length > 0 ? enclosing[enclosing.length - 1] : undefined;
 
-    // next: node with the smallest start >= comment end (ties: largest end).
-    // byStart is (start asc, end desc), so this is the first index with
-    // start >= raw.end, found by lower-bound binary search.
+    // `"a" /* c */ _1`: a comment within the node, but not in any brackets.
+    // The indicator is written right after the value, and the comment then.
+    if (container && indicatorEnds[index] === container.end) {
+      addComment(container.node, 'trailing', comment);
+      continue;
+    }
+
+    // Not in the source that the node may be written as, so not part of it
+    const span = container && sourceSpans.get(container.node);
+    if (span && (raw.end <= span.start || raw.start >= span.end)) {
+      const isBefore = raw.end <= span.start;
+      if (isBefore)
+        comment.sameLine = lines.lineAt(raw.end) === lines.lineAt(span.start);
+      addComment(container.node, isBefore ? 'leading' : 'trailing', comment);
+      continue;
+    }
+
+    // Between the parts of a string. In a chain with `h'01...02'`, the nodes
+    // around the comment are not in the string, but overlap with it: `...` has
+    // the position of the whole literal.
+    if (
+      container?.node instanceof CborByteString ||
+      container?.node instanceof CborTextString
+    ) {
+      if (
+        container.node instanceof CborTextString &&
+        endsLine[index] &&
+        !startsLine(source, raw.start)
+      )
+        comment.sameLine = true;
+      addComment(container.node, 'dangling', comment);
+      continue;
+    }
+
+    // prev: node with the largest end <= comment start (ties: largest start).
+    // byEnd is (end asc, start asc), so this is the last index with
+    // end <= raw.start, found by upper-bound binary search.
+    let lo = 0;
+    let hi = byEnd.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (byEnd[mid].end <= raw.start) lo = mid + 1;
+      else hi = mid;
+    }
+    const prev = lo > 0 ? byEnd[lo - 1] : undefined;
+
+    if (prev) {
+      // Look for a colon only after the comment before, which can have one
+      // in it, too. That one has the same `prev` if it comes after that.
+      const gapStart = Math.max(prev.end, ordered[index - 1]?.end ?? 0);
+      const colon = source.slice(gapStart, raw.start).lastIndexOf(':');
+      if (colon >= 0) lastColon = gapStart + colon;
+    }
+    if (
+      prev &&
+      lines.lineAt(prev.end) === raw.line &&
+      lastColon < prev.end &&
+      // `[1, { /* c */ }]`: not a comment on the `1`
+      (!container || container.start < prev.end)
+    ) {
+      addComment(prev.node, 'trailing', comment);
+      continue;
+    }
+
+    // next: node with the smallest start >= comment end (ties: the first one),
+    // which is the first index with start >= raw.end in byStart, found by
+    // lower-bound binary search.
     lo = 0;
     hi = byStart.length;
     while (lo < hi) {
@@ -614,18 +710,12 @@ function attachComments(
     // No enclosing node and no following node: the comment lies entirely
     // after `root.end` (a comment before `root.start` is always caught by
     // the `next`-leading branch above, since `root` is itself a collected
-    // node). This happens with `allowTrailing: true`: the tokenizer's
-    // one-token lookahead reads past this item's closing bracket into a
-    // comment that actually belongs to whatever follows, so it is dropped
-    // instead of defaulting to `root`.
-    if (!container) continue;
+    // node).
+    if (!container) {
+      if (isLast) addComment(root, 'trailing', { ...comment, sameLine: false });
+      continue;
+    }
 
-    if (
-      container.node instanceof CborTextString &&
-      endsLine[index] &&
-      !startsLine(source, raw.start)
-    )
-      comment.sameLine = true;
     addComment(container.node, 'dangling', comment);
   }
 }
@@ -650,6 +740,25 @@ function findLineEndingComments(
       after >= source.length ||
       source[after] === '\n' ||
       (next?.start === after && (next.text.includes('\n') || result[i + 1]!));
+  }
+  return result;
+}
+
+/**
+ * For each of `comments` (in source order), where the encoding indicator ends
+ * that comes next in the source, apart from more comments.
+ */
+function findIndicatorsAfterComments(
+  source: string,
+  comments: readonly EdnComment[]
+): (number | undefined)[] {
+  const result = new Array<number | undefined>(comments.length);
+  for (let i = comments.length - 1; i >= 0; i--) {
+    let after = comments[i]!.end;
+    while (/\s/.test(source[after] ?? '')) after++;
+    if (comments[i + 1]?.start === after) result[i] = result[i + 1];
+    else if (/^_[0-7i]$/.test(source.slice(after, after + 2)))
+      result[i] = after + 2;
   }
   return result;
 }
@@ -690,6 +799,8 @@ function collectNodes(root: CborItem): NodeInfo[] {
       return;
     }
     if (node instanceof CborTag) visit(node.content);
+    // Its comments are also needed when it is written instead of the source
+    if (node instanceof CborAppSeqResult) visit(node.inner);
   };
   visit(root);
   return out;
@@ -729,13 +840,13 @@ function promoteEllipsisTailComments(node: CborItem): void {
       for (const item of items) promoteEllipsisTailComments(item);
       const last = items[items.length - 1];
       const lastTrailing = last?.comments?.trailing;
-      if (
-        lastTrailing !== undefined &&
-        lastTrailing.length > 0 &&
-        !node.comments?.trailing?.length
-      ) {
+      // `888([..., "a" /* c */])` does have a delimiter after the fragment
+      if (lastTrailing?.length && last!.end === node.end) {
         node.comments ??= {};
-        node.comments.trailing = lastTrailing;
+        node.comments.trailing = [
+          ...lastTrailing,
+          ...(node.comments.trailing ?? []),
+        ];
         last.comments!.trailing = undefined;
       }
     }
@@ -760,6 +871,7 @@ function promoteEllipsisTailComments(node: CborItem): void {
     return;
   }
   if (node instanceof CborTag) promoteEllipsisTailComments(node.content);
+  if (node instanceof CborAppSeqResult) promoteEllipsisTailComments(node.inner);
 }
 
 // ─── Missing-extension hints ──────────────────────────────────────────────────
@@ -1052,6 +1164,10 @@ class CDNParser {
               // round-trip prefix`...` (and non-canonical prefix'...')
               // spellings without changing the node's class/identity.
               result.appSeqSource = tok.raw + appStrEiRaw;
+              sourceSpans.set(result, {
+                start: tok.offset,
+                end: tok.endOffset,
+              });
               this._nodesWithSource.push(result);
               return result;
             }
@@ -1078,8 +1194,13 @@ class CDNParser {
                 ednCommentSyntax:
                   ext === b32 || ext === h32 ? 'full' : undefined,
               });
-            if (result instanceof CborFloat && result.ednSource === undefined)
+            if (result instanceof CborFloat && result.ednSource === undefined) {
               result.ednSource = tok.raw + appStrEiRaw;
+              sourceSpans.set(result, {
+                start: tok.offset,
+                end: tok.endOffset,
+              });
+            }
             return result;
           } catch (e) {
             if (this._options.strict !== false) throw errorAt(e, tok);
@@ -1114,6 +1235,7 @@ class CDNParser {
           items.push(this.parseValue());
         }
         this.expect('GT_GT');
+        const bracketsEnd = this.t.lastEndOffset;
         let seqEw: EncodingWidth | undefined;
         let seqEiTok: Token | undefined;
         if (this.t.peek().type === 'ENCODING_INDICATOR') {
@@ -1145,21 +1267,22 @@ class CDNParser {
             );
             if (seqEw !== undefined)
               this._applyEiToResult(result, seqEw, seqEiTok ?? tok);
-            const rawSource = this.t.source.slice(
-              tok.offset,
-              this.t.lastEndOffset
-            );
+            // Comments before the indicator are not part of the notation
+            const rawSource =
+              this.t.source.slice(tok.offset, bracketsEnd) +
+              (seqEiTok?.raw ?? '');
             if (seqExt.preserveAppSeqSource === 'optional') {
               // Tack the source onto the same result node (preserving its
               // class/identity) rather than wrapping it; the node's own
               // _toCDN() decides whether to use it (see preserveAppPrefix).
               result.appSeqSource = rawSource;
+              sourceSpans.set(result, { start: tok.offset, end: bracketsEnd });
               this._nodesWithSource.push(result);
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
                 tok.offset,
-                this.t.lastEndOffset
+                bracketsEnd
               );
               // Exact split point for adjustAppSeqIndicator to strip the
               // sole inner item's own indicator by position rather than by
@@ -1172,9 +1295,16 @@ class CDNParser {
                 result.appSeqSourceFeatures = appSeqSourceFeatures(items[0]);
               }
             } else if (result instanceof CborFloat) {
-              if (result.ednSource === undefined) result.ednSource = rawSource;
+              if (result.ednSource === undefined) {
+                result.ednSource = rawSource;
+                sourceSpans.set(result, {
+                  start: tok.offset,
+                  end: bracketsEnd,
+                });
+              }
             } else if (seqExt.preserveAppSeqSource) {
               const wrapped = new CborAppSeqResult(result, rawSource);
+              sourceSpans.set(wrapped, { start: tok.offset, end: bracketsEnd });
               this._nodesWithSource.push(wrapped);
               return wrapped;
             }
@@ -1306,6 +1436,10 @@ class CDNParser {
                 this.t.lastEndOffset
               );
               this._nodesWithSource.push(result);
+              sourceSpans.set(result, {
+                start: tok.offset,
+                end: this.t.lastEndOffset,
+              });
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
@@ -1317,7 +1451,8 @@ class CDNParser {
               const contentEdits = collectContentEncodingEdits(
                 this.t.source,
                 tok.offset,
-                result.content
+                // As parsed; `cri` makes a new array from it
+                content
               );
               result.appSeqEncodingEdits = [
                 {
@@ -1896,7 +2031,9 @@ class CDNParser {
         numTok
       );
     this.expect('RPAREN');
-    return new CborSimple(n, { ednSource: numTok.raw });
+    return new CborSimple(n, { ednSource: numTok.raw })._setArgumentStart(
+      numTok.offset
+    );
   }
 
   private parseEmbeddedCBOR(): CborEmbeddedCBOR {

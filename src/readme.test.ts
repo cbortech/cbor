@@ -19,6 +19,15 @@ describe('README examples', () => {
     expect(CBOR.decode(bytes)).toEqual({ hello: 'world', n: 42 });
   });
 
+  test('comments stay inside a tag', () => {
+    expect(
+      CBOR.format("[IP<<'192.0.2.1'>>, 52(/* gateway */ h'c0000201')]", {
+        indent: 2,
+        preserveComments: true,
+      })
+    ).toBe("[\n  IP'192.0.2.1',\n  52(\n    /* gateway */ h'c0000201'\n  )\n]");
+  });
+
   test('CBOR bytes to JavaScript', () => {
     const value = CBOR.decode(
       new Uint8Array([

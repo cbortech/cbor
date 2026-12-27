@@ -1,4 +1,9 @@
-import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToJSOptions,
+  ToCBOROptions,
+} from '../types';
 import { CborItem } from './CborItem';
 import { MT_SIMPLE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from '../cbor/constants';
 import { autoSelectFloatPrecision, type CborWriter } from '../cbor/encode';
@@ -93,6 +98,26 @@ export class CborFloat extends CborItem {
     }
   }
 
+  /** `ednSource` if `_toCDN()` is to use it. */
+  private _usableSource(options: ToCDNOptions | undefined): string | undefined {
+    return options?.appPrefix !== false &&
+      (options?.floatFormat === undefined ||
+        options.floatFormat === 'app-extension') &&
+      this.ednSource !== undefined &&
+      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource))
+      ? this.ednSource
+      : undefined;
+  }
+
+  /** The comments in `float<<...>>` are part of its source. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    return this._usableSource(options) === undefined
+      ? super._unwrittenComments(options)
+      : [];
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     _depth: number,
@@ -107,14 +132,8 @@ export class CborFloat extends CborItem {
     // of this round-trip too — the whole point of asking for `'decimal'`/
     // `'hex'` is to reformat every float, including one that started out as
     // a `float'...'` literal.
-    if (
-      options?.appPrefix !== false &&
-      (options?.floatFormat === undefined ||
-        options?.floatFormat === 'app-extension') &&
-      this.ednSource !== undefined &&
-      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource))
-    ) {
-      const ednSource = this.ednSource;
+    const ednSource = this._usableSource(options);
+    if (ednSource !== undefined) {
       if (mode === 'never') return ednSource.replace(/_[0-3i]$/, '');
       if (mode === 'always') {
         if (/_[0-3i]$/.test(ednSource)) return ednSource;
