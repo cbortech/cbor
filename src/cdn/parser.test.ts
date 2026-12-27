@@ -1698,7 +1698,6 @@ describe("parseCDN — options apply to the bytes in 24(h'...')", () => {
     ["24(h'0101')", 'trailing'],
     ["24_1(h'0101')", 'trailing'],
     ["24(h'61ff')", 'invalid UTF-8'],
-    ["24(h'd818420102')", 'trailing'],
   ];
 
   test.each(invalid)(
@@ -1723,6 +1722,9 @@ describe("parseCDN — options apply to the bytes in 24(h'...')", () => {
 
   test('strict: false still decodes what loses nothing', () => {
     const options = { strict: false, silent: true };
+    expect(parseCDN("24(h'd818420102')", options).toCDN()).toBe(
+      "24(<<24(h'0102')>>)"
+    );
     expect(parseCDN("24(h'a201010102')", options).toCDN()).toBe(
       '24(<<{1:1,1:2}>>)'
     );

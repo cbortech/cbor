@@ -488,7 +488,8 @@ export interface FromCBOROptions {
    * - `true` (default): violations call `onWarning` and then throw, stopping
    *   decoding immediately.
    * - `false`: recoverable violations call `onWarning` and decoding continues
-   *   with a best-effort interpretation of the data.
+   *   with a best-effort interpretation of the data. Content of tag 24 that would
+   *   lose bytes that way is kept as a byte string.
    *
    * Truly malformed data (e.g. truncated input, reserved AI values) always
    * throws regardless of this setting. Trailing bytes after a successfully

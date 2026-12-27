@@ -5,8 +5,9 @@
  * decoded as a CBOR data item and represented as CborEmbeddedCBOR.  This
  * allows toCDN() to render the value as 24(<<item>>) instead of 24(h'...').
  *
- * If the byte string is not valid CBOR (or has trailing bytes), the extension
- * returns undefined and falls back to the plain CborTag representation.
+ * If the byte string is not valid CBOR (or has trailing bytes), that is an
+ * error, or with `strict: false` a warning. The content is then kept as a byte
+ * string if some of the bytes would be lost otherwise.
  */
 
 import type { CborExtension } from './types';
@@ -15,9 +16,25 @@ import type { DecodeWarning, FromCBOROptions } from '../types';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborTag } from '../ast/CborTag';
-import { callOnWarning, decodeCBOR, isDecodeError } from '../cbor/decoder';
+import {
+  decodeCBOR,
+  isDecodeError,
+  losesBytes,
+  reportViolation,
+} from '../cbor/decoder';
 
 export const TAG_CBOR_DATA = 24n;
+
+/**
+ * The `onWarning` that the content is decoded with. It has the options of the
+ * outermost decode, and where the content starts in its input. A tag 24 inside
+ * of another one reports to there: a chain of calls would use up the stack.
+ */
+interface Reporter {
+  (warning: DecodeWarning): void;
+  [TARGET]?: { options: FromCBOROptions | undefined; start: number };
+}
+const TARGET = Symbol('target');
 
 const cbordata: CborExtension = {
   tagNumbers: [TAG_CBOR_DATA],
@@ -34,48 +51,53 @@ const cbordata: CborExtension = {
     // error) is relative to that buffer and must be translated back to the
     // payload's actual position in the outer input before it reaches callers.
     const payloadStart = (value.end ?? value.value.length) - value.value.length;
-    // Forward strict/silent/builtinExtensions into the inner decode, but
-    // reset offset and allowTrailing since the embedded bytes start at 0.
+    // Why the content has to be kept as a byte string
+    const reasons: DecodeWarning[] = [];
+    const outer = (options?.onWarning as Reporter | undefined)?.[TARGET];
+    const target = outer ? outer.options : options;
+    const targetStart = payloadStart + (outer ? outer.start : 0);
+    const onWarning: Reporter = (w) => {
+      if (losesBytes(w))
+        reasons.push({ ...w, offset: w.offset + payloadStart });
+      reportViolation({ ...w, offset: w.offset + targetStart }, target);
+    };
+    onWarning[TARGET] = { options: target, start: targetStart };
+    // Forward strict/builtinExtensions into the inner decode, but reset
+    // offset and allowTrailing since the embedded bytes start at 0.
     // Forwarding builtinExtensions matters for the allowlist story: a
     // disabled built-in (e.g. dt via builtinExtensions: false) must not
     // re-enable itself for tags found inside embedded CBOR.
-    const innerOptions: FromCBOROptions | undefined = options
-      ? {
-          extensions: options.extensions,
-          builtinExtensions: options.builtinExtensions,
-          strict: options.strict,
-          onWarning: options.onWarning
-            ? (w: DecodeWarning) =>
-                options.onWarning!({ ...w, offset: w.offset + payloadStart })
-            : undefined,
-          silent: options.silent,
-        }
-      : undefined;
+    const innerOptions: FromCBOROptions = {
+      extensions: options?.extensions,
+      builtinExtensions: options?.builtinExtensions,
+      strict: options?.strict,
+      silent: options?.silent,
+      onWarning,
+    };
     try {
       const decoded = decodeCBOR(value.value, innerOptions);
-      return new CborTag(
-        TAG_CBOR_DATA,
-        new CborEmbeddedCBOR([decoded], { encodingWidth: value.encodingWidth })
-      );
+      if (reasons.length === 0)
+        return new CborTag(
+          TAG_CBOR_DATA,
+          new CborEmbeddedCBOR([decoded], {
+            encodingWidth: value.encodingWidth,
+          })
+        );
     } catch (e) {
       // In strict mode, propagate inner violations to the outer decode. What
       // another extension or `onWarning` throws is not a violation.
-      if (innerOptions?.strict !== false || !isDecodeError(e)) throw e;
+      if (options?.strict !== false || !isDecodeError(e)) throw e;
       // In non-strict mode, fall back to a plain CborTag, but still surface
       // the violation via onWarning — otherwise callers that rely on it to
       // detect problems (e.g. CBOR.validate()) would see no signal at all
       // for tag 24 content that isn't valid CBOR.
       const message = `tag 24 content is not valid CBOR: ${e.message}`;
-      const warning: DecodeWarning = { message, offset: payloadStart };
-      if (options?.onWarning) {
-        callOnWarning(options, warning);
-      } else if (!options?.silent) {
-        console.warn(
-          `CBOR strict violation at offset ${warning.offset}: ${message}`
-        );
-      }
-      return undefined;
+      reasons.push({ message, offset: payloadStart });
+      reportViolation({ message, offset: targetStart }, target);
     }
+    const plain = new CborTag(TAG_CBOR_DATA, value);
+    plain.warnings = reasons;
+    return plain;
   },
 };
 

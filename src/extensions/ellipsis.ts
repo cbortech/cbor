@@ -65,7 +65,7 @@ export const ellipsis: CborExtension = {
     if (value instanceof CborSimple && value.value === 22)
       return new CborEllipsis();
     if (value instanceof CborArray && isElisionArray(value.items))
-      return new CborEllipsis(value.items);
+      return new CborEllipsis(value);
     return undefined;
   },
 };
