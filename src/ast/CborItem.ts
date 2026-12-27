@@ -20,6 +20,8 @@ import {
   splitLeadingComments,
   resolveCommentStyle,
   showsComments,
+  ADDED_COMMENTS,
+  IN_CHAIN,
   type RenderedCdn,
 } from '../cdn/serialize-utils';
 import { CborWriter } from '../cbor/encode';
@@ -479,18 +481,22 @@ export function needsCdnItemDispatch(
  * Build the copied-`textStringFormat` view of `options` handed to
  * `CdnItemContext.options` — the `toCDN()` analogue of
  * `toReadonlyNodeOptions`; see `ReadonlyToCDNOptions`. Also strips
- * `CDN_OVERRIDE_TRACKER` (see there) — `ctx.options` is documented as
- * reflecting the current *effective options*, so it should never expose an
- * internal, out-of-band bookkeeping key that isn't part of `ToCDNOptions` at
- * all, even though it isn't otherwise observable through any named field.
+ * the internal options, which have symbols as keys — `ctx.options` is
+ * documented as reflecting the current *effective options*, so it should never
+ * expose one that isn't part of `ToCDNOptions` at all. It would also have an
+ * effect on another node that `ctx.options` is passed on to.
  */
 export function toReadonlyCdnOptions(
   options: ToCDNOptions
 ): ReadonlyToCDNOptions {
   const { textStringFormat, ...rest } = options as ToCDNOptions & {
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
+    [ADDED_COMMENTS]?: unknown;
+    [IN_CHAIN]?: unknown;
   };
   delete rest[CDN_OVERRIDE_TRACKER];
+  delete rest[ADDED_COMMENTS];
+  delete rest[IN_CHAIN];
   return textStringFormat
     ? { ...rest, textStringFormat: [...textStringFormat] }
     : rest;

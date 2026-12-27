@@ -1032,11 +1032,7 @@ class CDNParser {
       while (this.t.peek().type !== 'EOF') this.t.consume();
       // Drain the pending warnings into the returned value's AST node so they
       // are visible to callers that inspect node.warnings directly.
-      if (this._pendingWarnings.length > 0) {
-        value.warnings ??= [];
-        pushAll(value.warnings, this._pendingWarnings);
-        this._pendingWarnings = [];
-      }
+      this._moveWarningsTo(value);
     }
     return value;
   }
@@ -1044,21 +1040,28 @@ class CDNParser {
   parseValue(): CborItem {
     const start = this.t.peek().offset;
     const node = this._parseValueNode();
-    if (this.t.peek().type === 'UNDERSCORE') {
-      const tok = this.t.consume();
-      this._warnOrFail(
-        'bare _ is not a valid encoding indicator; use _0, _1, _2, _3, or _i',
-        tok
-      );
-    }
-    if (this._pendingWarnings.length > 0) {
-      node.warnings ??= [];
-      pushAll(node.warnings, this._pendingWarnings);
-      this._pendingWarnings = [];
-    }
+    this._skipBareUnderscore();
+    this._moveWarningsTo(node);
     node.start = start;
     node.end = this.t.lastEndOffset;
     return node;
+  }
+
+  private _moveWarningsTo(node: CborItem): void {
+    if (this._pendingWarnings.length === 0) return;
+    node.warnings ??= [];
+    pushAll(node.warnings, this._pendingWarnings);
+    this._pendingWarnings = [];
+  }
+
+  /** A `_` after a value is an error, but doesn't matter if not strict. */
+  private _skipBareUnderscore(): void {
+    if (this.t.peek().type !== 'UNDERSCORE') return;
+    const tok = this.t.consume();
+    this._warnOrFail(
+      'bare _ is not a valid encoding indicator; use _0, _1, _2, _3, or _i',
+      tok
+    );
   }
 
   /** Parse the next item of a sequence. */
@@ -1194,7 +1197,7 @@ class CDNParser {
                 // comments from preserveByteString's spelling when `ext` is
                 // provably the specific built-in b32/h32 object.
                 ednCommentSyntax:
-                  ext === b32 || ext === h32 ? 'full' : undefined,
+                  ext === b32 || ext === h32 ? 'in-string' : undefined,
               });
             if (result instanceof CborFloat && result.ednSource === undefined) {
               result.ednSource = tok.raw + appStrEiRaw;
@@ -1322,18 +1325,7 @@ class CDNParser {
       case 'ELLIPSIS': {
         this.t.consume();
         if (this.t.peek().type !== 'PLUS') return new CborEllipsis();
-        const items: CborItem[] = [new CborEllipsis()];
-        while (this.t.peek().type === 'PLUS') {
-          this.t.consume();
-          items.push(this.parseValue());
-        }
-        // Every item here came from an explicit `+` (this generic chain has
-        // no notion of an elided-hex literal's internal `...`), so every
-        // boundary is real.
-        return new CborEllipsis(
-          items,
-          items.map(() => true)
-        );
+        return this._parseChainAfterEllipsis(tok);
       }
       case 'BYTES_HEX_ELIDED': {
         this.t.consume();
@@ -1545,6 +1537,61 @@ class CDNParser {
     // tok.raw keeps a leading '+' that tok.value drops (e.g. "+1.5" → value
     // "1.5", raw "+1.5"; likewise "+Infinity" → value "Infinity").
     return new CborFloat(value, { precision, literalSource: tok.raw });
+  }
+
+  /**
+   * Parse what follows a leading `...` up to the end of the `+` chain. A string
+   * literal takes the rest of the chain with it, by the rules for its kind, and
+   * its fragments become those of this elision: `... + "a" + ...` has three.
+   * Besides that, any value is accepted, e.g. `... + [1]`.
+   */
+  private _parseChainAfterEllipsis(first: Token): CborEllipsis {
+    const items: CborItem[] = [];
+    // Everything comes after an explicit `+`, except within `h'xx...yy'`
+    const realBoundary: boolean[] = [];
+    // Those of nodes that this one takes the place of
+    const warnings: ParseWarning[] = [];
+    const pushEllipsis = (tok: Token) => {
+      const node = new CborEllipsis();
+      node.start = tok.offset;
+      node.end = tok.endOffset;
+      items.push(node);
+      realBoundary.push(true);
+      return node;
+    };
+    pushEllipsis(first);
+    while (this.t.peek().type === 'PLUS') {
+      this.t.consume(); // +
+      const next = this.t.peek();
+      if (next.type === 'ELLIPSIS') {
+        const ellipsis = pushEllipsis(this.t.consume());
+        this._skipBareUnderscore();
+        this._moveWarningsTo(ellipsis);
+        continue;
+      }
+      const isLiteral =
+        next.type === 'TSTR' ||
+        next.type === 'RAWSTRING' ||
+        next.type === 'BYTES_HEX_ELIDED' ||
+        this._isBytesToken(next.type);
+      const node = this.parseValue();
+      if (
+        isLiteral &&
+        node instanceof CborEllipsis &&
+        node.content instanceof CborArray
+      ) {
+        node.content.items.forEach((item, i) => {
+          items.push(item);
+          realBoundary.push(i === 0 || (node.realBoundary?.[i] ?? true));
+        });
+        if (node.warnings) pushAll(warnings, node.warnings);
+      } else {
+        items.push(node);
+        realBoundary.push(true);
+      }
+    }
+    pushAll(this._pendingWarnings, warnings);
+    return new CborEllipsis(items, realBoundary);
   }
 
   private parseString(): CborItem {

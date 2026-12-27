@@ -21,6 +21,8 @@ import {
   hasPreservedComments,
   pushAll,
   serializeContainer,
+  ADDED_COMMENTS,
+  type AddedComments,
 } from '../cdn/serialize-utils';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
 
@@ -77,6 +79,9 @@ export class CborArray extends CborItem {
             parent: this,
           })
         : options;
+    const added = (
+      options as { [ADDED_COMMENTS]?: AddedComments } | undefined
+    )?.[ADDED_COMMENTS];
     return serializeContainer({
       node: this,
       options,
@@ -86,7 +91,8 @@ export class CborArray extends CborItem {
       count: this.items.length,
       indefiniteLength: this.indefiniteLength,
       encodingWidth: this.encodingWidth,
-      hasEntryComments: (i) => hasPreservedComments(this.items[i]),
+      hasEntryComments: (i) =>
+        hasPreservedComments(this.items[i]) || !!added?.has(this.items[i]),
       renderEntry: (i) =>
         this.items[i]._render(
           childOptions(i),
@@ -100,9 +106,27 @@ export class CborArray extends CborItem {
           true,
           dispatch ? [...basePath, i] : undefined
         ),
-      entryLeadingNode: (i) => this.items[i],
-      entryTrailing: (i, unwritten, options, indent) =>
-        formatTrailingComments(this.items[i], unwritten, options, indent),
+      entryLeadingNode: (i) => {
+        const item = this.items[i];
+        const leading = added?.get(item)?.leading;
+        if (!leading?.length) return item;
+        return {
+          blankLineBefore: item.blankLineBefore,
+          comments: {
+            leading: [...(item.comments?.leading ?? []), ...leading],
+          },
+        };
+      },
+      entryTrailing: (i, unwritten, options, indent) => {
+        const item = this.items[i];
+        const trailing = added?.get(item)?.trailing;
+        return formatTrailingComments(
+          item,
+          trailing ? [...unwritten, ...trailing] : unwritten,
+          options,
+          indent
+        );
+      },
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

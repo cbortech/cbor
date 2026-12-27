@@ -14,6 +14,12 @@ import { isAsParsed } from '../ast/source-check';
 import { bytesToHex as toHex, hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
 import { utf8Lenient, utf8Strict } from '../utils/utf8';
+import {
+  commentEnd,
+  commentMarkerAt,
+  type ByteCommentSyntax,
+  type CommentMarker,
+} from '../utils/comments';
 import { Tokenizer, type Token, type SqstrToken } from './tokenizer';
 
 /**
@@ -129,6 +135,20 @@ export interface Commented {
   blankLineBefore?: boolean;
 }
 
+/**
+ * Option with comments to write before or after items of an array, in addition
+ * to their own.
+ */
+export const ADDED_COMMENTS: unique symbol = Symbol('addedComments');
+
+/** Option for an elision that has to be written in tag notation, only itself. */
+export const IN_CHAIN: unique symbol = Symbol('inChain');
+
+export type AddedComments = ReadonlyMap<
+  Commented,
+  { leading: CborComment[]; trailing: CborComment[] }
+>;
+
 export function hasPreservedComments(item: Commented): boolean {
   return Boolean(
     item.comments?.leading?.length ||
@@ -228,12 +248,7 @@ export function convertCommentText(
     // A '/' in the content would end a / … / comment early. A backslash there
     // escapes the character after it, so an odd run of them at the end would
     // escape the closing '/' and extend the comment into what follows.
-    // Counted from the end: /\\*$/ would retry at every backslash of a long run
-    // that isn't at the end.
-    let i = inner.length;
-    while (i > 0 && inner[i - 1] === '\\') i--;
-    const trailingBackslashes = inner.length - i;
-    if (inner.includes('/') || trailingBackslashes % 2 === 1) return text;
+    if (inner.includes('/') || _endsWithEscape(inner)) return text;
     const safeInner =
       inner === '' || inner.startsWith('*') || inner.startsWith('/')
         ? ' ' + inner
@@ -1289,11 +1304,15 @@ function consumeOneItem(
   if (tokens[start].type === 'ELLIPSIS') {
     // An elision-chain start: each continuation after a `+` may be *any*
     // value shape (a tag, container, indefinite-length string group,
-    // app-sequence, a nested ellipsis chain, ...), not just a string/byte
+    // app-sequence, ...), not just a string/byte
     // literal — so find its extent generically by recursing, rather than
     // checking `CHAIN_ATOM_TYPES` membership the way every other chain
     // shape does below.
     while (p < end && tokens[p].type === 'PLUS') {
+      if (p + 1 < end && tokens[p + 1].type === 'ELLIPSIS') {
+        p += 2;
+        continue;
+      }
       const nextEnd = consumeOneItem(tokens, p + 1, end);
       if (nextEnd === null) return null;
       p = nextEnd;
@@ -1559,13 +1578,14 @@ function decodeStringishTokenText(token: Token): string | null {
  * string, since a user extension can register under any prefix, including
  * one a built-in also uses; see `CborByteString.ednCommentSyntax`).
  *   - `'full'`: `#`, `//`, `/* *\/`, and `/ /` (§6.2.1/§6.3.3) — `h'...'`
- *     and its backtick form, and the built-in `b32'...'`/`h32'...'`
- *     extensions, which share hex's comment syntax (`utils/strip-comments.ts`).
+ *     and its backtick form.
+ *   - `'in-string'`: the same in the value of a string — the built-in
+ *     `b32'...'`/`h32'...'` extensions (`utils/strip-comments.ts`).
  *   - `'hash-only'`: only `#` line comments — standard base64 (`b64'...'`),
  *     where `/` is valid data (e.g. `//8=` decodes to 0xFFFF), never a
  *     comment marker (see Tokenizer._readByteContent, §6.2.2).
  */
-export type ByteCommentSyntax = 'full' | 'hash-only';
+export type { ByteCommentSyntax };
 
 /**
  * Strip comments from inside a preserved byte-string literal's raw source,
@@ -1576,83 +1596,173 @@ export type ByteCommentSyntax = 'full' | 'hash-only';
  * rules to apply (see `ByteCommentSyntax`); the caller is responsible for
  * knowing which one is correct — this function does not guess from `raw`.
  *
- * Only scans the quote-delimited content (not the prefix or a trailing
- * encoding-indicator suffix), and mirrors the tokenizer's own
- * comment-recognition closely enough for realistic input; a comment
- * containing a literal copy of the delimiter quote character is not
- * specially handled (the input is already known-valid, so at worst this
- * shifts where the content/comment boundary is drawn, never produces
- * unparseable output).
+ * Only scans the content between the delimiters, by the same rules as the
+ * tokenizer (`utils/comments.ts`). Returns `undefined` if that can't tell where
+ * the comments are, because of escape sequences in a string: `\n` ends a line
+ * comment there. The same if nothing is left of a raw literal.
  */
 export function stripByteLiteralComments(
   raw: string,
   syntax: ByteCommentSyntax
-): string {
-  let open = 0;
-  while (open < raw.length && raw[open] !== "'" && raw[open] !== '`') open++;
-  if (open >= raw.length) return raw;
-  const quote = raw[open];
-  const close = raw.lastIndexOf(quote);
-  if (close <= open) return raw;
-  const content = raw.slice(open + 1, close);
-  const stripped =
-    syntax === 'hash-only'
-      ? _stripHashOnlyComments(content)
-      : _stripFullByteCommentSyntax(content);
-  return raw.slice(0, open + 1) + stripped + raw.slice(close);
+): string | undefined {
+  const { spans, isRaw, from, to, text } = _byteLiteralComments(raw, syntax);
+  if (spans.length === 0) return raw;
+  if (
+    syntax === 'in-string' &&
+    !isRaw &&
+    // Those of a quote and of a backslash make no difference
+    text
+      .slice(from, to)
+      .replace(/\\['\\]/g, '')
+      .includes('\\')
+  )
+    return undefined;
+  let out = text.slice(0, from);
+  let pos = from;
+  // Not asked of `out`, which would be searched from its start each time
+  let last = '';
+  for (const { start, end } of spans) {
+    if (start > pos) last = text[start - 1]!;
+    out += text.slice(pos, start);
+    pos = end;
+    // They stay two `...`
+    if (last === '.' && text[pos] === '.') out += ' ';
+  }
+  // A raw literal can't be empty
+  return isRaw &&
+    out.slice(from).trim() === '' &&
+    text.slice(pos, to).trim() === ''
+    ? undefined
+    : out + text.slice(pos);
 }
 
-/** `#` line comments only — used by standard base64 (`b64'...'`). */
-function _stripHashOnlyComments(content: string): string {
-  let out = '';
-  let i = 0;
-  while (i < content.length) {
-    if (content[i] === '#') {
-      while (i < content.length && content[i] !== '\n') {
-        i += content[i] === '\\' && i + 1 < content.length ? 2 : 1;
-      }
+interface ByteLiteralComments {
+  /** The literal, without what is ignored before looking for comments. */
+  text: string;
+  isRaw: boolean;
+  /** The content in `text`, between the delimiters. */
+  from: number;
+  to: number;
+  spans: {
+    marker: CommentMarker;
+    start: number;
+    end: number;
+    isClosed: boolean;
+  }[];
+}
+
+/** Find the comments in a byte literal, as the tokenizer does. */
+function _byteLiteralComments(
+  raw: string,
+  syntax: ByteCommentSyntax
+): ByteLiteralComments {
+  const open = raw.search(/['`]/);
+  const isRaw = raw[open] === '`';
+  const text = isRaw ? raw.replace(/\r/g, '') : raw;
+  const spans: ByteLiteralComments['spans'] = [];
+  if (open === -1) return { text, isRaw, from: 0, to: 0, spans };
+  let from = open + 1;
+  // The delimiters of a raw literal are any number of backticks
+  while (isRaw && text[from] === '`') from++;
+  const to = text.lastIndexOf(text[open]!) + 1 - (from - open);
+  const content = text.slice(0, to);
+  const rules = isRaw ? {} : { quote: text[open]! };
+  for (let i = from; i < to;) {
+    const marker = commentMarkerAt(content, i, syntax);
+    if (marker === undefined) {
+      i++;
       continue;
     }
-    out += content[i];
-    i++;
+    const start = i;
+    const end = commentEnd(content, start, marker, rules);
+    i = end === -1 ? to : end;
+    spans.push({ marker, start, end: i, isClosed: end !== -1 });
   }
-  return out;
+  return { text, isRaw, from, to, spans };
 }
 
 /**
- * `#`, `//`, `/* *\/`, and `/ /` comments — used by `h'...'`/backtick raw hex
- * and extension-defined byte literals sharing that syntax (b32, h32, ...).
+ * The comments in the raw source of a `h'xx...yy'` literal, as ones that can be
+ * written outside of it. `part` is the number of parts, i.e. bytes or `...`,
+ * that start before the comment.
  */
-function _stripFullByteCommentSyntax(content: string): string {
-  let out = '';
-  let i = 0;
-  while (i < content.length) {
-    const ch = content[i];
-    const next = content[i + 1];
-    if (ch === '#' || (ch === '/' && next === '/')) {
-      i += ch === '#' ? 1 : 2;
-      while (i < content.length && content[i] !== '\n') {
-        i += content[i] === '\\' && i + 1 < content.length ? 2 : 1;
-      }
-      continue;
+export function commentsInElidedLiteral(raw: string): {
+  comments: { comment: CborComment; part: number }[];
+  startsWithBytes: boolean;
+  partCount: number;
+} {
+  const { text, isRaw, from, to, spans } = _byteLiteralComments(raw, 'full');
+  const comments: { comment: CborComment; part: number }[] = [];
+  let partCount = 0;
+  let isEllipsis = false;
+  let startsWithBytes = false;
+  const countParts = (start: number, end: number) => {
+    for (const [part] of text.slice(start, end).matchAll(/\.+|[0-9a-f]+/gi)) {
+      const wasEllipsis = isEllipsis;
+      isEllipsis = part.startsWith('.');
+      if (partCount === 0) startsWithBytes = !isEllipsis;
+      // Only in a raw literal, adjacent `...` are more than one
+      else if (isEllipsis === wasEllipsis && !(isRaw && isEllipsis)) continue;
+      partCount++;
     }
-    if (ch === '/' && next === '*') {
-      const end = content.indexOf('*/', i + 2);
-      i = end === -1 ? content.length : end + 2;
-      continue;
-    }
-    if (ch === '/') {
-      let j = i + 1;
-      while (j < content.length && content[j] !== '/') {
-        j += content[j] === '\\' && j + 1 < content.length ? 2 : 1;
-      }
-      i = j < content.length ? j + 1 : content.length;
-      continue;
-    }
-    out += ch;
-    i++;
+  };
+  let pos = from;
+  for (const span of spans) {
+    const { start, end } = span;
+    countParts(pos, start);
+    pos = end;
+    const { marker, text: commentText } = _standaloneComment(
+      span.marker,
+      text.slice(start, end) + (span.isClosed ? '' : '*/'),
+      isRaw
+    );
+    const isLine = marker === '#' || marker === '//';
+    comments.push({
+      part: partCount,
+      comment: {
+        kind: isLine ? 'line' : 'block',
+        marker,
+        text: commentText,
+        start,
+        end,
+        line: 0,
+        col: 0,
+        sameLine: !isLine && !commentText.includes('\n'),
+      },
+    });
   }
-  return out;
+  countParts(pos, to);
+  return { comments, startsWithBytes, partCount };
+}
+
+/** A comment from within a literal as one that means the same outside of it. */
+function _standaloneComment(
+  marker: CommentMarker,
+  text: string,
+  isRaw: boolean
+): Pick<CborComment, 'marker' | 'text'> {
+  if (!isRaw) text = _unescapeQuotes(text);
+  else if (marker === '/' && _endsWithEscape(text.slice(0, -1)))
+    // Only outside of a raw literal, the `\` would escape the closing `/`
+    return { marker: '/*', text: `/*${text.slice(1, -1)}*/` };
+  const isLine = marker === '#' || marker === '//';
+  return { marker, text: isLine ? text.trimEnd() : text };
+}
+
+/** Whether an odd number of backslashes is at the end. */
+function _endsWithEscape(text: string): boolean {
+  // Counted from the end: /\\*$/ would retry at every backslash of a long run
+  // that isn't at the end.
+  let i = text.length;
+  while (i > 0 && text[i - 1] === '\\') i--;
+  return (text.length - i) % 2 === 1;
+}
+
+/** A quote has to be escaped only within a literal. */
+function _unescapeQuotes(text: string): string {
+  return text.replace(/\\([^])/g, (escape, char) =>
+    char === "'" ? char : escape
+  );
 }
 
 /** Decode bytes as UTF-8; returns null if the bytes are not valid UTF-8. */

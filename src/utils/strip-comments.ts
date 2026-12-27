@@ -1,3 +1,5 @@
+import { commentEnd, commentMarkerAt } from './comments';
+
 /**
  * Strip whitespace and EDN §2.1 comments from app-string content.
  *
@@ -18,33 +20,10 @@ export function stripComments(str: string): string {
       i++;
       continue;
     }
-    if (ch === '#') {
-      while (i < str.length && str[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/') {
-      const next = str[i + 1] ?? '';
-      if (next === '/') {
-        while (i < str.length && str[i] !== '\n') i++;
-        continue;
-      }
-      if (next === '*') {
-        i += 2;
-        while (
-          i < str.length &&
-          !(str[i] === '*' && (str[i + 1] ?? '') === '/')
-        )
-          i++;
-        if (i >= str.length)
-          throw new SyntaxError('unterminated block comment');
-        i += 2; // consume */
-        continue;
-      }
-      // / … / block comment
-      i++;
-      while (i < str.length && str[i] !== '/') i++;
-      if (i >= str.length) throw new SyntaxError('unterminated block comment');
-      i++; // consume closing /
+    const marker = commentMarkerAt(str, i);
+    if (marker !== undefined) {
+      i = commentEnd(str, i, marker);
+      if (i === -1) throw new SyntaxError('unterminated block comment');
       continue;
     }
     out += ch;
