@@ -66,7 +66,7 @@ describe('ellipsis — compile/decompile round-trip', () => {
 
   test("fully elided byte string h'...' (single-item 888 array)", () => {
     const bin = CBOR.compile("h'...'");
-    expect(CBOR.decompile(bin)).toBe('...');
+    expect(CBOR.decompile(bin)).toBe("h'...'");
   });
 
   test('elision inside array', () => {
