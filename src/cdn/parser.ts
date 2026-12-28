@@ -545,12 +545,11 @@ function collectOwnEncodingEdits(
       const suffix = `_${width}`;
       const nextSourceChar = source[open.endOffset] ?? '';
       const separator =
-        !hasIndicator && /[+\-.0-9A-Z_a-z]/.test(nextSourceChar) ? ' ' : '';
+        !hasIndicator && !/[\s/#\]]/.test(nextSourceChar) ? ' ' : '';
       edits.push({
         start: (hasIndicator ? next.offset : open.endOffset) - sourceStart,
         end: (hasIndicator ? next.endOffset : open.endOffset) - sourceStart,
-        // An inserted container indicator needs a separator before an
-        // immediately-adjacent item (`[_i24]` lexes as one identifier).
+        // An indicator has to be separated from an item (`[_i 24]`)
         always: suffix + separator,
         never: '',
       });
@@ -967,6 +966,20 @@ type ByteEllipsisAtom =
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
+/** Tokens that no item starts with. */
+const NOT_AN_ITEM: ReadonlySet<TokenType> = new Set<TokenType>([
+  'RBRACKET',
+  'RBRACE',
+  'RPAREN',
+  'GT_GT',
+  'COMMA',
+  'COLON',
+  'PLUS',
+  'UNDERSCORE',
+  'ENCODING_INDICATOR',
+  'EOF',
+]);
+
 class CDNParser {
   /** Lookup from app-prefix → extension (user extensions override built-ins). */
   private readonly extByPrefix: Map<string, CborExtension>;
@@ -1134,7 +1147,7 @@ class CDNParser {
         let appStrEw: EncodingWidth | undefined;
         let appStrEiRaw = '';
         if (this.t.peek().type === 'ENCODING_INDICATOR') {
-          const eiTok = this.t.consume();
+          const eiTok = this._consumeSuffixIndicator();
           appStrEw = this._resolveEncodingWidth(eiTok.value, eiTok);
           appStrEiRaw = eiTok.raw;
         }
@@ -1244,7 +1257,7 @@ class CDNParser {
         let seqEw: EncodingWidth | undefined;
         let seqEiTok: Token | undefined;
         if (this.t.peek().type === 'ENCODING_INDICATOR') {
-          seqEiTok = this.t.consume();
+          seqEiTok = this._consumeSuffixIndicator();
           seqEw = this._resolveEncodingWidth(seqEiTok.value, seqEiTok);
         }
         const seqExt = this.extByPrefix.get(tok.appPrefix!);
@@ -1338,8 +1351,8 @@ class CDNParser {
 
   /**
    * Whether the next token is the `(` of a tag, after its number was consumed.
-   * In `[1 (_ 'a')]` it starts the next item instead. The grammar allows no
-   * space in `1(2)`, but `1 (2)` has no other meaning and is read as a tag.
+   * In `[1 (_ 'a')]` it starts the next item instead. `1 (2)` is an error, but
+   * has no other meaning and is read as a tag with `strict: false`.
    */
   private _peekTagParen(): boolean {
     const tok = this.t.peek();
@@ -1407,6 +1420,7 @@ class CDNParser {
     if (this._peekTagParen()) {
       if (!(intNode instanceof CborUint))
         this._fail('tag number must be non-negative', tok);
+      this._checkNoSpaceBefore(this.t.peek());
       this.t.consume(); // (
       // Rescue setup warnings before content's parseValue() drains them into the content node.
       const setupWarnings = this._pendingWarnings.splice(0);
@@ -1520,8 +1534,23 @@ class CDNParser {
 
   private parseFloat(): CborItem {
     const tok = this.t.consume(); // FLOAT
-    const onRecoverableError = (msg: string) => this._warnOrFail(msg, tok);
-    const { value, precision } = parseFloatToken(tok.value, onRecoverableError);
+    let indicatorTok = tok;
+    let text = tok.value;
+    let literalSource = tok.raw;
+    // Usually a part of the token, unless blank space (an error) is before it.
+    // Looking further may throw, so what is wrong with the token goes first.
+    if (
+      !/_[0-7i]$/.test(tok.value) &&
+      this.t.peek().type === 'ENCODING_INDICATOR'
+    ) {
+      indicatorTok = this._consumeSuffixIndicator();
+      text += indicatorTok.raw;
+      literalSource += indicatorTok.raw;
+    }
+    // Only an indicator that no float can have is reported by this
+    const { value, precision } = parseFloatToken(text, (msg) =>
+      this._warnOrFail(msg, indicatorTok)
+    );
     if (precision === 'half' || precision === 'single') {
       const roundTripped =
         precision === 'half'
@@ -1530,13 +1559,14 @@ class CDNParser {
       const lossless =
         Object.is(value, roundTripped) || (isNaN(value) && isNaN(roundTripped));
       if (!lossless)
-        onRecoverableError(
-          `${value} cannot be exactly represented as ${precision === 'half' ? 'f16 (_1)' : 'f32 (_2)'}; use _3 or remove the indicator`
+        this._warnOrFail(
+          `${value} cannot be exactly represented as ${precision === 'half' ? 'f16 (_1)' : 'f32 (_2)'}; use _3 or remove the indicator`,
+          tok
         );
     }
     // tok.raw keeps a leading '+' that tok.value drops (e.g. "+1.5" → value
     // "1.5", raw "+1.5"; likewise "+Infinity" → value "Infinity").
-    return new CborFloat(value, { precision, literalSource: tok.raw });
+    return new CborFloat(value, { precision, literalSource });
   }
 
   /**
@@ -2098,6 +2128,8 @@ class CDNParser {
 
   private parseSimple(): CborSimple {
     this.t.consume(); // 'simple'
+    const open = this.t.peek();
+    if (open.type === 'LPAREN') this._checkNoSpaceBefore(open);
     this.expect('LPAREN');
     const numTok = this.t.peek();
     if (numTok.type !== 'INTEGER')
@@ -2141,32 +2173,45 @@ class CDNParser {
     this.expect('GT_GT');
     let encodingWidth: EncodingWidth | undefined;
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
-      const eiTok = this.t.consume();
+      const eiTok = this._consumeSuffixIndicator();
       encodingWidth = this._resolveEncodingWidth(eiTok.value, eiTok);
     }
     return new CborEmbeddedCBOR(items, { encodingWidth });
   }
 
+  /** Parses what may follow the `[` or `{` that was consumed: `_`, `_1`, ... */
+  private _parseContainerIndicator(): {
+    indefiniteLength: boolean;
+    encodingWidth?: EncodingWidth;
+    eiTok?: Token;
+  } {
+    const tok = this.t.peek();
+    if (tok.type !== 'UNDERSCORE' && tok.type !== 'ENCODING_INDICATOR')
+      return { indefiniteLength: false };
+    this._checkNoSpaceBefore(tok);
+    this.t.consume();
+    let encodingWidth: EncodingWidth | undefined;
+    const indefiniteLength = tok.type === 'UNDERSCORE' || tok.value === '7';
+    if (!indefiniteLength)
+      encodingWidth = this._resolveEncodingWidth(tok.value, tok);
+    else if (tok.type === 'ENCODING_INDICATOR')
+      this._warnOrFail(
+        'encoding indicator _7 is non-standard; use _ to indicate indefinite length',
+        tok
+      );
+    this._checkSpaceAfterIndicator(tok);
+    return {
+      indefiniteLength,
+      encodingWidth,
+      eiTok: indefiniteLength ? undefined : tok,
+    };
+  }
+
   private parseArray(): CborArray {
     this.t.consume(); // [
-    let indefiniteLength = false;
-    let encodingWidth: EncodingWidth | undefined;
-    let eiTok: Token | undefined;
-    if (this.t.peek().type === 'UNDERSCORE') {
-      this.t.consume();
-      indefiniteLength = true;
-    } else if (this.t.peek().type === 'ENCODING_INDICATOR') {
-      eiTok = this.t.consume();
-      if (eiTok.value === '7') {
-        indefiniteLength = true;
-        const msg =
-          'encoding indicator _7 is non-standard; use _ to indicate indefinite length';
-        this._warnOrFail(msg, eiTok);
-        eiTok = undefined;
-      } else {
-        encodingWidth = this._resolveEncodingWidth(eiTok.value, eiTok);
-      }
-    }
+    const { indefiniteLength, eiTok, ...indicator } =
+      this._parseContainerIndicator();
+    let { encodingWidth } = indicator;
     // Rescue setup warnings before inner parseValue() calls drain them into child nodes.
     const setupWarnings = this._pendingWarnings.splice(0);
     const items: CborItem[] = [];
@@ -2211,24 +2256,9 @@ class CDNParser {
 
   private parseMap(): CborMap {
     this.t.consume(); // {
-    let indefiniteLength = false;
-    let encodingWidth: EncodingWidth | undefined;
-    let eiTok: Token | undefined;
-    if (this.t.peek().type === 'UNDERSCORE') {
-      this.t.consume();
-      indefiniteLength = true;
-    } else if (this.t.peek().type === 'ENCODING_INDICATOR') {
-      eiTok = this.t.consume();
-      if (eiTok.value === '7') {
-        indefiniteLength = true;
-        const msg =
-          'encoding indicator _7 is non-standard; use _ to indicate indefinite length';
-        this._warnOrFail(msg, eiTok);
-        eiTok = undefined;
-      } else {
-        encodingWidth = this._resolveEncodingWidth(eiTok.value, eiTok);
-      }
-    }
+    const { indefiniteLength, eiTok, ...indicator } =
+      this._parseContainerIndicator();
+    let { encodingWidth } = indicator;
     // Rescue setup warnings before inner parseValue() calls drain them into child nodes.
     const setupWarnings = this._pendingWarnings.splice(0);
     const entries: [CborItem, CborItem][] = [];
@@ -2274,6 +2304,9 @@ class CDNParser {
     CborIndefiniteByteString | CborIndefiniteTextString {
     const open = this.t.consume(); // (
     const next = this.t.peek();
+    const hasIndicator =
+      next.type === 'UNDERSCORE' || next.type === 'ENCODING_INDICATOR';
+    if (hasIndicator) this._checkNoSpaceBefore(next);
     if (next.type === 'UNDERSCORE') {
       this.t.consume(); // _
     } else if (next.type === 'ENCODING_INDICATOR' && next.value === '7') {
@@ -2293,6 +2326,7 @@ class CDNParser {
       this._warnOrFail(msg, next);
       // Do not consume — the next token is the first chunk
     }
+    if (hasIndicator) this._checkSpaceAfterIndicator(next);
 
     // Rescue any warnings emitted above from _pendingWarnings before inner
     // parseValue() calls for each chunk drain them into the wrong node.
@@ -2385,7 +2419,7 @@ class CDNParser {
     onToken?: (token: Token) => void
   ): EncodingWidth | undefined {
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
-      const tok = this.t.consume();
+      const tok = this._consumeSuffixIndicator();
       onToken?.(tok);
       let ew = this._resolveEncodingWidth(tok.value, tok);
       if (ew !== undefined && getStoredValue !== undefined) {
@@ -2394,6 +2428,39 @@ class CDNParser {
       return ew;
     }
     return undefined;
+  }
+
+  /** Consumes the encoding indicator after a number or a string. */
+  private _consumeSuffixIndicator(): Token {
+    this._checkNoSpaceBefore(this.t.peek());
+    return this.t.consume();
+  }
+
+  /**
+   * Report blank space or comments before `tok`, the next token, where the
+   * grammar (draft-ietf-cbor-edn-literals-27 §6.1) allows none.
+   */
+  private _checkNoSpaceBefore(tok: Token): void {
+    if (tok.offset === this.t.lastEndOffset) return;
+    this._warnOrFail(
+      `whitespace and comments are not allowed before ${JSON.stringify(tok.raw)}`,
+      tok
+    );
+  }
+
+  /**
+   * Report an item right after `indicator`, the consumed one that follows an
+   * opening bracket. Whatever can't start an item is either the closing bracket
+   * or an error of its own, which blank space wouldn't solve.
+   */
+  private _checkSpaceAfterIndicator(indicator: Token): void {
+    const next = this.t.peek();
+    if (next.offset !== this.t.lastEndOffset || NOT_AN_ITEM.has(next.type))
+      return;
+    this._warnOrFail(
+      `${JSON.stringify(indicator.raw)} must be followed by whitespace or a comment`,
+      next
+    );
   }
 
   private expect(type: TokenType): Token {

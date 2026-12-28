@@ -571,7 +571,7 @@ describe('ip — preserveAppPrefix', () => {
         preserveAppPrefix: true,
         encodingIndicators: 'always',
       })
-    ).toBe('52_0([_i"x"_i])');
+    ).toBe('52_0([_i "x"_i])');
   });
 });
 
