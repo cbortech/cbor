@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'vitest';
+import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
 import { cri, CborCriExt, CborTaggedCriExt, TAG_CRI } from './cri';
@@ -223,10 +223,10 @@ describe("cri — cri'…' (lowercase, untagged)", () => {
 
   test("no-query + fragment: 'https://example.com#section'", () => {
     const v = CBOR.fromCDN("cri'https://example.com#section'") as CborCriExt;
-    // items: [scheme, auth, path[], fragment]  — no query element
-    expect(v.items).toHaveLength(4);
-    // items[3] is a text string (fragment), not an array (query)
-    expect(v.items[3]).toBeInstanceOf(CborTextString);
+    // items: [scheme, auth, path[], query[], fragment]
+    expect(v.items).toHaveLength(5);
+    expect((v.items[3] as CborArray).items).toHaveLength(0); // no query
+    expect(v.items[4]).toBeInstanceOf(CborTextString);
     expect(v.toCDN()).toBe("cri'https://example.com#section'");
   });
 
@@ -496,28 +496,32 @@ describe('cri — relative CRI references', () => {
     expect(v.toCDN()).toBe("cri''");
   });
 
-  test("cri'#section' — fragment-only → [0, 'section']", () => {
+  test("cri'#section' — fragment-only → [0, null, null, 'section']", () => {
     const v = CBOR.fromCDN("cri'#section'") as CborCriExt;
-    expect(v.items).toHaveLength(2);
+    expect(v.items).toHaveLength(4);
     expect((v.items[0] as CborUint).value).toBe(0n);
-    expect((v.items[1] as CborTextString).value).toBe('section');
+    expect((v.items[1] as CborSimple).value).toBe(22); // path is not set
+    expect((v.items[2] as CborSimple).value).toBe(22); // query is not set
+    expect((v.items[3] as CborTextString).value).toBe('section');
     expect(v.toCDN()).toBe("cri'#section'");
   });
 
-  test("cri'?q=1' — query-only → [0, ['q=1']]", () => {
+  test("cri'?q=1' — query-only → [0, null, ['q=1']]", () => {
     const v = CBOR.fromCDN("cri'?q=1'") as CborCriExt;
-    expect(v.items).toHaveLength(2);
+    expect(v.items).toHaveLength(3);
     expect((v.items[0] as CborUint).value).toBe(0n);
-    const query = v.items[1] as CborArray;
+    expect((v.items[1] as CborSimple).value).toBe(22); // path is not set
+    const query = v.items[2] as CborArray;
     expect(query.items).toHaveLength(1);
     expect((query.items[0] as CborTextString).value).toBe('q=1');
     expect(v.toCDN()).toBe("cri'?q=1'");
   });
 
-  test("cri'?q=1#top' — query and fragment → [0, ['q=1'], 'top']", () => {
+  test("cri'?q=1#top' — query and fragment → [0, null, ['q=1'], 'top']", () => {
     const v = CBOR.fromCDN("cri'?q=1#top'") as CborCriExt;
-    expect(v.items).toHaveLength(3);
+    expect(v.items).toHaveLength(4);
     expect((v.items[0] as CborUint).value).toBe(0n);
+    expect((v.items[1] as CborSimple).value).toBe(22); // path is not set
     expect(v.toCDN()).toBe("cri'?q=1#top'");
   });
 
@@ -587,12 +591,12 @@ describe('cri — relative CRI references', () => {
     expect(v.toCDN()).toBe("cri'/path?q=1#top'");
   });
 
-  // ── Network-path references (first element = false / simple(20)) ──────────
+  // ── Network-path references (first element = null / simple(22)) ──────────
 
-  test("cri'//other.example.com/path' — network-path reference → [false, authority, path]", () => {
+  test("cri'//other.example.com/path' — network-path reference → [null, authority, path]", () => {
     const v = CBOR.fromCDN("cri'//other.example.com/path'") as CborCriExt;
     expect(v.items[0]).toBeInstanceOf(CborSimple);
-    expect((v.items[0] as CborSimple).value).toBe(20); // false
+    expect((v.items[0] as CborSimple).value).toBe(22); // null
     expect(v.items[1]).toBeInstanceOf(CborArray); // authority
     expect(v.items[2]).toBeInstanceOf(CborArray); // path
     expect(v.toCDN()).toBe("cri'//other.example.com/path'");
@@ -618,8 +622,13 @@ describe('cri — relative CRI references', () => {
     expect(v.toCDN()).toBe("cri'../sibling'");
   });
 
-  test("manually constructed [0, 'section'] → cri'#section'", () => {
-    const v = new CborCriExt([new CborUint(0n), new CborTextString('section')]);
+  test("manually constructed [0, null, null, 'section'] → cri'#section'", () => {
+    const v = new CborCriExt([
+      new CborUint(0n),
+      CborSimple.NULL,
+      CborSimple.NULL,
+      new CborTextString('section'),
+    ]);
     expect(v.toCDN()).toBe("cri'#section'");
   });
 
@@ -694,24 +703,17 @@ describe('cri — non-canonical inner encoding falls back to generic tag notatio
   // back to CborTag._toCDN() so the inner EI is preserved.
 
   test("tag(99, array with 2-byte count) → 99(cri'https:'_1)", () => {
-    // CRI'https:' encodes as tag(99, array(3: nint(-4), true, array([""]))).
+    // CRI'https:' encodes as tag(99, array(1: nint(-4))).
     // d8 63 = tag(99, 1-byte number)
-    // 99 0003 = array with 2-byte count=3 (non-canonical; canonical is 83)
-    // 23 = nint(-4, inline)   f5 = true   81 60 = array(1): [""]
-    const r = decodeCBOR(hexBytes('d8 63 99 0003 23 f5 81 60'));
+    // 99 0001 = array with 2-byte count=1 (non-canonical; canonical is 81)
+    // 23 = nint(-4, inline)
+    const r = decodeCBOR(hexBytes('d8 63 99 0001 23'));
     expect(r).toBeInstanceOf(CborTaggedCriExt);
     expect(r.toCDN()).toBe("99(cri'https:'_1)");
   });
 
   test('direct construction: CborTaggedCriExt with inner encodingWidth=1 → fallback', () => {
-    const inner = new CborCriExt(
-      [
-        new CborNint(-4n),
-        new CborSimple(21),
-        new CborArray([new CborTextString('')]),
-      ],
-      { encodingWidth: 1 }
-    );
+    const inner = new CborCriExt([new CborNint(-4n)], { encodingWidth: 1 });
     const tagged = new CborTaggedCriExt(inner);
     expect(tagged.toCDN()).toBe("99(cri'https:'_1)");
   });
@@ -734,7 +736,7 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     // "'" ends an app-string unless escaped
     [`[-4,["a"],["it's"]]`, "CRI'https://a/it\\'s'"],
     [`[-4,[false,"o'x","a"]]`, "CRI'https://o\\'x@a'"],
-    [`[0,["it's"],"it's"]`, "CRI'?it\\'s#it\\'s'"],
+    [`[0,null,["it's"],"it's"]`, "CRI'?it\\'s#it\\'s'"],
     // Host labels
     [`[-4,["a b","com"],["a b"]]`, "CRI'https://a%20b.com/a%20b'"],
     [`[-4,["é"]]`, "CRI'https://%C3%A9'"],
@@ -746,8 +748,14 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     [`[-4,[false,[h'ff'],["a",h'80'],"b",80]]`, "CRI'https://%FF@a%80.b:80'"],
     [`[-4,["a"],[""],[["=",h'ff'],"é"]]`, "CRI'https://a/?=%FF&%C3%A9'"],
     [`[-4,["a"],[""],["q"],["f",h'ff']]`, "CRI'https://a/?q#f%FF'"],
-    [`[-4,["a"],[""],["f",h'ff']]`, "CRI'https://a/#f%FF'"],
+    [`[-4,["a"],[""],[],["f",h'ff']]`, "CRI'https://a/#f%FF'"],
     [`[1,[["%FF",h'ff']]]`, "CRI'%25FF%FF'"],
+    // An empty segment at the start of a relative path
+    [`[1,[""]]`, "CRI'./'"],
+    [`[1,["","a"]]`, "CRI'.//a'"],
+    [`[2,["","a"]]`, "CRI'..//a'"],
+    // No authority and nothing else
+    [`[-4]`, "CRI'https:'"],
     // discard
     [`[127,["a"]]`, `CRI'${'../'.repeat(126)}a'`],
   ])('%s → %s', (array, cdn) => {
@@ -759,7 +767,6 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     '[-4,["A","com"]]',
     '[-4,["1","2","3","4"]]',
     '[-4,[""]]',
-    '[-4]',
     '[-4,true]',
     '[-6,true,[]]',
     '[-6,true,["","a"]]',
@@ -769,13 +776,43 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     '["a\'b",["a"]]',
     '[-4,["a",70000]]',
     '[0]',
-    '[1,[""]]',
     '[1,["..","a"]]',
-    '[1,["","a"]]',
+    '[-4,true,[""]]',
+    '[1]',
+    '[2]',
+    '[1,null,["q"]]',
     '[true]',
+    '[true,null,["q"]]',
     '[true,["","a"]]',
     // Defaults that aren't left out, and items a URI has no place for
     '[-4,["a"],[]]',
+    // `null` for "not set" is only for references, `[]` only for absolute CRIs
+    '[-4,null]',
+    '[-4,["a"],null,["q"]]',
+    '[-4,["a"],[],null,"f"]',
+    '[null,["a"],[],["q"]]',
+    '[null,["a"],["x"],[],"f"]',
+    '[true,["a"],[],"f"]',
+    '[1,["a"],[],"f"]',
+    '[0,null,[]]',
+    '[0,null,[],"f"]',
+    '[0,[],["q"]]',
+    '[0,null]',
+    '[0,null,null,null]',
+    '[null]',
+    '[null,null,["a"]]',
+    '[null,true,["a"]]',
+    // §6.1: a path is added to that of the base, unlike `?p`
+    '[0,["p"]]',
+    // How this library has written `?p`, `#f`, `?p#f`, `/a#f`, `https://a/#f`
+    // and `//a` before; not to be taken for them
+    '[0,"f"]',
+    '[0,["p"],"f"]',
+    '[true,["a"],"f"]',
+    '[-4,["a"],[""],"f"]',
+    `[-4,["a"],[""],["f",h'ff']]`,
+    '[false,["a"]]',
+    // Defaults
     '[-4,["a"],["x"],null]',
     '[-4,["a"],["x"],null,"f"]',
     '[-4,["a"],["x"],["q"],"f",1]',
@@ -810,6 +847,30 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     expect(rewrite(array)).toBe(`99(${array})`);
   });
 
+  test.each([
+    ['[128,[LONG]]'],
+    ['[128,[LONG],[LONG],LONG]'],
+    ['[0,[LONG]]'],
+    ['[0,[LONG],[LONG],LONG]'],
+    ['[1,null,[LONG],LONG]'],
+    ['[false,["a"],[LONG],[LONG],LONG]'],
+    ['[-4,["a"],[LONG],"f"]'],
+    ['[true,[LONG],"f"]'],
+  ])('%s is rejected without converting its text', (array) => {
+    const cdn = `99(${array.replaceAll('LONG', '"ééé"')})`;
+    const node = CBOR.fromCBOR(CBOR.fromCDN(cdn).toCBOR());
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      expect(node.toCDN()).toBe(cdn);
+      expect(encode).not.toHaveBeenCalled();
+      // The spy does see the conversion of text
+      CBOR.fromCDN(`99([1,["é"]])`).toCDN();
+      expect(encode).toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
   test('sweep over combinations of items', () => {
     let seed = 1;
     const pick = <T>(choices: readonly T[]): T =>
@@ -842,15 +903,21 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     const firsts = [
       () => `-4,${authority()}`,
       () => `"foo",${authority()}`,
-      () => `false,${authority()}`,
+      () => `null,${authority()}`,
       () => `-6,${pick(['true', 'null'])}`,
       () => 'true',
       () => pick(['0', '1', '2', '3']),
     ];
     let literals = 0;
     for (let i = 0; i < 4000; i++) {
-      const rest = [list, list, textOrBytes].slice(0, pick([0, 1, 2, 3]));
-      const items = [pick(firsts)(), ...rest.map((item) => item())];
+      const unset = pick(['null', '[]']);
+      const sections = [list, list, textOrBytes].slice(0, pick([0, 1, 2, 3]));
+      const items = [
+        pick(firsts)(),
+        ...sections.map((section) =>
+          pick([true, false, false]) ? unset : section()
+        ),
+      ];
       if (rewrite(`[${items.join(',')}]`).startsWith('CRI')) literals++;
     }
     expect(literals).toBeGreaterThan(500);
@@ -858,9 +925,167 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
   });
 
   test("untagged cri'…' falls back too", () => {
-    const node = new CborCriExt([new CborNint(-4n)]);
-    expect(node.toCDN()).toBe('[-4]');
+    const node = new CborCriExt([new CborUint(1n)]);
+    expect(node.toCDN()).toBe('[1]');
     expect(CBOR.format("cri'it\\'s'")).toBe("cri'it\\'s'");
+  });
+});
+
+// ─── Structure ────────────────────────────────────────────────────────────────
+
+describe('cri — the structure of draft-ietf-core-href-30', () => {
+  // Written out from the text, not from what this library writes
+  test.each([
+    // §2.2, Table 1
+    ['a', '[1, ["a"]]'],
+    ['./this:that', '[1, ["this:that"]]'],
+    ['a/b', '[1, ["a", "b"]]'],
+    ['../a', '[2, ["a"]]'],
+    ['../../a', '[3, ["a"]]'],
+    ['/a', '[true, ["a"]]'],
+    // §5.1.3, §7.2, Appendix A
+    [
+      'coap://198.51.100.1:61616/.well-known/core',
+      `[-1, [h'C6336401', 61616], [".well-known", "core"]]`,
+    ],
+    [
+      '/.well-known/core?rt=temperature-c',
+      '[true, [".well-known", "core"], ["rt=temperature-c"]]',
+    ],
+    ['did:web:alice:bob', '[-6, true, ["web:alice:bob"]]'],
+    ['https://alice/3%2f4-inch', '[-4, ["alice"], ["3/4-inch"]]'],
+    ['https://@example.com', '[-4, [false, "", "example", "com"]]'],
+
+    // References: `null` is "not set", also for the scheme before an authority
+    ['', '[]'],
+    ['?', '[0, null, [""]]'],
+    ['?p', '[0, null, ["p"]]'],
+    ['?p&q', '[0, null, ["p", "q"]]'],
+    ['#', '[0, null, null, ""]'],
+    ['#x', '[0, null, null, "x"]'],
+    ['?#', '[0, null, [""], ""]'],
+    ['?p#x', '[0, null, ["p"], "x"]'],
+    ['a?', '[1, ["a"], [""]]'],
+    ['a#x', '[1, ["a"], null, "x"]'],
+    ['a?p#x', '[1, ["a"], ["p"], "x"]'],
+    ['/', '[true, [""]]'],
+    ['/#x', '[true, [""], null, "x"]'],
+    ['//h', '[null, ["h"]]'],
+    ['//h/', '[null, ["h"], [""]]'],
+    ['//h/a#x', '[null, ["h"], ["a"], null, "x"]'],
+    ['//h?p', '[null, ["h"], null, ["p"]]'],
+    ['//h#x', '[null, ["h"], null, null, "x"]'],
+    ['//u@h:1/a', '[null, [false, "u", "h", 1], ["a"]]'],
+
+    // Absolute CRIs: an empty path or query is `[]`
+    ['https://h', '[-4, ["h"]]'],
+    ['https://h/', '[-4, ["h"], [""]]'],
+    ['https://h?', '[-4, ["h"], [], [""]]'],
+    ['https://h?p', '[-4, ["h"], [], ["p"]]'],
+    ['https://h#', '[-4, ["h"], [], [], ""]'],
+    ['https://h#x', '[-4, ["h"], [], [], "x"]'],
+    ['https://h/#x', '[-4, ["h"], [""], [], "x"]'],
+    ['https://h/?#x', '[-4, ["h"], [""], [""], "x"]'],
+    ['https://h/a?p#x', '[-4, ["h"], ["a"], ["p"], "x"]'],
+    ['file:///a', '["file", [], ["a"]]'],
+    // Without an authority; `true` requires a path (§2.3)
+    ['foo:a#x', '["foo", true, ["a"], [], "x"]'],
+    ['foo:/a#x', '["foo", null, ["a"], [], "x"]'],
+    ['foo:', '["foo"]'],
+    ['foo:?p', '["foo", null, [], ["p"]]'],
+    ['foo:#x', '["foo", null, [], [], "x"]'],
+  ])('%j is %s', (uri, array) => {
+    const expected = CBOR.fromCDN(array).toCBOR();
+    expect(CBOR.fromCDN(`cri'${uri}'`).toCBOR()).toEqual(expected);
+    expect(CBOR.fromCBOR(CBOR.fromCDN(`99(${array})`).toCBOR()).toCDN()).toBe(
+      `CRI'${uri.replace('%2f', '%2F')}'`
+    );
+  });
+
+  type Sections = {
+    scheme: unknown;
+    authority: unknown;
+    discard: number | true;
+    path: unknown[] | null;
+    query: unknown[] | null;
+    fragment: unknown;
+  };
+
+  /** §5.2: what is not there is `null`. */
+  function sections(uri: string): Sections {
+    const items = CBOR.fromCDN(`cri'${uri}'`).toJS() as any[];
+    const [first = 0] = items;
+    const isDiscard = first === true || (first !== null && first >= 0);
+    const rest = items.slice(isDiscard ? 1 : 2);
+    expect(rest.length).toBeLessThanOrEqual(3);
+    for (const list of rest.slice(0, 2))
+      expect(list === null || Array.isArray(list)).toBe(true);
+    return {
+      scheme: isDiscard ? null : first,
+      authority: isDiscard ? null : (items[1] ?? null),
+      discard: isDiscard ? first : true,
+      path: rest[0] ?? null,
+      query: rest[1] ?? null,
+      fragment: rest[2] ?? null,
+    };
+  }
+
+  /** §5.3 */
+  function resolve(reference: string, base: string): Sections {
+    const buffer = sections(base);
+    buffer.path ??= [];
+    buffer.query ??= [];
+    const ref = sections(reference);
+    if (ref.discard === true) buffer.path = [];
+    else if (ref.discard > 0) buffer.path = buffer.path.slice(0, -ref.discard);
+    if (ref.discard !== 0 || ref.path !== null) {
+      buffer.query = [];
+      buffer.fragment = null;
+    }
+    if (ref.path !== null) buffer.path = [...buffer.path, ...ref.path];
+    if (ref.query !== null) {
+      buffer.query = ref.query;
+      buffer.fragment = null;
+    }
+    buffer.scheme = ref.scheme ?? buffer.scheme;
+    buffer.authority = ref.authority ?? buffer.authority;
+    buffer.fragment = ref.fragment ?? buffer.fragment;
+    return buffer;
+  }
+
+  // RFC 3986 §5.4, except for those with dot segments in the middle
+  test.each([
+    ['g', 'http://a/b/c/g'],
+    ['./g', 'http://a/b/c/g'],
+    ['g/', 'http://a/b/c/g/'],
+    ['/g', 'http://a/g'],
+    ['//g', 'http://g'],
+    ['?y', 'http://a/b/c/d;p?y'],
+    ['g?y', 'http://a/b/c/g?y'],
+    ['#s', 'http://a/b/c/d;p?q#s'],
+    ['g#s', 'http://a/b/c/g#s'],
+    ['g?y#s', 'http://a/b/c/g?y#s'],
+    [';x', 'http://a/b/c/;x'],
+    ['g;x?y#s', 'http://a/b/c/g;x?y#s'],
+    ['', 'http://a/b/c/d;p?q'],
+    ['.', 'http://a/b/c/'],
+    ['./', 'http://a/b/c/'],
+    ['..', 'http://a/b/'],
+    ['../', 'http://a/b/'],
+    ['../g', 'http://a/b/g'],
+    ['../..', 'http://a/'],
+    ['../../', 'http://a/'],
+    ['../../g', 'http://a/g'],
+    ['../../../g', 'http://a/g'],
+    ['g?y/./x', 'http://a/b/c/g?y/./x'],
+    ['g#s/../x', 'http://a/b/c/g#s/../x'],
+  ])('%j resolves to %s', (reference, target) => {
+    const expected = sections(target);
+    expect(resolve(reference, 'http://a/b/c/d;p?q')).toEqual({
+      ...expected,
+      path: expected.path ?? [],
+      query: expected.query ?? [],
+    });
   });
 });
 
@@ -901,12 +1126,12 @@ describe('cri — percent-encoded bytes that are not UTF-8', () => {
     ['%FF', "[1,[[h'ff']]]"],
     ['../%FF', "[2,[[h'ff']]]"],
     ['urn:%FF', "[-5,true,[[h'ff']]]"],
-    ['//a%FF', `[false,[["a",h'ff']]]`],
-    ['//A%FFB.%43%FF', `[false,[["a",h'ff',"b"],["c",h'ff']]]`, '//a%FFb.c%FF'],
-    ['//%FF:80', "[false,[[h'ff'],80]]"],
-    ['//%FF@a', `[false,[false,[h'ff'],"a"]]`],
+    ['//a%FF', `[null,[["a",h'ff']]]`],
+    ['//A%FFB.%43%FF', `[null,[["a",h'ff',"b"],["c",h'ff']]]`, '//a%FFb.c%FF'],
+    ['//%FF:80', "[null,[[h'ff'],80]]"],
+    ['//%FF@a', `[null,[false,[h'ff'],"a"]]`],
     ['/?%FF&a%26%FF', `[true,[""],[[h'ff'],["a&",h'ff']]]`],
-    ['/#%FF', `[true,[""],[h'ff']]`],
+    ['/#%FF', `[true,[""],null,[h'ff']]`],
     ['/?q#a%FF', `[true,[""],["q"],["a",h'ff']]`],
   ])('%s', (uri, array, normalized = uri) => {
     expect(items(uri)).toBe(array);
@@ -937,21 +1162,21 @@ describe('cri — percent-encoded bytes that are not UTF-8', () => {
     ],
     [
       '/#%FF%26%2F',
-      `[true,[""],[h'ff262f']]`,
+      `[true,[""],null,[h'ff262f']]`,
       '/#%FF&/',
-      `[true,[""],[h'ff',"&/"]]`,
+      `[true,[""],null,[h'ff',"&/"]]`,
     ],
     [
       '//%FF%2C.b',
-      `[false,[[h'ff2c'],"b"]]`,
+      `[null,[[h'ff2c'],"b"]]`,
       '//%FF,.b',
-      `[false,[[h'ff',","],"b"]]`,
+      `[null,[[h'ff',","],"b"]]`,
     ],
     [
       '//%FF%3A@b',
-      `[false,[false,[h'ff3a'],"b"]]`,
+      `[null,[false,[h'ff3a'],"b"]]`,
       '//%FF:@b',
-      `[false,[false,[h'ff',":"],"b"]]`,
+      `[null,[false,[h'ff',":"],"b"]]`,
     ],
   ])('%s and %s, %s and %s', (escaped, escapedItems, plain, plainItems) => {
     for (const [uri, array] of [
@@ -968,8 +1193,8 @@ describe('cri — percent-encoded bytes that are not UTF-8', () => {
   test('an escape that text needs anyway is text', () => {
     expect(items('/%2F%3F%23%5B%20%25%FF')).toBe(`[true,[["/?#[ %",h'ff']]]`);
     expect(items('/?%26%23%FF')).toBe(`[true,[""],[["&#",h'ff']]]`);
-    expect(items('//%3A%40%2F%2E%FF')).toBe(`[false,[[":@/.",h'ff']]]`);
-    expect(items('//%40%2F%FF@h')).toBe(`[false,[false,["@/",h'ff'],"h"]]`);
+    expect(items('//%3A%40%2F%2E%FF')).toBe(`[null,[[":@/.",h'ff']]]`);
+    expect(items('//%40%2F%FF@h')).toBe(`[null,[false,["@/",h'ff'],"h"]]`);
   });
 
   test('only in a component with such bytes', () => {
