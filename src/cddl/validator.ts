@@ -32,7 +32,13 @@ import { CborTag } from '../ast/CborTag';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { autoSelectFloatPrecision } from '../cbor/encode';
-import { textValue, byteValue, bytesEqual, intValueOf } from './equal';
+import {
+  textValue,
+  byteValue,
+  bytesEqual,
+  intValueOf,
+  describeInt,
+} from './equal';
 import type {
   CddlValidationError,
   CddlValidationWarning,
@@ -139,7 +145,12 @@ type Env = Map<string, { type1: CddlType1; env: Env }> | undefined;
 
 class LimitExceeded extends Error {}
 
-type Failure = CddlValidationError & { depth: number; startKey: number };
+type Failure = Omit<CddlValidationError, 'message'> & {
+  /** A function if it takes long to make: only one failure is reported. */
+  message: string | (() => string);
+  depth: number;
+  startKey: number;
+};
 
 class Ctx {
   steps = 0;
@@ -181,6 +192,7 @@ class Ctx {
   /** What nested keys and values came to (see `matchOnce()`). */
   readonly nested = new WeakMap<CborItem, NestedMatch[]>();
   readonly typeIds = new TypeIds();
+  private readonly alternatives = new Map<CddlType, readonly CddlType1[]>();
   /** Expansions of the entries outside generic rules (see `expandEntry()`). */
   readonly expanded = new Map<CddlGroupEntry, SeqMatcher>();
   /** The same for generic rules, by the parameter bindings they are in. */
@@ -263,6 +275,26 @@ class Ctx {
       );
   }
 
+  /**
+   * The alternatives of `type`, with those in parentheses in place of these:
+   * `a / (b / (c))` is `a / b / c`. Parentheses don't count for `maxDepth`, so
+   * matching what is in them mustn't take nested calls.
+   */
+  alternativesOf(type: CddlType): readonly CddlType1[] {
+    const known = this.alternatives.get(type);
+    if (known) return known;
+    const flat: CddlType1[] = [];
+    const left = [...type.alternatives].reverse();
+    for (let t1 = left.pop(); t1; t1 = left.pop()) {
+      if (t1.op || t1.target.kind !== 'paren') flat.push(t1);
+      else
+        for (const inner of [...t1.target.type.alternatives].reverse())
+          left.push(inner);
+    }
+    this.alternatives.set(type, flat);
+    return flat;
+  }
+
   checkDepth(depth: number): void {
     if (depth > this.deepest) this.deepest = depth;
     if (depth > this.maxDepth)
@@ -292,7 +324,7 @@ class Ctx {
     path: readonly PathSeg[],
     item: CborItem | undefined,
     node: CddlNodeBase | undefined,
-    message: string
+    message: Failure['message']
   ): false {
     const suppressed = this.embeddedDepth > 0;
     const startKey = suppressed ? -1 : (item?.start ?? -1);
@@ -328,6 +360,14 @@ class Ctx {
       (startKey === this.best.startKey && depth >= this.best.depth)
     );
   }
+}
+
+function reportOf(failure: Failure): CddlValidationError {
+  const { depth: _d, startKey: _s, message, ...rest } = failure;
+  return {
+    message: typeof message === 'function' ? message() : message,
+    ...rest,
+  };
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -405,7 +445,7 @@ export function validateItem(
       ...(ctx.warnings.length ? { warnings: ctx.warnings } : {}),
     };
   const errors: CddlValidationError[] = ctx.best
-    ? [(({ depth: _d, startKey: _s, ...rest }) => rest)(ctx.best)]
+    ? [reportOf(ctx.best)]
     : [
         {
           message: `value does not match rule '${ruleName}'`,
@@ -1004,15 +1044,16 @@ function matchType(
   ctx: Ctx,
   depth: number
 ): boolean {
+  const alternatives = ctx.alternativesOf(type);
   const run = (): boolean => {
     const mark = ctx.trail?.length ?? 0;
-    for (const alt of type.alternatives) {
+    for (const alt of alternatives) {
       if (matchType1(item, alt, env, path, ctx, depth)) return true;
       if (ctx.trail) ctx.trail.length = mark;
     }
     return false;
   };
-  return type.alternatives.length > 1 ? ctx.strictFirst(run) : run();
+  return alternatives.length > 1 ? ctx.strictFirst(run) : run();
 }
 
 function matchType1(
@@ -1042,10 +1083,16 @@ function matchType1Inner(
   // Unwrapped here (before control handlers see the item) and again in
   // matchType2, which is also entered directly from control plumbing.
   item = viewItem(item, ctx);
+  // A CDN elision stands for content that was deliberately left out, so it
+  // satisfies ranges and controls as well.
+  if (item instanceof CborEllipsis) return true;
   if (!t1.op || !t1.controller)
     return matchType2(item, t1.target, env, path, ctx, depth);
   if (t1.op.kind === 'range')
     return matchRange(item, t1, env, path, ctx, depth);
+  // A generic parameter doesn't count, but what it is bound to can have
+  // another operator on another parameter, and so on.
+  ctx.checkDepth(depth + 1);
   const handler = getControl(t1.op.name);
   const deps = makeControlDeps(env, ctx, depth);
   if (!handler) {
@@ -1053,7 +1100,7 @@ function matchType1Inner(
       `control operator .${t1.op.name} is not supported; matching the target only`,
       t1
     );
-    return matchType2(item, t1.target, env, path, ctx, depth);
+    return matchType2(item, t1.target, env, path, ctx, depth + 1);
   }
   return handler(deps, item, t1.target, t1.controller, path, t1);
 }
@@ -1114,6 +1161,8 @@ function matchType2(
       // lives in literals/ranges/comparisons via intValueOf instead.)
       if (!(item instanceof CborTag)) {
         if (ctx.infer && typeof t2.tag === 'bigint') {
+          // This doesn't go into the item, so there is no other end to it
+          ctx.checkDepth(depth + 1);
           const mark = ctx.trail?.length ?? 0;
           const layer = ctx.inferLayers.get(item) ?? 0;
           ctx.inferLayers.set(item, layer + 1);
@@ -1165,8 +1214,11 @@ function matchType2(
       // Unwrapping a tag rule exposes the tagged content's type
       // (RFC 8610 §3.7, e.g. `my-uri = ~uri` is a tstr).
       const inner = resolveUnwrapTagType(t2.ref, env, ctx, 0);
-      if (inner)
+      if (inner) {
+        // Like a reference, `~z` can lead back to itself: `z = #6.1(~z)`
+        ctx.checkDepth(depth + 1);
         return matchType(item, inner.type, inner.env, path, ctx, depth + 1);
+      }
       // Unwrapping an array/map splices a group into the enclosing
       // array/map; group matching resolves that before type matching, so
       // reaching this point means it was used where only a type can appear.
@@ -1748,7 +1800,12 @@ function matchRange(
     const min = BigInt(lo.value);
     const max = BigInt(hi.value);
     if (v >= min && (op.inclusive ? v <= max : v < max)) return true;
-    return ctx.fail(path, item, t1, `${v} is outside ${rangeText(t1)}`);
+    return ctx.fail(
+      path,
+      item,
+      t1,
+      `${describeInt(v)} is outside ${rangeText(t1)}`
+    );
   }
   if (lo.type === 'float' && hi.type === 'float') {
     if (!(item instanceof CborFloat))
@@ -2377,7 +2434,7 @@ function findPath(
           [...path, keySeg(key, left)],
           value,
           group,
-          `entry ${describeItem(key)} is not allowed by the group`
+          () => `entry ${describeItem(key)} is not allowed by the group`
         );
         break;
       }
@@ -2823,11 +2880,18 @@ function keySeg(key: CborItem, index: number): PathSeg {
 }
 
 function describeItem(item: CborItem): string {
+  item = unwrapAppSeq(item);
   const text = textValue(item);
   if (text !== undefined) return JSON.stringify(text);
-  if (item instanceof CborUint || item instanceof CborNint)
-    return item.value.toString();
-  return item.constructor.name.replace(/^Cbor/, '').toLowerCase();
+  const int = intValueOf(item);
+  if (int !== undefined) return describeInt(int);
+  // Not by the name of the class, which is a different one in a build
+  if (item instanceof CborArray) return 'array';
+  if (item instanceof CborMap) return 'map';
+  if (item instanceof CborFloat) return 'float';
+  if (item instanceof CborSimple) return item.toCDN();
+  if (item instanceof CborTag) return `tag ${item.tag}`;
+  return 'byte string';
 }
 
 // ─── Control operator plumbing ────────────────────────────────────────────────

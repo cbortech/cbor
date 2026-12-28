@@ -1,6 +1,7 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { CDDL } from './index';
 import { CBOR } from '../index';
+import { CborBigUint } from '../ast/CborBignum';
 
 /** Compile-and-validate helper for CDN-text instances. */
 const check = (cddl: string, instance: string): boolean =>
@@ -819,5 +820,183 @@ describe('validate: map entries are given back when a path fails', () => {
   ])('%s with %s', (type, cdn, valid) => {
     const schema = CDDL.compile(`a = ${type}`);
     expect(schema.validate(CBOR.fromCDN(cdn)).valid).toBe(valid);
+  });
+});
+
+describe('validate: `~` that leads back to itself', () => {
+  test.each([
+    ['z = #6.1(~z)', '1(1)'],
+    ['y = ~z\nz = #6.1(~z)', '1'],
+    ['y = x\nx = ~z / int\nz = #6.1(~z)', '1'],
+    ['y = ~z<int>\nz<T> = #6.1(~z<[T]>)', '1'],
+    ['y = [* ~z]\nz = #6.1(~z)', '[1]'],
+    ['y = {* ~z => int}\nz = #6.1(~z)', '{1: 1}'],
+    ['y = int .and ~z\nz = #6.1(~z)', '1'],
+    ['y = #6.<~z>(int)\nz = #6.1(~z)', '1(1)'],
+    ['y = ~z\nz = #6.1(((((((~z)))))))', '1'],
+    ['y = ~z\nz = #6.1((((((~z / int) / int) / int) / int) / int))', '"x"'],
+    ['y = ~z\nz = #6.1((tstr / (tstr / (tstr / (tstr / (~z))))))', '1'],
+    ['y = ~z<int>\nz<T> = #6.1(((((((~z<[T]>)))))))', '1'],
+  ])('%s', (cddl, instance) => {
+    const { valid, errors } = CDDL.compile(cddl).validate(instance);
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toContain('recursion depth 256 exceeded');
+  });
+
+  // The argument grows by 12 operators in every round
+  test.each([
+    ['(', ' .and 1)'],
+    ['(1 .and ', ')'],
+    ['(', ' .within 1)'],
+    ['(', ' .ne 5)'],
+    ['(', ' .default 5)'],
+    ['(', ' .unknown 5)'],
+    ['((', ' .and 1) / 2)'],
+  ])('with operators in a generic argument: %sT%s', (open, close) => {
+    const arg = open.repeat(12) + 'T' + close.repeat(12);
+    const schema = CDDL.compile(`y = ~z<0>\nz<T> = #6.1(T / ~z<${arg}>)`);
+    const { valid, errors } = schema.validate('1');
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toContain('recursion depth 256 exceeded');
+    // Tags are inferred here, which takes other paths
+    expect(() => CBOR.fromJS(1, { cddl: schema, implicitTags: true })).toThrow(
+      'recursion depth 256 exceeded'
+    );
+  });
+
+  test('with tags to infer in a generic argument', () => {
+    const arg = '#6.1('.repeat(40) + 'T' + ')'.repeat(40);
+    const schema = CDDL.compile(`y = z<0>\nz<T> = &(a: T, b: z<${arg}>)`);
+    expect(() => CBOR.fromJS(1, { cddl: schema, implicitTags: true })).toThrow(
+      'recursion depth 256 exceeded'
+    );
+  });
+
+  test('is fine if it goes into the item', () => {
+    const cddl = 't = ~u\nu = #6.1([* ~u])';
+    const nested = (n: number) => '['.repeat(n) + ']'.repeat(n);
+    expectValid(cddl, ['[]', '[[], [[]]]', nested(50)]);
+    expectInvalid(cddl, ['1', '[[1]]', '1([])']);
+  });
+});
+
+describe('validate: types in parentheses', () => {
+  const parens = (n: number, type: string, choice = '') =>
+    '('.repeat(n) + type + `${choice})`.repeat(n);
+
+  test.each([
+    ['plain', parens(200, 'a')],
+    ['with choices', parens(200, 'a', ' / int')],
+  ])('a cycle through many: %s', (_, type) => {
+    const { valid, errors } = CDDL.compile(
+      `t = a\na = tstr / ${type}`
+    ).validate('1.5');
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toContain('recursion depth 256 exceeded');
+  });
+
+  test('many around what is in nested data', () => {
+    const cddl = `t = [* ${parens(100, 't', ' / int')}]`;
+    const nested = (content: string) =>
+      '['.repeat(60) + content + ']'.repeat(60);
+    expectValid(cddl, [nested(''), nested('1')]);
+    expectInvalid(cddl, [nested('"x"')]);
+  });
+
+  test('match like the same without them', () => {
+    const cddl = 't = [* (1 / (tstr / (2..4)) / ((bstr .size 1)))]';
+    expectValid(cddl, ['[1, "x", 2, 4, h\'00\']']);
+    expectInvalid(cddl, ['[0]', '[5]', "[h'']", '[1.5]']);
+  });
+
+  test('an operator applies to all that is in them', () => {
+    const cddl = 't = [* (int / (tstr / bstr)) .size 1]';
+    expectValid(cddl, ['[1, "x", h\'00\']']);
+    expectInvalid(cddl, ['[256]', '["xy"]', "[h'0000']"]);
+  });
+
+  test('a choice without a tag to infer comes first, however nested', () => {
+    const schema = CDDL.compile('t = #6.1(int) / ((#6.2(int) / (int)))');
+    expect(CBOR.fromJS(1, { cddl: schema, implicitTags: true }).toCDN()).toBe(
+      '1'
+    );
+  });
+});
+
+describe('validate: an elision satisfies any type', () => {
+  test.each([
+    'int',
+    '1..3',
+    '(1..3)',
+    'tstr .size 3',
+    '(tstr .size 3)',
+    'bstr .cbor int',
+    'int .and uint',
+    '#6.1(1..3)',
+  ])('%s', (type) => {
+    expectValid(`t = [${type}]`, ['[...]']);
+    expectValid(`t = {1 => ${type}}`, ['{1: ...}']);
+    expectValid(`t = #6.2(${type})`, ['2(...)']);
+  });
+});
+
+describe('validate: map entries that are not allowed', () => {
+  test.each([
+    ['1', '1'],
+    ['-1', '-1'],
+    ['18446744073709551616', '18446744073709551616'],
+    ['"a"', '"a"'],
+    ["h'01'", 'byte string'],
+    ['1.5', 'float'],
+    ['true', 'true'],
+    ['simple(99)', 'simple(99)'],
+    ['[1]', 'array'],
+    ['{1: 2}', 'map'],
+    ['5(1)', 'tag 5'],
+    ["dt'1970-01-01T00:00:01Z'", '1'],
+    [`2(h'${'ff'.repeat(16)}')`, `${(1n << 128n) - 1n}`],
+    [`3(h'${'ff'.repeat(16)}')`, `${-(1n << 128n)}`],
+    [`2(h'01${'00'.repeat(16)}')`, 'tag 2'],
+    [`3(h'01${'00'.repeat(16)}')`, 'tag 3'],
+  ])('%s', (key, name) => {
+    const { errors } = CDDL.compile('t = {}').validate(`{${key}: 0}`);
+    expect(errors[0]!.message).toBe(
+      `entry ${name} is not allowed by the group`
+    );
+  });
+});
+
+describe('validate: big integers in messages', () => {
+  const big = `h'${'ff'.repeat(1000)}'`;
+  test.each([
+    ['1..3', 'tag 2 is outside 1..3', `2(${big})`],
+    ['1..3', 'tag 3 is outside 1..3', `3(${big})`],
+    ['1..3', '18446744073709551616 is outside 1..3', '18446744073709551616'],
+    ['any .lt 5', 'tag 2 does not satisfy .lt 5', `2(${big})`],
+    ['any .gt 5', 'tag 3 does not satisfy .gt 5', `3(${big})`],
+    ['any .lt 5', '7.5 does not satisfy .lt 5', '7.5'],
+  ])('%s: %s', (type, message, instance) => {
+    const { errors } = CDDL.compile(`t = ${type}`).validate(instance);
+    expect(errors[0]!.message).toBe(message);
+  });
+
+  test.each([
+    ['tag 2', `2(${big})`],
+    ['18446744073709551616', `2(h'${'00'.repeat(1000)}010000000000000000')`],
+  ])('an entry is described once, not on every path: %s', (name, key) => {
+    // 2 ** 8 paths, all of which leave the entry over
+    const groups = [...'abcdefgh'].map((c) => `(? ${c}: int // ? ${c}2: int)`);
+    const schema = CDDL.compile(`t = {${groups.join(', ')}}`);
+    const item = CBOR.fromCDN(`{${key}: 0}`);
+    const toInteger = vi.spyOn(CborBigUint.prototype, 'bigValue', 'get');
+    try {
+      const { errors } = schema.validate(item);
+      expect(errors[0]!.message).toBe(
+        `entry ${name} is not allowed by the group`
+      );
+      expect(toInteger.mock.calls.length).toBeLessThan(5);
+    } finally {
+      toInteger.mockRestore();
+    }
   });
 });

@@ -38,6 +38,19 @@ export function intValueOf(item: CborItem): bigint | undefined {
   return undefined;
 }
 
+const LONGEST_INT = 1n << 128n;
+
+/**
+ * An integer for a message: in decimal, or `tag 2`/`tag 3` for a bignum of
+ * more than 128 bits. The decimal digits of these help nobody, and it takes
+ * quadratic time to get them.
+ */
+export function describeInt(value: bigint): string {
+  if (value >= LONGEST_INT) return 'tag 2';
+  if (value < -LONGEST_INT) return 'tag 3';
+  return value.toString();
+}
+
 /** The text value of a (possibly indefinite-length) text string node. */
 export function textValue(item: CborItem): string | undefined {
   if (item instanceof CborTextString) return item.value;

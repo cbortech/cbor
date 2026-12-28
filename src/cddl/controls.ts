@@ -13,7 +13,7 @@ import { CborUint } from '../ast/CborUint';
 import { CborFloat } from '../ast/CborFloat';
 import { decodeCBOR } from '../cbor/decoder';
 import { utf8Strict } from '../utils/utf8';
-import { textValue, byteValue, intValueOf } from './equal';
+import { textValue, byteValue, intValueOf, describeInt } from './equal';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
 
 type Path = readonly (string | number)[];
@@ -287,7 +287,12 @@ const makeCompare =
       op === 'lt' ? d < 0 : op === 'le' ? d <= 0 : op === 'gt' ? d > 0 : d >= 0;
     return ok
       ? true
-      : deps.fail(path, item, node, `${v} does not satisfy .${op} ${bound}`);
+      : deps.fail(
+          path,
+          item,
+          node,
+          `${typeof v === 'bigint' ? describeInt(v) : v} does not satisfy .${op} ${bound}`
+        );
   };
 
 const eq: ControlHandler = (deps, item, target, controller, path, node) => {
