@@ -1643,12 +1643,7 @@ interface ByteLiteralComments {
   /** The content in `text`, between the delimiters. */
   from: number;
   to: number;
-  spans: {
-    marker: CommentMarker;
-    start: number;
-    end: number;
-    isClosed: boolean;
-  }[];
+  spans: { marker: CommentMarker; start: number; end: number }[];
 }
 
 /** Find the comments in a byte literal, as the tokenizer does. */
@@ -1676,7 +1671,7 @@ function _byteLiteralComments(
     const start = i;
     const end = commentEnd(content, start, marker, rules);
     i = end === -1 ? to : end;
-    spans.push({ marker, start, end: i, isClosed: end !== -1 });
+    spans.push({ marker, start, end: i });
   }
   return { text, isRaw, from, to, spans };
 }
@@ -1707,13 +1702,12 @@ export function commentsInElidedLiteral(raw: string): {
     }
   };
   let pos = from;
-  for (const span of spans) {
-    const { start, end } = span;
+  for (const { marker: sourceMarker, start, end } of spans) {
     countParts(pos, start);
     pos = end;
     const { marker, text: commentText } = _standaloneComment(
-      span.marker,
-      text.slice(start, end) + (span.isClosed ? '' : '*/'),
+      sourceMarker,
+      text.slice(start, end),
       isRaw
     );
     const isLine = marker === '#' || marker === '//';

@@ -2,6 +2,7 @@ import { describe, test, expect } from 'vitest';
 import { CBOR } from '../cbor';
 import { b32, h32 } from '../extensions/b32';
 import { bytesToHex } from '../utils/hex';
+import { CdnSyntaxError } from './errors';
 import type { ToCDNOptions } from '../types';
 
 // Whatever reads, leaves out or takes out the comments in a byte literal has to
@@ -61,8 +62,6 @@ describe('writing the comments in a literal outside of it', () => {
     ['h`01 # a\\⏎ ...02`', ["h'01',", '# a\\', '...,', "h'02'"]],
     ['h``01 ... # a ` b``', ["h'01',", '... # a ` b']],
     ['h`01 ... ... /a/ 02`', ["h'01',", '...,', '...,', "/a/ h'02'"]],
-    // Not closed, which is accepted in a raw literal
-    ['h`01 ... /* a`', ["h'01',", '... /* a*/']],
   ])('%s', (source, items) => {
     const text = PREFIX + source.replace(/ ?⏎/, '\n');
     const options = { preserveAll: true, indent: 2 };
@@ -87,6 +86,56 @@ test('a comment with an incomplete escape ends at the quote', () => {
   expect(() => CBOR.fromCDN("[h'01 /* a', 2]")).toThrow(
     'unterminated block comment'
   );
+});
+
+describe('a block comment that is not closed', () => {
+  test.each([
+    'h`01 /* a`',
+    'h`01 /*`',
+    'h`01 /*/`',
+    'h`01 /* a *`',
+    'h`01 /* a * /`',
+    'h``01 /* ` ``',
+    'h`/* a`',
+    'h`01 /* a */ /* b`',
+    'h`01 /* a\n02`',
+    'h`01 ... /* a`',
+    'h`01 /* ... 02`',
+    'h`01 / a`',
+    'h`01 /`',
+    "h'01 /* a'",
+    "h'01 / a'",
+  ])('%j is an error', (literal) => {
+    for (const strict of [true, false]) {
+      const read = () => CBOR.fromCDN(`[1, ${literal}, 2]`, { strict });
+      expect(read).toThrow(CdnSyntaxError);
+      expect(read).toThrow('unterminated block comment');
+    }
+  });
+
+  test('has the position of the raw literal', () => {
+    let error: unknown;
+    try {
+      CBOR.fromCDN('[1,\n  h`01 /* a`]');
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toMatchObject({ offset: 6, line: 2, column: 3 });
+  });
+
+  test.each([
+    ['h`01 /* a */`', '4101'],
+    ['h`01 /**/ 02`', '420102'],
+    ['h`01 /* / */ 02`', '420102'],
+    ['h`/* a */`', '40'],
+    ['h``01 /* ` */``', '4101'],
+    // A line comment, or no comment at all
+    ['h`01 # /* a`', '4101'],
+    ['h`01 // /* a`', '4101'],
+    ['b64`AQ== # /* a`', '4101'],
+  ])('%s is not one', (literal, expected) => {
+    expect(hex(literal)).toBe(expected);
+  });
 });
 
 test('many comments take time in proportion to their number', () => {
