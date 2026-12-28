@@ -1123,7 +1123,6 @@ describe('parseCDN — tags', () => {
       ['[1 /c/ (_ "a")]', '[1, (_ "a")]'],
       ['[1/c/(_ "a")]', '[1, (_ "a")]'],
       ['[1 # c\n(_ "a")]', '[1, (_ "a")]'],
-      ['[1 ( /c/ _ "a")]', '[1, (_ "a")]'],
       ['[-1 (_ "a")]', '[-1, (_ "a")]'],
       ['[1_1 (_ "a")]', '[1_1, (_ "a")]'],
       ['[0x10 (_ "a")]', '[16, (_ "a")]'],
@@ -1166,14 +1165,20 @@ describe('parseCDN — tags', () => {
         );
     });
 
-    test('other content after a space is still a tag', () => {
+    test('other content after a space is a tag with strict: false', () => {
+      const options = { strict: false, silent: true };
       for (const text of ['100 (2)', '100\n(2)', '100 /c/ (2)', '100 ( /c/ 2)'])
-        expect(parseCDN(text).toCDN()).toBe('100(2)');
-      expect(parseCDN('100 ((_ "a"))').toCDN()).toBe('100((_ "a"))');
+        expect(parseCDN(text, options).toCDN()).toBe('100(2)');
+      expect(parseCDN('100 ((_ "a"))', options).toCDN()).toBe('100((_ "a"))');
+      expect(parseCDN('[1 ( /c/ _ "a")]', options).toCDN()).toBe('[1,(_ "a")]');
     });
 
     test('comments around the paren are kept once', () => {
-      const n = parseCDN('[1 /c/ ( /d/ _ "a")]', { preserveComments: true });
+      const n = parseCDN('[1 /c/ ( /d/ _ "a")]', {
+        preserveComments: true,
+        strict: false,
+        silent: true,
+      });
       const output = n.toCDN({ indent: 2, preserveComments: true });
       expect(output.match(/\/c\//g)).toHaveLength(1);
       expect(output.match(/\/d\//g)).toHaveLength(1);
@@ -1182,6 +1187,244 @@ describe('parseCDN — tags', () => {
     test('an unterminated comment after the paren is reported', () => {
       expect(() => parseCDN('[1 ( /c')).toThrow(/comment/);
     });
+  });
+});
+
+// ─── Blank space around indicators and parentheses ───────────────────────────
+
+describe('parseCDN — blank space that the grammar does not allow', () => {
+  const cases: [text: string, offset: number, end: number, repaired: string][] =
+    [
+      // Before the `(` of a tag or simple()
+      ['100 (2)', 4, 5, '100(2)'],
+      ['100\n(2)', 4, 5, '100(2)'],
+      ['100/c/(2)', 6, 7, '100(2)'],
+      ['100_1 (2)', 6, 7, '100_1(2)'],
+      ['simple (1)', 7, 8, 'simple(1)'],
+      ['simple/c/(1)', 9, 10, 'simple(1)'],
+      // Before the indicator of a number or a string
+      ['1 _1', 2, 4, '1_1'],
+      ['1/c/_1', 4, 6, '1_1'],
+      ['-1 _1', 3, 5, '-1_1'],
+      ['0x10 _1', 5, 7, '16_1'],
+      ['1.5 _2', 4, 6, '1.5_2'],
+      ['+1.5/c/_2', 7, 9, '1.5_2'],
+      ['-1.5e1\n_3', 7, 9, '-15.0_3'],
+      ['0x1.8p0 _2', 8, 10, '1.5_2'],
+      ['NaN _2', 4, 6, 'NaN_2'],
+      ['-Infinity _3', 10, 12, '-Infinity_3'],
+      ['100 _1(2)', 4, 6, '100_1(2)'],
+      ['"a" _1', 4, 6, '"a"_1'],
+      ['"a" # c\n_1', 8, 10, '"a"_1'],
+      ["'a' _1", 4, 6, "'a'_1"],
+      ["h'01' _1", 6, 8, "h'01'_1"],
+      ["b64'AA' _1", 8, 10, "b64'AA'_1"],
+      ['`a` _1', 4, 6, '"a"_1'],
+      ['"a" + "b" _1', 10, 12, '"ab"_1'],
+      ['<<1>> _1', 6, 8, '<<1>>_1'],
+      ["ip'1.2.3.4' _1", 12, 14, "ip'1.2.3.4'_1"],
+      ['t1<<"a">> _1', 10, 12, 't1<<"a">>_1'],
+      // Between an opening bracket and an indicator
+      ['[ _ 1]', 2, 3, '[_ 1]'],
+      ['[/c/_ 1]', 4, 5, '[_ 1]'],
+      ['[ _1 1]', 2, 4, '[_1 1]'],
+      ['[ _]', 2, 3, '[_ ]'],
+      ['{ _ 1: 2}', 2, 3, '{_ 1:2}'],
+      ['{\n_1 1: 2}', 2, 4, '{_1 1:2}'],
+      ['( _ "a")', 2, 3, '(_ "a")'],
+      ['( /c/ _ "a")', 6, 7, '(_ "a")'],
+    ];
+  test.each(cases)('%j', (text, offset, endOffset, repaired) => {
+    const message = `whitespace and comments are not allowed before ${JSON.stringify(text.slice(offset, endOffset))}`;
+    expectViolation(text, { message, offset, endOffset }, repaired);
+  });
+
+  // `specms` in the grammar
+  test.each<[text: string, offset: number, end: number, repaired: string]>([
+    ['[_"a"]', 2, 5, '[_ "a"]'],
+    ['[_[1]]', 2, 3, '[_ [1]]'],
+    ['[_1"a"]', 3, 6, '[_1 "a"]'],
+    ['[_-1]', 2, 4, '[_ -1]'],
+    ['{_"a": 1}', 2, 5, '{_ "a":1}'],
+    ['{_1"a": 1}', 3, 6, '{_1 "a":1}'],
+    ['(_"a")', 2, 5, '(_ "a")'],
+  ])('missing after an indicator: %j', (text, offset, endOffset, repaired) => {
+    const message = `${JSON.stringify(text.slice(1, offset))} must be followed by whitespace or a comment`;
+    expectViolation(text, { message, offset, endOffset }, repaired);
+  });
+
+  function expectViolation(
+    text: string,
+    violation: { message: string; offset: number; endOffset: number },
+    repaired: string
+  ): void {
+    let error: unknown;
+    try {
+      parseCDN(text, { silent: true });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(CdnSyntaxError);
+    expect(error).toMatchObject({
+      offset: violation.offset,
+      endOffset: violation.endOffset,
+      message: expect.stringContaining(violation.message),
+    });
+
+    const warnings: ParseWarning[] = [];
+    const node = parseCDN(text, {
+      strict: false,
+      onWarning: (warning) => warnings.push(warning),
+    });
+    expect(warnings).toEqual([expect.objectContaining(violation)]);
+    expect(node.warnings).toEqual(warnings);
+    expect(node.toCDN()).toBe(repaired);
+    expect(parseCDN(repaired).toCBOR()).toEqual(node.toCBOR());
+  }
+
+  test.each(['[_', '[_1', '{_', '{_1', '(_', '[_}', '[_1,2]', '{_:1}', '[_+'])(
+    'whitespace is not what %j lacks',
+    (text) => {
+      const end = /_1?/.exec(text)!;
+      const offset = end.index + end[0].length;
+      for (const strict of [true, false]) {
+        const messages: string[] = [];
+        const onWarning = ({ message }: ParseWarning) => messages.push(message);
+        let error: unknown;
+        try {
+          parseCDN(text, { strict, onWarning });
+        } catch (e) {
+          error = e;
+        }
+        expect(error).toMatchObject({
+          offset,
+          message: expect.stringContaining('unexpected token'),
+        });
+        expect(messages).toEqual([]);
+      }
+    }
+  );
+
+  test('the indicator of a float is checked as without the space', () => {
+    for (const [spaced, joined] of [
+      ['1.1 _1', '1.1_1'],
+      ['1.5 _0', '1.5_0'],
+      ['1.5 _4', '1.5_4'],
+      ['1.5 _7', '1.5_7'],
+    ]) {
+      const read = (text: string) => {
+        const warnings: string[] = [];
+        const node = parseCDN(text, {
+          strict: false,
+          onWarning: ({ message }) => warnings.push(message),
+        });
+        return { cbor: node.toCBOR(), cdn: node.toCDN(), warnings };
+      };
+      const expected = read(joined);
+      expect(expected.warnings).toHaveLength(1);
+      expect(read(spaced)).toEqual({
+        ...expected,
+        warnings: [
+          expect.stringContaining('not allowed before'),
+          ...expected.warnings,
+        ],
+      });
+    }
+  });
+
+  test.each([
+    // An indicator that is wrong for the type is reported where it is
+    ['1.5\n_0', { line: 2, column: 1, offset: 4, endOffset: 6 }],
+    ['1.5\n_4', { line: 2, column: 1, offset: 4, endOffset: 6 }],
+    ['1.5\n_7', { line: 2, column: 1, offset: 4, endOffset: 6 }],
+    ['NaN /c/\n _i', { line: 2, column: 2, offset: 9, endOffset: 11 }],
+    ['1\n_7', { line: 2, column: 1, offset: 2, endOffset: 4 }],
+    ['1.5_7', { line: 1, column: 1, offset: 0, endOffset: 5 }],
+    // A value that doesn't fit is reported at the value
+    ['1.1\n_1', { line: 1, column: 1, offset: 0, endOffset: 3 }],
+    ['256\n_0', { line: 1, column: 1, offset: 0, endOffset: 3 }],
+  ])('the position of the warning about the indicator in %j', (text, at) => {
+    const warnings: ParseWarning[] = [];
+    parseCDN(text, { strict: false, onWarning: (w) => warnings.push(w) });
+    expect(warnings).toHaveLength(/\s/.test(text) ? 2 : 1);
+    expect(warnings.at(-1)).toMatchObject(at);
+  });
+
+  test('items after a float with a spaced indicator are kept', () => {
+    const options = { strict: false, silent: true };
+    expect(parseCDN('[1.5 _2, NaN _2 3]', options).toCDN()).toBe(
+      '[1.5_2,NaN_2,3]'
+    );
+    expect(
+      [...CBOR.fromCDNSeq('1.5 _2 42', options)].map((item) => item.toCDN())
+    ).toEqual(['1.5_2', '42']);
+  });
+
+  test('a wrong indicator of a float is reported before what follows', () => {
+    expect(() => parseCDN('[1.5_7 _x]', { silent: true })).toThrow(
+      'indefinite-length encoding (_7) is not valid'
+    );
+  });
+
+  test('a second indicator is not read', () => {
+    for (const text of ['[1.5_1 _2]', '[1_1 _2]'])
+      expect(() => parseCDN(text, { strict: false })).toThrow(
+        'unexpected token: "2"'
+      );
+  });
+
+  test('each violation is reported', () => {
+    const offsets: (number | undefined)[] = [];
+    parseCDN('[ _1"a" _1, 100 _1 (2)]', {
+      strict: false,
+      onWarning: ({ offset }) => offsets.push(offset),
+    });
+    expect(offsets).toEqual([2, 4, 8, 16, 19]);
+  });
+
+  test.each([
+    '100( 2 )',
+    '100(/c/ 2 /d/)',
+    'simple( 1 )',
+    '[_]',
+    '[_ ]',
+    '[_1]',
+    '[_/c/1]',
+    '[_#c\n1]',
+    '{_}',
+    '{_1}',
+    '{_/c/1: 2}',
+    '(_/c/"a")',
+    '[ 1 ]',
+    '[1_1 , 2]',
+    '"a"_1 /c/',
+  ])('%j is allowed', (text) => {
+    expect(() => parseCDN(text)).not.toThrow();
+  });
+
+  test('an item in a sequence', () => {
+    expect(() => [...CBOR.fromCDNSeq('1, 100 (2)', { silent: true })]).toThrow(
+      'not allowed before "("'
+    );
+    expect(() => [...CBOR.fromCDNSeq('1\n[ _ 2]', { silent: true })]).toThrow(
+      'not allowed before "_"'
+    );
+  });
+
+  test.each([
+    ['52(["x"])', '52_0([_i "x"_i])'],
+    ['52([[24]])', '52_0([_i [_i 24_0]])'],
+    ["52([h'01'])", "52_0([_i h'01'_i])"],
+    ["52(['ab'])", "52_0([_i 'ab'_i])"],
+    ["52([/c/h'01'])", "52_0([_i/c/h'01'_i])"],
+    ['52([])', '52_0([_i])'],
+  ])('an indicator added to the source of %j', (text, expected) => {
+    const output = CBOR.format(text, {
+      preserveAppPrefix: true,
+      encodingIndicators: 'always',
+    });
+    expect(output).toBe(expected);
+    expect(() => parseCDN(output)).not.toThrow();
   });
 });
 
