@@ -427,6 +427,10 @@ instead.
 Likewise, tag 52/54 content that `IP'...'` would not parse back to, such as
 prefix bytes that keep trailing zeros or host bits, stays `52(...)`/`54(...)`.
 A `cri`/`CRI` array that no URI converts back to stays an array or `99(...)`.
+Percent-encoded bytes in a URI that are not UTF-8 become byte strings in that
+array (`text-or-pet` in draft-ietf-core-href): `cri'/a%FF'` is
+`[true, [["a", h'ff']]]`. So do escaped delimiters next to them: `cri'/%FF%3B'`
+is `[true, [[h'ff3b']]]`, unlike `cri'/%FF;'`.
 A bignum is written as a decimal integer only in its shortest encoding;
 otherwise it stays `2(...)`/`3(...)`.
 

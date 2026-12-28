@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'vitest';
 import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
-import { CborCriExt, CborTaggedCriExt, TAG_CRI } from './cri';
+import { cri, CborCriExt, CborTaggedCriExt, TAG_CRI } from './cri';
 import { CborNint } from '../ast/CborNint';
 import { CborUint } from '../ast/CborUint';
 import { CborTextString } from '../ast/CborTextString';
@@ -741,6 +741,13 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     [`[-4,["a.b","com"]]`, "CRI'https://a%2Eb.com'"],
     [`[-4,["a:b","c@d/e"],["x"]]`, "CRI'https://a%3Ab.c%40d%2Fe/x'"],
     [`[-4,["a%41"]]`, "CRI'https://a%2541'"],
+    // Bytes that aren't UTF-8
+    [`[-4,["a"],[["b",h'ff',"c"],[h'c3']]]`, "CRI'https://a/b%FFc/%C3'"],
+    [`[-4,[false,[h'ff'],["a",h'80'],"b",80]]`, "CRI'https://%FF@a%80.b:80'"],
+    [`[-4,["a"],[""],[["=",h'ff'],"é"]]`, "CRI'https://a/?=%FF&%C3%A9'"],
+    [`[-4,["a"],[""],["q"],["f",h'ff']]`, "CRI'https://a/?q#f%FF'"],
+    [`[-4,["a"],[""],["f",h'ff']]`, "CRI'https://a/#f%FF'"],
+    [`[1,[["%FF",h'ff']]]`, "CRI'%25FF%FF'"],
     // discard
     [`[127,["a"]]`, `CRI'${'../'.repeat(126)}a'`],
   ])('%s → %s', (array, cdn) => {
@@ -780,6 +787,22 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     '[-4_1,["a"]]',
     '[-4,["a"],["x"_1]]',
     '[-4,["a",80_1]]',
+    // Text and bytes that are not as short as possible, or don't alternate
+    `[-4,["a"],[["b"]]]`,
+    `[-4,["a"],[[]]]`,
+    `[-4,["a"],[["b","c",h'ff']]]`,
+    `[-4,["a"],[["",h'ff']]]`,
+    `[-4,["a"],[["b",'']]]`,
+    `[-4,["a"],[[h'ff',h'fe']]]`,
+    `[-4,["a"],[[h'41ff']]]`,
+    `[-4,["a"],[[h'2fff']]]`,
+    `[-4,["a"],[['é']]]`,
+    `[-4,["a"],[[h'c3',h'a9']]]`,
+    `[-4,["a"],[["b",[h'ff']]]]`,
+    `[-4,["a"],[["b",h'ff'_1]]]`,
+    `[-4,["a"],[[_ "b",h'ff']]]`,
+    `[-4,[["A",h'ff']]]`,
+    `[-4,["a"],h'ff']`,
     // A few bytes that would become very long text
     '[128,["a"]]',
     '[18446744073709551615,["a"]]',
@@ -797,12 +820,23 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
       ];
     const texts = ['', 'a', "'", 'a b', '.', '..', 'A', 'é', ':', '@', '%41'];
     const text = () => JSON.stringify(pick([...texts, '1', '/', '&', '#?']));
+    const bytes = () =>
+      pick(["h'ff'", "h'c3'", "h'e282'", "h'41ff'", "h'3aff'", "h''"]);
+    const textOrBytes = () =>
+      pick([true, true, true, false])
+        ? text()
+        : `[${pick([[bytes()], [text(), bytes()], [bytes(), text(), bytes()]]).join(',')}]`;
     const list = () =>
-      `[${Array.from({ length: pick([0, 1, 1, 2, 4]) }, text).join(',')}]`;
+      `[${Array.from({ length: pick([0, 1, 1, 2, 4]) }, textOrBytes).join(',')}]`;
     const authority = () =>
       `[${[
-        ...pick([[], [], ['false', text()]]),
-        ...pick([[text()], [text(), text()], ["h'01020304'"], []]),
+        ...pick([[], [], ['false', textOrBytes()]]),
+        ...pick([
+          [textOrBytes()],
+          [text(), textOrBytes()],
+          ["h'01020304'"],
+          [],
+        ]),
         ...pick([[], [], ['80'], ['99999']]),
       ].join(',')}]`;
     const firsts = [
@@ -815,7 +849,7 @@ describe('cri — CBOR → CDN → CBOR keeps the content', () => {
     ];
     let literals = 0;
     for (let i = 0; i < 4000; i++) {
-      const rest = [list, list, text].slice(0, pick([0, 1, 2, 3]));
+      const rest = [list, list, textOrBytes].slice(0, pick([0, 1, 2, 3]));
       const items = [pick(firsts)(), ...rest.map((item) => item())];
       if (rewrite(`[${items.join(',')}]`).startsWith('CRI')) literals++;
     }
@@ -846,5 +880,167 @@ describe('cri — authority parsing', () => {
 
   test('userinfo ends at the last "@"', () => {
     expect(items('https://a@b@c')).toBe('[-4,[false,"a@b","c"]]');
+  });
+});
+
+describe('cri — percent-encoded bytes that are not UTF-8', () => {
+  const items = (uri: string) =>
+    CBOR.fromCDN(`cri'${uri}'`).toCDN({ appPrefix: false });
+
+  // draft-ietf-core-href-30 §7.2
+  test.each<[uri: string, array: string, normalized?: string]>([
+    ['/%FF', "[true,[[h'ff']]]"],
+    ['/a%ffb', `[true,[["a",h'ff',"b"]]]`, '/a%FFb'],
+    ['/%FF%FE', "[true,[[h'fffe']]]"],
+    ['/%C3%A9%FF', `[true,[["é",h'ff']]]`],
+    ['/é%FF', `[true,[["é",h'ff']]]`, '/%C3%A9%FF'],
+    ['/%F0%9F%98%80%FF%41', `[true,[["😀",h'ff',"A"]]]`, '/%F0%9F%98%80%FFA'],
+    ['/%2F%FF', `[true,[["/",h'ff']]]`],
+    ['/%25%FF', `[true,[["%",h'ff']]]`],
+    ['/a/%FF', `[true,["a",[h'ff']]]`],
+    ['%FF', "[1,[[h'ff']]]"],
+    ['../%FF', "[2,[[h'ff']]]"],
+    ['urn:%FF', "[-5,true,[[h'ff']]]"],
+    ['//a%FF', `[false,[["a",h'ff']]]`],
+    ['//A%FFB.%43%FF', `[false,[["a",h'ff',"b"],["c",h'ff']]]`, '//a%FFb.c%FF'],
+    ['//%FF:80', "[false,[[h'ff'],80]]"],
+    ['//%FF@a', `[false,[false,[h'ff'],"a"]]`],
+    ['/?%FF&a%26%FF', `[true,[""],[[h'ff'],["a&",h'ff']]]`],
+    ['/#%FF', `[true,[""],[h'ff']]`],
+    ['/?q#a%FF', `[true,[""],["q"],["a",h'ff']]`],
+  ])('%s', (uri, array, normalized = uri) => {
+    expect(items(uri)).toBe(array);
+    const formatted = CBOR.format(`cri'${uri}'`);
+    expect(formatted).toBe(`cri'${normalized}'`);
+    expect(CBOR.fromCDN(formatted).toCBOR()).toEqual(
+      CBOR.fromCDN(array).toCBOR()
+    );
+  });
+
+  // The escapes that a URI needs because the character is a delimiter
+  test.each([
+    ['/%FF%3B', "[true,[[h'ff3b']]]", '/%FF;', `[true,[[h'ff',";"]]]`],
+    ['/a%3a%FF', `[true,[["a",h'3aff']]]`, '/a:%FF', `[true,[["a:",h'ff']]]`],
+    ['/%40b%FF', `[true,[['@',"b",h'ff']]]`, '/@b%FF', `[true,[["@b",h'ff']]]`],
+    ['%FF%27', "[1,[[h'ff27']]]", "%FF\\'", `[1,[[h'ff',"'"]]]`],
+    [
+      '/?x%3Dy%FF',
+      `[true,[""],[["x",'=',"y",h'ff']]]`,
+      '/?x=y%FF',
+      `[true,[""],[["x=y",h'ff']]]`,
+    ],
+    [
+      '/?%2F%3F%FF',
+      `[true,[""],[[h'2f3fff']]]`,
+      '/?/?%FF',
+      `[true,[""],[["/?",h'ff']]]`,
+    ],
+    [
+      '/#%FF%26%2F',
+      `[true,[""],[h'ff262f']]`,
+      '/#%FF&/',
+      `[true,[""],[h'ff',"&/"]]`,
+    ],
+    [
+      '//%FF%2C.b',
+      `[false,[[h'ff2c'],"b"]]`,
+      '//%FF,.b',
+      `[false,[[h'ff',","],"b"]]`,
+    ],
+    [
+      '//%FF%3A@b',
+      `[false,[false,[h'ff3a'],"b"]]`,
+      '//%FF:@b',
+      `[false,[false,[h'ff',":"],"b"]]`,
+    ],
+  ])('%s and %s, %s and %s', (escaped, escapedItems, plain, plainItems) => {
+    for (const [uri, array] of [
+      [escaped, escapedItems],
+      [plain, plainItems],
+    ]) {
+      expect(items(uri)).toBe(array);
+      expect(CBOR.format(`cri'${uri}'`)).toBe(
+        `cri'${uri.replace('%3a', '%3A')}'`
+      );
+    }
+  });
+
+  test('an escape that text needs anyway is text', () => {
+    expect(items('/%2F%3F%23%5B%20%25%FF')).toBe(`[true,[["/?#[ %",h'ff']]]`);
+    expect(items('/?%26%23%FF')).toBe(`[true,[""],[["&#",h'ff']]]`);
+    expect(items('//%3A%40%2F%2E%FF')).toBe(`[false,[[":@/.",h'ff']]]`);
+    expect(items('//%40%2F%FF@h')).toBe(`[false,[false,["@/",h'ff'],"h"]]`);
+  });
+
+  test('only in a component with such bytes', () => {
+    expect(items('/a%3Bb/%3B%FF')).toBe(`[true,["a;b",[h'3bff']]]`);
+  });
+
+  test.each([
+    // Around each limit of what is UTF-8
+    ['%7E', '%80'],
+    ['%C2%80', '%C1%BF'],
+    ['%DF%BF', '%DF%C0'],
+    ['%E0%A0%80', '%E0%9F%BF'],
+    ['%ED%9F%BF', '%ED%A0%80'],
+    ['%EE%80%80', '%ED%BF%BF'],
+    ['%EF%BF%BF', '%EF%BF'],
+    ['%F0%90%80%80', '%F0%8F%BF%BF'],
+    ['%F3%BF%BF%BF', '%F3%BF%BF'],
+    ['%F4%8F%BF%BF', '%F4%90%80%80'],
+    ['%EF%BB%BF', '%F8%88%80%80%80'],
+  ])('%s is text, %s is not', (valid, invalid) => {
+    const text = decodeURIComponent(valid);
+    const hex = (pct: string) => pct.replaceAll('%', '').toLowerCase();
+    // `%FF` makes the decoder look at each character
+    expect(CBOR.fromCDN(`cri'/${valid}%FF'`).toCBOR()).toEqual(
+      CBOR.fromCDN(`[true, [[${JSON.stringify(text)}, h'ff']]]`).toCBOR()
+    );
+    expect(CBOR.fromCDN(`cri'/${invalid}'`).toCBOR()).toEqual(
+      CBOR.fromCDN(`[true, [[h'${hex(invalid)}']]]`).toCBOR()
+    );
+  });
+
+  test('%25FF is still text', () => {
+    expect(items('/%25FF')).toBe('[true,["%FF"]]');
+    expect(CBOR.format("cri'/%25FF'")).toBe("cri'/%25FF'");
+  });
+
+  test('is fast for long input', () => {
+    const uri = `/${'%FF%41%C3%A9'.repeat(20_000)}`;
+    expect(CBOR.format(`cri'${uri}'`)).toBe(
+      `cri'${uri.replaceAll('%41', 'A')}'`
+    );
+  });
+});
+
+describe('cri — "%" without two hex digits', () => {
+  test.each([
+    ['/%zz', '%zz', '["%zz"]'],
+    ['/%', '%', '["%"]'],
+    ['/%4', '%4', '["%4"]'],
+    ['/%/a', '%', '["%","a"]'],
+    ['/a%4g', '%4g', '["a%4g"]'],
+    ['/%FF%z', '%z', `[[h'ff',"%z"]]`],
+    ['/%41%25%', '%', '["A%%"]'],
+    ['/%3B%', '%', '[";%"]'],
+  ])('%s', (uri, shown, path) => {
+    for (const text of [`cri'${uri}'`, `cri<<"${uri}">>`]) {
+      const message = `cri: "%" must be followed by two hex digits: "${shown}"`;
+      expect(() => CBOR.fromCDN(text, { silent: true })).toThrow(message);
+      const warnings: string[] = [];
+      const node = CBOR.fromCDN(text, {
+        strict: false,
+        onWarning: (warning) => warnings.push(warning.message),
+      });
+      expect(warnings).toEqual([message]);
+      expect(node.toCDN({ appPrefix: false })).toBe(`[true,${path}]`);
+      // What is written is a URI
+      expect(CBOR.fromCDN(node.toCDN()).toCBOR()).toEqual(node.toCBOR());
+    }
+  });
+
+  test('without an error callback', () => {
+    expect(() => cri.parseAppString!('cri', '/%zz')).toThrow(SyntaxError);
   });
 });
