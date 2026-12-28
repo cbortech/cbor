@@ -529,7 +529,7 @@ export class Tokenizer {
   }
 
   /**
-   * Skip a comment in a raw byte string (h``, b64``).
+   * Skip a comment in a raw byte string (h``).
    * Called with `i` pointing at the comment-start character.
    * Returns the index after the comment, or -1 if no comment was found.
    *
@@ -546,14 +546,13 @@ export class Tokenizer {
     const marker = commentMarkerAt(raw, i);
     if (marker === undefined) return -1;
     const end = commentEnd(raw, i, marker);
-    if (end !== -1) return end;
-    if (marker === '/')
+    if (end === -1)
       this._fail(
         `unterminated block comment in ${context}`,
         tokenLine,
         tokenCol
       );
-    return raw.length;
+    return end;
   }
 
   /** Skip the rest of a CDN block comment after `/`, up to a closing `/`. */
