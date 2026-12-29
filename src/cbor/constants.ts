@@ -18,3 +18,8 @@ export const AI_8BYTE = 27; // argument in next 8 bytes
 export const AI_INDEFINITE = 31; // indefinite-length / break code
 
 export const BREAK_CODE = 0xff; // 0xff = MT7 ai=31
+
+// ─── Tag numbers ──────────────────────────────────────────────────────────────
+
+/** Elision, `...` (§5.2 of draft-ietf-cbor-edn-literals-27). */
+export const CPA888_TAG = 888n;

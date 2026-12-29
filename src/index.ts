@@ -81,7 +81,7 @@ export {
 
 // The default set of bundled app-extensions, for use with
 // the `builtinExtensions` option (e.g. to build a filtered subset).
-export { BUILTIN_EXTENSIONS } from './extensions/builtins';
+export { BUILTIN_EXTENSIONS } from './extensions/default-set';
 
 // Main CBOR class
 export { CBOR } from './cbor';

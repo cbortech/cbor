@@ -307,8 +307,7 @@ const SMALL_BIGINTS: readonly bigint[] = Array.from({ length: 24 }, (_, i) =>
 /**
  * Default resolved builtins (no `builtinExtensions` override) filtered to
  * those with a parseTag hook, cached after first use. Lazy (not module-level)
- * because cbordata.ts imports decoder.ts, forming a cycle that leaves the
- * builtins module's exports undefined at module init time.
+ * because the extensions may not be loaded yet (see `builtins.ts`).
  */
 let _defaultTagExts: readonly CborExtension[] | undefined;
 function getBuiltinTagExts(

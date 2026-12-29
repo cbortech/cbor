@@ -7,17 +7,18 @@
  * notation instead of `888(null)` / `888([...])`.
  *
  * Ellipsis is core EDN syntax (the CDN parser handles `...` directly, not
- * via an app-string extension), so this lives in CORE_EXTENSIONS and is not
+ * via an app-string extension), so this is a core extension (`builtins.ts`) and is not
  * affected by the `builtinExtensions` option.
  */
 
 import type { CborExtension } from './types';
 import type { CborItem } from '../ast/CborItem';
-import { CborEllipsis, CPA888_TAG } from '../ast/CborEllipsis';
+import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborArray } from '../ast/CborArray';
 import { CborSimple } from '../ast/CborSimple';
 import { CborTextString } from '../ast/CborTextString';
 import { CborByteString } from '../ast/CborByteString';
+import { CPA888_TAG } from '../cbor/constants';
 
 /** Subtree elision marker: 888(null), already reconstructed bottom-up. */
 function isSubtreeEllipsis(item: CborItem): boolean {

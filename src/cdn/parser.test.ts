@@ -29,7 +29,7 @@ import {
 import { ip } from '../extensions/ip';
 import { cri } from '../extensions/cri';
 import { same } from '../extensions/same';
-import { BUILTIN_EXTENSIONS } from '../extensions/builtins';
+import { BUILTIN_EXTENSIONS } from '../extensions/default-set';
 
 /** Convert Uint8Array to lowercase hex string. */
 function toHex(bytes: Uint8Array): string {

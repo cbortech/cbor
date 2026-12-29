@@ -1,7 +1,8 @@
 import { describe, test, expect } from 'vitest';
 import { CBOR } from '../cbor';
 import { decodeCBOR } from '../cbor/decoder';
-import { CborEllipsis, CPA888_TAG } from './CborEllipsis';
+import { CborEllipsis } from './CborEllipsis';
+import { CPA888_TAG } from '../cbor/constants';
 import { CborByteString } from './CborByteString';
 import { CborTextString } from './CborTextString';
 import { CborArray } from './CborArray';

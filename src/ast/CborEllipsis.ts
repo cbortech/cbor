@@ -43,8 +43,7 @@ import {
   type ByteCommentSyntax,
   type RenderedCdn,
 } from '../cdn/serialize-utils';
-
-export const CPA888_TAG = 888n;
+import { CPA888_TAG } from '../cbor/constants';
 
 /**
  * Comments between two top-level `items` entries (a real `+` the parser
