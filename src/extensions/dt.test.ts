@@ -4,6 +4,7 @@ import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborFloat } from '../ast/CborFloat';
 import { CborTag } from '../ast/CborTag';
+import type { CborItem } from '../ast/CborItem';
 import {
   CborEpochDtExtUint,
   CborEpochDtExtNint,
@@ -120,6 +121,27 @@ describe('dt — toCDN', () => {
   test("appPrefix:false — DT'…' falls back to integer tag notation", () => {
     const n = CBOR.fromCDN("DT'1969-07-21T02:56:16Z'");
     expect(n.toCDN({ appPrefix: false })).toBe('1(-14159024)');
+  });
+});
+
+describe('dt — encodingIndicators: always', () => {
+  // The width of a negative integer is that of its argument, -1 - value
+  test.each([
+    [23, 'i'],
+    [24, '0'],
+    [255, '0'],
+    [256, '1'],
+    [-24, 'i'],
+    [-25, '0'],
+    [-256, '0'],
+    [-257, '1'],
+    [-65536, '1'],
+    [-65537, '2'],
+  ])('epoch %i is written with _%s', (seconds, width) => {
+    const source = `dt'${epochToRfc3339(seconds)}'`;
+    const cdn = CBOR.fromCDN(source).toCDN({ encodingIndicators: 'always' });
+    expect(cdn).toBe(`${source}_${width}`);
+    expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(CBOR.fromCDN(source).toCBOR());
   });
 });
 
@@ -1132,5 +1154,53 @@ describe('dt_as_Date — Date round trip', () => {
 
   test('an invalid Date is rejected', () => {
     expect(() => CBOR.fromJS(new Date(NaN), options)).toThrow(RangeError);
+  });
+});
+
+describe('dt — appPrefix: false with options from a class', () => {
+  // What a class instance inherits is lost in a copy with `{ ...options }`
+  class Options {
+    appPrefix = false;
+  }
+
+  test.each(['1(/* c */ 2)', "DT<</* c */ '1970-01-01T00:00:02Z'>>"])(
+    'getter of indent: %s',
+    (cdn) => {
+      class Indented extends Options {
+        preserveComments = true;
+        get indent() {
+          return 2;
+        }
+      }
+      const node = CBOR.fromCDN(cdn, { preserveComments: true });
+      const expected = node.toCDN({
+        appPrefix: false,
+        preserveComments: true,
+        indent: 2,
+      });
+      expect(expected).toContain('/* c */');
+      expect(node.toCDN(new Indented())).toBe(expected);
+    }
+  );
+
+  test('getter of encodingIndicators', () => {
+    class NoIndicators extends Options {
+      get encodingIndicators() {
+        return 'never' as const;
+      }
+    }
+    expect(CBOR.fromCDN('1_3(2_1)').toCDN(new NoIndicators())).toBe('1(2)');
+  });
+
+  test('itemOptions method', () => {
+    class Hexadecimal extends Options {
+      // Only for the content: what the tag gets is an own property afterwards
+      itemOptions(node: CborItem) {
+        return node instanceof CborTag
+          ? undefined
+          : { intFormat: 'hex' as const };
+      }
+    }
+    expect(CBOR.fromCDN('1(42)').toCDN(new Hexadecimal())).toBe('1(0x2a)');
   });
 });

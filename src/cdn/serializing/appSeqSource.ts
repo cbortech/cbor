@@ -336,3 +336,60 @@ export function adjustAppSeqIndicator(
   text = rewriteAppSeqComments(text, options, comments, removedInnerAt);
   return text.replace(/_[0-3i]$/, '') + newSuffix;
 }
+
+/**
+ * Write the node of an extension in its own notation: with the preserved
+ * source as far as the options ask for that, or else as `literal()`, e.g.
+ * `dt'…'`. Returns `undefined` when the caller has to write it in the generic
+ * notation of its type.
+ *
+ * @param tagSource - `ednSource` of a tag node, which tells that the source
+ *   was `N(...)`. Not to be passed for others: theirs is a number's spelling.
+ * @param indicator - The encoding indicator to put behind the notation.
+ * @param literal - The notation without the indicator; `undefined` if the
+ *   node has a content that it can't stand for.
+ */
+export function renderAppLiteral(
+  node: CborItem,
+  options: ToCDNOptions | undefined,
+  tagSource: string | undefined,
+  indicator: () => string,
+  literal: () => string | undefined
+): string | undefined {
+  if (options?.appPrefix === false) return undefined;
+  const source = node.appSeqSource;
+  switch (
+    decideTaggedAppSeqRendering(
+      options,
+      source,
+      tagSource,
+      node.appSeqSourceFeatures,
+      node.appSeqEncodingEditsComplete,
+      node
+    )
+  ) {
+    case 'structural':
+      return undefined;
+    case 'verbatim':
+      return source!;
+    case 'source':
+      return adjustRawAppSeqSource(
+        source!,
+        options,
+        node.appSeqComments,
+        node.appSeqEncodingEdits
+      );
+    case 'adjusted':
+      return adjustAppSeqIndicator(
+        source!,
+        indicator(),
+        options,
+        node.appSeqInnerEnd,
+        node.appSeqComments
+      );
+    case 'normal': {
+      const text = literal();
+      return text === undefined ? undefined : text + indicator();
+    }
+  }
+}

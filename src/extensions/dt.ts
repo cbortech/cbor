@@ -23,11 +23,7 @@ import { CborFloat } from '../ast/CborFloat';
 import { CborTag } from '../ast/CborTag';
 import type { EncodingWidth } from '../cbor/encode';
 import { autoSelectFloatPrecision } from '../cbor/encode';
-import {
-  decideTaggedAppSeqRendering,
-  adjustRawAppSeqSource,
-  adjustAppSeqIndicator,
-} from '../cdn/serializing/appSeqSource';
+import { renderAppLiteral } from '../cdn/serializing/appSeqSource';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
@@ -150,6 +146,23 @@ function epochNode(seconds: number, float: boolean): CborEpochDtExt {
     : new CborEpochDtExtNint(BigInt(seconds));
 }
 
+/** `item` as an epoch node with the same value and encoding, if it is a number. */
+function epochFromNumber(item: CborItem): CborEpochDtExt | undefined {
+  let epoch: CborEpochDtExt;
+  if (item instanceof CborUint)
+    epoch = new CborEpochDtExtUint(item.value, item);
+  else if (item instanceof CborNint)
+    epoch = new CborEpochDtExtNint(item.value, item);
+  // Stays a float, also if the value is a whole number: float64(1.0) must not
+  // silently become uint(1)
+  else if (item instanceof CborFloat)
+    epoch = new CborEpochDtExtFloat(item.value, item);
+  else return undefined;
+  epoch.start = item.start;
+  epoch.end = item.end;
+  return epoch;
+}
+
 /** The node for a JavaScript time value: an integer for whole seconds. */
 function epochNodeFromMs(ms: number): CborEpochDtExt {
   return epochNode(ms / 1000, ms % 1000 !== 0);
@@ -201,48 +214,34 @@ export const TAG_EPOCH = 1n;
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
 
+/** `dt'…'` or `DT'…'`, or `undefined` when no date-time stands for `epoch`. */
+function dtLiteral(prefix: string, epoch: CborEpochDtExt): string | undefined {
+  const text = epochToRfc3339(Number(epoch.value), epoch instanceof CborFloat);
+  return text === undefined ? undefined : `${prefix}'${text}'`;
+}
+
 /**
  * Unsigned epoch timestamp whose toCDN() emits dt'…' notation.
  * The RFC 3339 string is re-derived from the numeric value on each call.
  */
 export class CborEpochDtExtUint extends CborUint {
-  constructor(
-    value: number | bigint,
-    options?: { encodingWidth?: EncodingWidth; ednSource?: string }
-  ) {
-    super(value, options);
-  }
-
   override _toCDN(
     options: ToCDNOptions | undefined,
-    _depth: number,
+    depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false)
-      return super._toCDN(options, _depth, path);
-    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(this.value)
-    );
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures,
-      undefined,
-      this
-    );
-    if (decision === 'structural') return super._toCDN(options, _depth, path);
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    const text = epochToRfc3339(Number(this.value));
-    if (text === undefined) return super._toCDN(options, _depth, path);
-    return `${PREFIX_DT}'${text}'${eiSuffix}`;
+        undefined,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(this.value)
+          ),
+        () => dtLiteral(PREFIX_DT, this)
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
@@ -251,43 +250,23 @@ export class CborEpochDtExtUint extends CborUint {
  * The RFC 3339 string is re-derived from the numeric value on each call.
  */
 export class CborEpochDtExtNint extends CborNint {
-  constructor(
-    value: number | bigint,
-    options?: { encodingWidth?: EncodingWidth; ednSource?: string }
-  ) {
-    super(value, options);
-  }
-
   override _toCDN(
     options: ToCDNOptions | undefined,
-    _depth: number,
+    depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false)
-      return super._toCDN(options, _depth, path);
-    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(this.argument)
-    );
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures,
-      undefined,
-      this
-    );
-    if (decision === 'structural') return super._toCDN(options, _depth, path);
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    const text = epochToRfc3339(Number(this.value));
-    if (text === undefined) return super._toCDN(options, _depth, path);
-    return `${PREFIX_DT}'${text}'${eiSuffix}`;
+        undefined,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(this.argument)
+          ),
+        () => dtLiteral(PREFIX_DT, this)
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
@@ -296,51 +275,26 @@ export class CborEpochDtExtNint extends CborNint {
  * The RFC 3339 string is re-derived from the numeric value on each call.
  */
 export class CborEpochDtExtFloat extends CborFloat {
-  constructor(
-    value: number,
-    options?: {
-      precision?: 'half' | 'single' | 'double';
-      literalSource?: string;
-      rawBits?: Uint8Array;
-    }
-  ) {
-    super(value, options);
-  }
-
   override _toCDN(
     options: ToCDNOptions | undefined,
-    _depth: number,
+    depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false)
-      return super._toCDN(options, _depth, path);
-    const autoSelected = autoSelectFloatPrecision(this.value);
-    const eiSuffix = floatSuffix(
-      this.value,
-      this.precision,
-      autoSelected,
-      options?.encodingIndicators ?? 'auto'
-    );
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures,
-      undefined,
-      this
-    );
-    if (decision === 'structural') return super._toCDN(options, _depth, path);
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    const text = epochToRfc3339(this.value, true);
-    if (text === undefined) return super._toCDN(options, _depth, path);
-    return `${PREFIX_DT}'${text}'${eiSuffix}`;
+        undefined,
+        () =>
+          floatSuffix(
+            this.value,
+            this.precision,
+            autoSelectFloatPrecision(this.value),
+            options?.encodingIndicators ?? 'auto'
+          ),
+        () => dtLiteral(PREFIX_DT, this)
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
@@ -350,8 +304,7 @@ export class CborEpochDtExtFloat extends CborFloat {
  */
 export class CborTaggedEpochDtExt extends CborTag {
   constructor(
-    datetimeOrContent:
-      string | CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat,
+    datetimeOrContent: string | CborEpochDtExt,
     options?: { encodingWidth?: EncodingWidth }
   ) {
     super(
@@ -368,53 +321,37 @@ export class CborTaggedEpochDtExt extends CborTag {
     depth: number,
     path?: readonly unknown[]
   ): string {
+    // As it is: a copy loses what a class instance inherits (getters, methods)
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      this.ednSource,
-      this.appSeqSourceFeatures,
-      this.appSeqEncodingEditsComplete,
-      this
-    );
-    if (decision === 'verbatim') return this.appSeqSource!;
-    if (decision === 'source')
-      return adjustRawAppSeqSource(
-        this.appSeqSource!,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqComments,
-        this.appSeqEncodingEdits
-      );
-    if (decision === 'structural')
-      return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(TAG_EPOCH)
+        this.ednSource,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(TAG_EPOCH)
+          ),
+        () => this._literal()
+      ) ??
+      // Without `appPrefix: false` the content would switch to dt'…'
+      super._toCDN({ ...options, appPrefix: false }, depth, path)
     );
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
-        options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    // Per §4.1, DT'...'_N encodes only the tag number's width.
-    // If the inner content has non-canonical encoding, fall back to generic tag
-    // notation so the inner EI (e.g. dt'...'_3) is not silently discarded.
-    // The same goes for a value no RFC 3339 string stands for.
-    const c = this.content as
-      CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
-    const innerIsNonCanonical =
-      c instanceof CborFloat
-        ? c.precision !== undefined &&
-          c.precision !== autoSelectFloatPrecision(c.value)
-        : (c as CborUint | CborNint).encodingWidth !== undefined;
-    const text = innerIsNonCanonical
-      ? undefined
-      : epochToRfc3339(Number(c.value), c instanceof CborFloat);
-    if (text === undefined)
-      return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    return `${PREFIX_DT_TAGGED}'${text}'${eiSuffix}`;
+  }
+
+  /**
+   * Per §4.1, DT'...'_N encodes only the tag number's width. If the content
+   * has a non-canonical encoding, only the generic tag notation keeps its
+   * indicator.
+   */
+  private _literal(): string | undefined {
+    const epoch = this.content as CborEpochDtExt;
+    const canonical =
+      epoch instanceof CborFloat
+        ? epoch.precision === undefined ||
+          epoch.precision === autoSelectFloatPrecision(epoch.value)
+        : epoch.encodingWidth === undefined;
+    return canonical ? dtLiteral(PREFIX_DT_TAGGED, epoch) : undefined;
   }
 }
 
@@ -423,14 +360,6 @@ export class CborTaggedEpochDtExt extends CborTag {
  * Use dt_as_Date (or createDtExtension({ jsDate: true })) to produce these nodes.
  */
 export class CborTaggedEpochDtAsDateExt extends CborTaggedEpochDtExt {
-  constructor(
-    datetimeOrContent:
-      string | CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat,
-    options?: { encodingWidth?: EncodingWidth }
-  ) {
-    super(datetimeOrContent, options);
-  }
-
   override _toJS(_options?: ToJSOptions): Date {
     return epochDate(this.content as CborEpochDtExt);
   }
@@ -458,8 +387,7 @@ function dtToJSHook(
 ) => { value: unknown } | undefined {
   return (item, options) => {
     if (!(item instanceof CborTaggedEpochDtExt)) return undefined;
-    const c = item.content as
-      CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
+    const c = item.content as CborEpochDtExt;
     if (useDate) return { value: epochDate(c) };
     // Read-only view (see ReadonlyToJSNodeOptions) passed straight through
     // to a plain conversion that only ever reads it, same as `_toJS` does
@@ -484,15 +412,17 @@ export function createDtExtension(options?: {
   jsDate?: boolean;
 }): CborExtension {
   const useDate = options?.jsDate ?? false;
+  const TaggedNode = useDate
+    ? CborTaggedEpochDtAsDateExt
+    : CborTaggedEpochDtExt;
 
-  function makeTagged(
+  function build(
+    prefix: string,
     datetime: string,
     onError?: (msg: string) => void
-  ): CborTaggedEpochDtExt | CborTaggedEpochDtAsDateExt {
-    const content = parseDtAppString(datetime, onError);
-    return useDate
-      ? new CborTaggedEpochDtAsDateExt(content)
-      : new CborTaggedEpochDtExt(content);
+  ): CborItem {
+    const epoch = parseDtAppString(datetime, onError);
+    return prefix === PREFIX_DT_TAGGED ? new TaggedNode(epoch) : epoch;
   }
 
   const ext: CborExtension = {
@@ -515,8 +445,7 @@ export function createDtExtension(options?: {
       content: string,
       onError?: (msg: string) => void
     ): CborItem {
-      if (prefix === PREFIX_DT_TAGGED) return makeTagged(content, onError);
-      return parseDtAppString(content, onError);
+      return build(prefix, content, onError);
     },
 
     parseAppSequence(
@@ -524,42 +453,13 @@ export function createDtExtension(options?: {
       items: CborItem[],
       onError?: (msg: string) => void
     ): CborItem {
-      const str = stringFromAppSequence('dt', items);
-      if (prefix === PREFIX_DT_TAGGED) return makeTagged(str, onError);
-      return parseDtAppString(str, onError);
+      return build(prefix, stringFromAppSequence('dt', items), onError);
     },
 
     parseTag(tag: bigint, value: CborItem): CborItem | undefined {
       if (tag !== TAG_EPOCH) return undefined;
-      let content:
-        CborEpochDtExtUint | CborEpochDtExtNint | CborEpochDtExtFloat;
-      if (value instanceof CborUint) {
-        content = new CborEpochDtExtUint(value.value, {
-          encodingWidth: value.encodingWidth,
-          ednSource: value.ednSource,
-        });
-      } else if (value instanceof CborNint) {
-        content = new CborEpochDtExtNint(value.value, {
-          encodingWidth: value.encodingWidth,
-          ednSource: value.ednSource,
-        });
-      } else if (value instanceof CborFloat) {
-        // Always preserve as float to avoid losing the original CBOR encoding
-        // type (e.g. float64(1.0) must not silently become uint(1)).
-        content = new CborEpochDtExtFloat(value.value, {
-          precision: value.precision,
-          literalSource: value.literalSource,
-          rawBits: value.rawBits,
-        });
-      } else {
-        return undefined;
-      }
-      content.start = value.start;
-      content.end = value.end;
-      const result = useDate
-        ? new CborTaggedEpochDtAsDateExt(content)
-        : new CborTaggedEpochDtExt(content);
-      return result;
+      const content = epochFromNumber(value);
+      return content && new TaggedNode(content);
     },
   };
 
@@ -572,7 +472,7 @@ export function createDtExtension(options?: {
       const ms = value.getTime();
       if (Number.isNaN(ms))
         throw new RangeError('dt: cannot convert an invalid Date');
-      return new CborTaggedEpochDtAsDateExt(epochNodeFromMs(ms));
+      return new TaggedNode(epochNodeFromMs(ms));
     };
     ext.isJSType = (value: unknown): value is Date => value instanceof Date;
   }
