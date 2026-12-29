@@ -16,6 +16,7 @@ import type {
   FromCDNOptions,
   CborExtension,
   DecodeWarning,
+  FromCBOROptions,
   ParseWarning,
   FromCDNSeqOptions,
 } from '../types';
@@ -43,16 +44,27 @@ import {
   type ByteCommentSyntax,
 } from './serialize-utils';
 import { b32, h32 } from '../extensions/b32';
-import cbordata from '../extensions/cbordata';
+import cbordata, { parseTagAt } from '../extensions/cbordata';
 import { isDecodeError } from '../cbor/decoder';
 import { parseHexFloat } from '../utils/hexfloat';
 import { hexToBytes } from '../utils/hex';
 import { LineIndex } from '../utils/lines';
 import { base64ToBytes } from '../utils/base64';
 import { float64ToFloat16Bits, float16BitsToFloat64 } from '../utils/float16';
-import { resolveBuiltinExtensions } from '../extensions/builtins';
+import {
+  isDefaultExtension,
+  resolveBuiltinExtensions,
+} from '../extensions/builtins';
 import { CborUnresolvedAppExt } from '../ast/CborUnresolvedAppExt';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
+import {
+  findTooDeep,
+  isTooDeep,
+  maxDepthOf,
+  maxNotationDepthOf,
+  mayBeTooDeep,
+  tooDeepMessage,
+} from '../ast/nesting';
 import { rememberEncodings } from '../ast/source-check';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
@@ -988,6 +1000,22 @@ class CDNParser {
 
   private readonly unresolvedExtension: 'cpa999' | 'error';
 
+  /** How many containers the current value is in for certain. */
+  private _depth = 0;
+  /**
+   * How much notation it is in, with at least as many levels as there are in
+   * the encoding, and the most there was.
+   */
+  private _notationDepth = 0;
+  private _deepest = 0;
+  /** Whether it is within the arguments of an extension, `t1<<…>>`. */
+  private _isInArguments = false;
+  /**
+   * What extensions other than the default ones have made, and content that was
+   * decoded from bytes. The items in there have no positions in the text.
+   */
+  private _customItems: CborItem[] = [];
+
   /** Warnings accumulated during the current parseValue() call. */
   private _pendingWarnings: ParseWarning[] = [];
 
@@ -1003,6 +1031,7 @@ class CDNParser {
   ) {
     this.extByPrefix = new Map();
     this.extByTag = new Map();
+    maxDepthOf(_options);
     this.unresolvedExtension = _options.unresolvedExtension ?? 'cpa999';
     const builtins = resolveBuiltinExtensions(_options.builtinExtensions);
     for (const ext of [...builtins, ...(_options.extensions ?? [])]) {
@@ -1052,7 +1081,13 @@ class CDNParser {
 
   parseValue(): CborItem {
     const start = this.t.peek().offset;
+    const depth = this._depth;
+    const notationDepth = this._notationDepth;
+    const isInArguments = this._isInArguments;
     const node = this._parseValueNode();
+    this._depth = depth;
+    this._notationDepth = notationDepth;
+    this._isInArguments = isInArguments;
     this._skipBareUnderscore();
     this._moveWarningsTo(node);
     node.start = start;
@@ -1086,9 +1121,57 @@ class CDNParser {
   /** Parse a top-level item. */
   private _parseItem(): CborItem {
     this._nodesWithSource = [];
+    this._depth = 0;
+    this._notationDepth = 0;
+    this._deepest = 0;
+    this._isInArguments = false;
+    this._customItems = [];
     const node = this.parseValue();
+    if (
+      mayBeTooDeep(this._deepest, this._customItems.length > 0, this._options)
+    )
+      this._checkDepth(node);
     rememberEncodings(this._nodesWithSource);
     return node;
+  }
+
+  /**
+   * Go into the container that starts at `tok`, until `parseValue()` is done
+   * with it. `levels` is how many there are in the encoding.
+   */
+  private _enter(tok: Token, levels = 1): void {
+    this._enterNotation(tok, levels);
+    // An extension may take only a part of its arguments, or none
+    if (this._isInArguments) return;
+    this._depth += levels;
+    const maxDepth = maxDepthOf(this._options);
+    if (this._depth > maxDepth) this._fail(tooDeepMessage(maxDepth), tok);
+  }
+
+  /** The same for one that isn't a level of the encoding, or may not be. */
+  private _enterNotation(tok: Token, levels: number): void {
+    this._notationDepth += levels;
+    const max = maxNotationDepthOf(this._options);
+    if (this._notationDepth > max)
+      this._fail(`notation is nested more than ${max} levels deep`, tok);
+    if (this._notationDepth > this._deepest)
+      this._deepest = this._notationDepth;
+  }
+
+  /** Check the levels of the encoding that `_enter()` doesn't know of. */
+  private _checkDepth(node: CborItem): void {
+    const maxDepth = maxDepthOf(this._options);
+    if (!isTooDeep(node, maxDepth)) return;
+    const { source } = this.t;
+    const offset =
+      findTooDeep(node, maxDepth, this._customItems) ?? node.start!;
+    const line = new LineIndex(source).lineAt(offset);
+    const column = offset - source.lastIndexOf('\n', offset - 1);
+    throw new CdnSyntaxError(tooDeepMessage(maxDepth), {
+      offset,
+      line,
+      column: offset === 0 ? 1 : column,
+    });
   }
 
   private _parseValueNode(): CborItem {
@@ -1172,6 +1255,7 @@ class CDNParser {
               this._extOnError(tok),
               appStrEw !== undefined ? { encodingWidth: appStrEw } : undefined
             );
+            if (!isDefaultExtension(ext)) this._customItems.push(result);
             // Generic EI post-processing: apply encoding indicator when the
             // extension didn't handle it itself (e.g. dt'...'_2).
             if (appStrEw !== undefined)
@@ -1232,6 +1316,12 @@ class CDNParser {
       }
       case 'APP_SEQUENCE': {
         const commentStartIndex = this.t.comments.length;
+        // Without an extension for it, or if that fails with `strict: false`,
+        // it becomes `999([prefix, [...]])`
+        if (this.extByPrefix.has(tok.appPrefix!)) {
+          this._enterNotation(tok, 3);
+          this._isInArguments = true;
+        } else this._enter(tok, 3);
         this.t.consume();
         const items: CborItem[] = [];
         while (this.t.peek().type !== 'GT_GT') {
@@ -1283,6 +1373,7 @@ class CDNParser {
               items,
               this._extOnError(tok)
             );
+            if (!isDefaultExtension(seqExt)) this._customItems.push(result);
             if (seqEw !== undefined)
               this._applyEiToResult(result, seqEw, seqEiTok ?? tok);
             // Comments before the indicator are not part of the notation
@@ -1421,6 +1512,7 @@ class CDNParser {
       if (!(intNode instanceof CborUint))
         this._fail('tag number must be non-negative', tok);
       this._checkNoSpaceBefore(this.t.peek());
+      this._enter(tok);
       this.t.consume(); // (
       // Rescue setup warnings before content's parseValue() drains them into the content node.
       const setupWarnings = this._pendingWarnings.splice(0);
@@ -1438,13 +1530,24 @@ class CDNParser {
         };
         let result: CborItem | undefined;
         try {
-          result = ext.parseTag(tagNum, content, {
+          const options: FromCBOROptions = {
             extensions: this._options.extensions,
             builtinExtensions: this._options.builtinExtensions,
             strict: this._options.strict,
             silent: this._options.silent,
+            // Whether the extension that it is an argument of takes it, and
+            // so how deep it ends up, is only known in the end
+            maxDepth: this._isInArguments
+              ? maxNotationDepthOf(this._options)
+              : this._options.maxDepth,
             onWarning: (w) => violations.push(w),
-          });
+          };
+          const depth = this._isInArguments ? this._notationDepth : this._depth;
+          result = parseTagAt(ext, tagNum, content, options, depth);
+          const isCustom =
+            !isDefaultExtension(ext) ||
+            (ext === cbordata && content instanceof CborByteString);
+          if (result !== undefined && isCustom) this._customItems.push(result);
         } catch (e) {
           reportViolations();
           // Invalid bytes in `24(h'...')`
@@ -1590,6 +1693,7 @@ class CDNParser {
       return node;
     };
     pushEllipsis(first);
+    this._enter(first, 2); // 888([...])
     while (this.t.peek().type === 'PLUS') {
       this.t.consume(); // +
       const next = this.t.peek();
@@ -2154,6 +2258,7 @@ class CDNParser {
   }
 
   private parseEmbeddedCBOR(): CborEmbeddedCBOR {
+    this._enter(this.t.peek());
     this.t.consume(); // <<
     const items: CborItem[] = [];
     while (this.t.peek().type !== 'GT_GT') {
@@ -2208,6 +2313,7 @@ class CDNParser {
   }
 
   private parseArray(): CborArray {
+    this._enter(this.t.peek());
     this.t.consume(); // [
     const { indefiniteLength, eiTok, ...indicator } =
       this._parseContainerIndicator();
@@ -2255,6 +2361,7 @@ class CDNParser {
   }
 
   private parseMap(): CborMap {
+    this._enter(this.t.peek());
     this.t.consume(); // {
     const { indefiniteLength, eiTok, ...indicator } =
       this._parseContainerIndicator();
@@ -2332,6 +2439,7 @@ class CDNParser {
     // parseValue() calls for each chunk drain them into the wrong node.
     const setupWarnings = this._pendingWarnings.splice(0);
 
+    this._enterNotation(open, 1);
     const chunks: CborItem[] = [];
     // Where the first chunk is, and the first of another type than that one
     let firstTok = open;

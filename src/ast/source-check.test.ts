@@ -275,7 +275,7 @@ describe('output after changing the contents of a parsed node', () => {
     const depth = 200;
     const text = `[${open.repeat(depth)}h'${'01'.repeat(500_000)}'${close.repeat(depth)}]`;
     const written = vi.spyOn(CborWriter.prototype, 'finish');
-    const node = parse(text);
+    const node = parse(text, { maxDepth: 2000 });
     const total = written.mock.results.reduce(
       (n, { value }) => n + (value as Uint8Array).length,
       0

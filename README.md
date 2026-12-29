@@ -611,6 +611,40 @@ CBOR.validate('83  -- Array of length 3\n   01     -- 1\n   02     -- 2', {
 // { valid: false, count: 0, warnings: [], hints: [], error: Error(...) }
 ```
 
+### Limit the nesting depth
+
+Items can be nested 512 levels deep. More is an error, also with
+`strict: false`, so that input can't use up the call stack. Arrays, maps, tags,
+and embedded CBOR (`<<...>>`) are one level each. The limit is the same for CBOR,
+CDN, hex dumps, and JavaScript values, where a value that contains itself is an
+error for this reason. Use `maxDepth` to change it, e.g. for untrusted input:
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+CBOR.fromCDN('[[[1]]]', { maxDepth: 2 });
+// CdnSyntaxError: ... items are nested more than 2 levels deep ...
+```
+
+With a higher value, any operation on such an item can fail with the
+`RangeError` of the JavaScript engine. How many levels are possible depends on
+the engine and on the item; it can be less than 1,000.
+
+An app-sequence counts as what it stands for: `t1<<"a">>` is a string, so it is no
+level. There is a separate, higher limit for notation like this, which allows
+about 190 app-sequences within each other by default.
+
+Byte strings with embedded CBOR that a CDDL schema describes (`.cbor`,
+`.cborseq`) are no levels either. The limit for their content is `maxDepth`, or
+512 levels if that is more. If the content exceeds it when it is validated,
+validation is aborted without trying other alternatives.
+
+If the limit is exceeded while `fromCDNSeq` with `strict: false` parses CDN, it
+doesn't throw, but reports a warning with `fatal: true` and ends, as with other
+errors.
+
+In CDDL text, brackets can be nested 512 levels deep; this limit is fixed.
+
 ## Working With The AST
 
 `CBOR.fromCBOR()`, `CBOR.fromCDN()`, and `CBOR.fromJS()` return a CBOR item.
@@ -1243,7 +1277,10 @@ console.log(schema.validate('{"x": 12, "y": -3}').valid);
 Validation returns a result object rather than throwing. Failures include the
 instance path and source offsets for both the input and schema. Validation uses
 the first rule by default; pass `rule` to select another non-generic type rule.
-Options also include `features`, `maxDepth`, and `maxSteps`.
+Options also include `features`, `maxDepth`, and `maxSteps`. `maxDepth` (256 by
+default) is how deep validation goes into types, separate from the option of the
+same name for [reading items](#limit-the-nesting-depth); high values can use up
+the call stack.
 
 All control operators from
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) are implemented, along with

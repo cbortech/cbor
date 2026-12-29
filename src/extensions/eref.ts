@@ -63,7 +63,7 @@ import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
-import { decodeCBOR } from '../cbor/decoder';
+import { decodeCBOR, enterContainer } from '../cbor/decoder';
 import type { EncodingWidth } from '../cbor/encode';
 import {
   resolveEiSuffix,
@@ -330,7 +330,10 @@ export function annotateERefKeys(
   item: CborItem,
   schema: CddlSchema,
   ruleOrOptions?: string | ValidateOptions,
-  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>,
+  decodeOptions?: Pick<
+    FromCBOROptions,
+    'extensions' | 'builtinExtensions' | 'maxDepth'
+  >,
   passedOn?: boolean
 ): void {
   const options =
@@ -347,12 +350,14 @@ export function annotateERefKeys(
       decodeOptions: {
         extensions: decodeOptions?.extensions,
         builtinExtensions: decodeOptions?.builtinExtensions,
+        maxDepth: decodeOptions?.maxDepth,
       },
       passOn: passedOn ?? isPassedOn(item, schema, options),
       seen: new WeakSet(),
     },
     candidates,
-    resolveRootPosition(schema, options?.rule)
+    resolveRootPosition(schema, options?.rule),
+    0
   );
 }
 
@@ -400,7 +405,8 @@ function walkAnnotate(
   item: CborItem,
   ctx: AnnotateContext,
   candidates: Candidates | undefined,
-  jsPos: ERefPosition
+  jsPos: ERefPosition,
+  depth: number
 ): CborItem | undefined {
   if (ctx.seen.has(item)) return undefined;
   ctx.seen.add(item);
@@ -443,12 +449,13 @@ function walkAnnotate(
         jsScope && jsIdentifier !== undefined
           ? resolveNestedPosition(schema, jsScope, jsIdentifier, false)
           : NO_POSITION;
-      walkAnnotate(entry[0], ctx, undefined, NO_POSITION);
+      walkAnnotate(entry[0], ctx, undefined, NO_POSITION, depth + 1);
       const expanded = walkAnnotate(
         entry[1],
         ctx,
         owners?.map((o) => ({ type: o.type, env: o.env })),
-        jsNested
+        jsNested,
+        depth + 1
       );
       if (expanded) entry[1] = expanded;
     });
@@ -471,7 +478,8 @@ function walkAnnotate(
         elementTypes?.[i],
         jsPos.array
           ? resolveElementPosition(schema, jsPos.array, i, length)
-          : NO_POSITION
+          : NO_POSITION,
+        depth + 1
       );
       if (expanded) items[i] = expanded;
     });
@@ -482,19 +490,20 @@ function walkAnnotate(
       item.content,
       ctx,
       candidates ? tagContentTypes(ctx, item, candidates) : undefined,
-      NO_POSITION
+      NO_POSITION,
+      depth + 1
     );
     return undefined;
   }
   if (item instanceof CborEmbeddedCBOR) {
     if (candidates)
-      walkEmbedded(item, ctx, embeddedTypes(ctx, item, candidates));
+      walkEmbedded(item, ctx, embeddedTypes(ctx, item, candidates), depth);
     return undefined;
   }
   // Only a plain byte string — never an extension's own subclass (`ip'…'`,
   // …), which already renders its bytes some more specific way.
   if (candidates && Object.getPrototypeOf(item) === CborByteString.prototype)
-    return expandEmbedded(item as CborByteString, ctx, candidates);
+    return expandEmbedded(item as CborByteString, ctx, candidates, depth);
   return undefined;
 }
 
@@ -611,20 +620,24 @@ function embeddedTypes(
  * given unless the decoded items re-encode to exactly the same bytes, so
  * the replacement never changes `toCBOR()`. Like tag 24's own `<<…>>`
  * (`extensions/cbordata.ts`), the decoded items' byte offsets are relative
- * to the byte string's own content.
+ * to the byte string's own content. Also kept if the content would be nested
+ * too deep (`maxDepth`) in place of the bytes; `depth` is the number of
+ * containers that those are in.
  */
 function expandEmbedded(
   bytes: CborByteString,
   ctx: AnnotateContext,
-  candidates: Candidates
+  candidates: Candidates,
+  depth: number
 ): CborEmbeddedCBOR | undefined {
   const types = embeddedTypes(ctx, bytes, candidates);
   if (!types) return undefined;
   let items: CborItem[];
   try {
+    const inner = enterContainer(depth, ctx.decodeOptions);
     items = types.seq
-      ? decodeSequence(bytes.value, ctx.decodeOptions)
-      : [decodeCBOR(bytes.value, ctx.decodeOptions)];
+      ? decodeSequence(bytes.value, ctx.decodeOptions, inner)
+      : [decodeCBOR(bytes.value, ctx.decodeOptions, inner)];
   } catch {
     return undefined;
   }
@@ -636,7 +649,7 @@ function expandEmbedded(
   node.end = bytes.end;
   node.comments = bytes.comments;
   node.blankLineBefore = bytes.blankLineBefore;
-  walkEmbedded(node, ctx, types);
+  walkEmbedded(node, ctx, types, depth);
   return node;
 }
 
@@ -648,7 +661,8 @@ function expandEmbedded(
 function walkEmbedded(
   node: CborEmbeddedCBOR,
   ctx: AnnotateContext,
-  types: EmbeddedTypes | undefined
+  types: EmbeddedTypes | undefined,
+  depth: number
 ): void {
   if (!types?.exclusive) return;
   const { items } = node;
@@ -658,7 +672,8 @@ function walkEmbedded(
       items[0]!,
       ctx,
       types.controllers,
-      NO_POSITION
+      NO_POSITION,
+      depth + 1
     );
     if (expanded) items[0] = expanded;
     return;
@@ -666,7 +681,13 @@ function walkEmbedded(
   const elementTypes = elementCandidates(ctx, types.controllers, items);
   if (!elementTypes) return;
   items.forEach((child, i) => {
-    const expanded = walkAnnotate(child, ctx, elementTypes[i], NO_POSITION);
+    const expanded = walkAnnotate(
+      child,
+      ctx,
+      elementTypes[i],
+      NO_POSITION,
+      depth + 1
+    );
     if (expanded) items[i] = expanded;
   });
 }
@@ -674,12 +695,17 @@ function walkEmbedded(
 /** Every item of a CBOR Sequence (RFC 8742), decoded strictly. */
 function decodeSequence(
   bytes: Uint8Array,
-  options: FromCBOROptions
+  options: FromCBOROptions,
+  depth: number
 ): CborItem[] {
   const items: CborItem[] = [];
   let offset = 0;
   while (offset < bytes.length) {
-    const item = decodeCBOR(bytes, { ...options, offset, allowTrailing: true });
+    const item = decodeCBOR(
+      bytes,
+      { ...options, offset, allowTrailing: true },
+      depth
+    );
     items.push(item);
     offset = item.end!;
   }

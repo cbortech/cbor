@@ -11,7 +11,8 @@
 import type { CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborFloat } from '../ast/CborFloat';
-import { decodeCBOR } from '../cbor/decoder';
+import { decodeCBOR, isDecodeError, isTooDeepError } from '../cbor/decoder';
+import { tooDeepMessage } from '../ast/nesting';
 import { utf8Strict } from '../utils/utf8';
 import { textValue, byteValue, intValueOf, describeInt } from './equal';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
@@ -35,8 +36,11 @@ export interface ControlDeps {
     node: CddlNodeBase | undefined,
     message: string
   ): false;
+  /** End the validation, since it can't be known whether the item matches. */
+  abort(path: Path, item: CborItem, node: CddlNodeBase, reason: string): never;
   warnOnce(message: string, node?: CddlNodeBase): void;
   features: ReadonlySet<string>;
+  maxContentDepth: number;
   uint(n: number | bigint): CborItem;
 }
 
@@ -223,25 +227,37 @@ const makeCborControl =
         node,
         `.cbor${seq ? 'seq' : ''} applies to byte strings`
       );
+    const options = { maxDepth: deps.maxContentDepth };
     let decoded: CborItem;
     try {
       if (seq) {
         // §3.8.4: wrap the sequence between 0x9f/0xff and decode as an
-        // indefinite-length array.
+        // indefinite-length array. That one isn't a level of the depth.
         const wrapped = new Uint8Array(bytes.length + 2);
         wrapped[0] = 0x9f;
         wrapped.set(bytes, 1);
         wrapped[wrapped.length - 1] = 0xff;
-        decoded = decodeCBOR(wrapped);
+        decoded = decodeCBOR(wrapped, options, -1);
       } else {
-        decoded = decodeCBOR(bytes);
+        decoded = decodeCBOR(bytes, options);
       }
     } catch (e) {
+      // Only what isn't valid is a mismatch. Bytes that can't be decoded, also
+      // because the call stack is used up, could match after all, and then
+      // nothing else in the schema may accept them (e.g. after a cut).
+      if (isTooDeepError(e))
+        deps.abort(
+          path,
+          item,
+          node,
+          `in the content of a byte string, ${tooDeepMessage(deps.maxContentDepth)}`
+        );
+      if (!isDecodeError(e)) throw e;
       return deps.fail(
         path,
         item,
         node,
-        `byte string does not contain valid CBOR: ${e instanceof Error ? e.message : String(e)}`
+        `byte string does not contain valid CBOR: ${e.message}`
       );
     }
     return deps.matchEmbedded(decoded, controller, path)

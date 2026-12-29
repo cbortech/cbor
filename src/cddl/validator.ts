@@ -31,6 +31,7 @@ import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
+import { maxUnusedDepthOf } from '../ast/nesting';
 import { autoSelectFloatPrecision } from '../cbor/encode';
 import {
   textValue,
@@ -66,7 +67,11 @@ import {
 import { TypeIds } from './typeIds';
 
 export interface ValidateOptions {
-  /** Recursion guard for rule references and nested groups (default 256). */
+  /**
+   * Recursion guard for rule references and nested groups (default 256). With
+   * a higher value, validation can fail with the `RangeError` that the
+   * JavaScript engine throws when the call stack is used up.
+   */
   maxDepth?: number;
   /** Total backtracking step budget (default 1e6). */
   maxSteps?: number;
@@ -88,6 +93,15 @@ export interface ValidateOptions {
    * type`, exactly as when such a rule is referenced in type position.
    */
   rule?: string;
+}
+
+/** What the functions here take from the entry points of the library. */
+export interface ItemValidateOptions extends ValidateOptions {
+  /**
+   * The `maxDepth` that items are read with, which is for the item and not for
+   * the types. Content of byte strings (`.cbor`) is decoded with it.
+   */
+  readonly maxItemDepth?: number;
 }
 
 /**
@@ -143,7 +157,16 @@ type PathSeg = string | number;
  */
 type Env = Map<string, { type1: CddlType1; env: Env }> | undefined;
 
-class LimitExceeded extends Error {}
+/** Ends the validation: whether the item matches will not be known. */
+class LimitExceeded extends Error {
+  constructor(
+    message: string,
+    /** Where it was, if that says more than the message. */
+    readonly failure?: Failure
+  ) {
+    super(message);
+  }
+}
 
 type Failure = Omit<CddlValidationError, 'message'> & {
   /** A function if it takes long to make: only one failure is reported. */
@@ -203,13 +226,23 @@ class Ctx {
   /** Inferred tags currently open around each item (see `TagRecord.layer`). */
   readonly inferLayers = new Map<CborItem, number>();
   best: Failure | undefined;
+  readonly maxDepth: number;
+  readonly maxSteps: number;
+  readonly features: ReadonlySet<string>;
+  /** How deep content of byte strings can be nested. */
+  readonly maxContentDepth: number;
 
   constructor(
     readonly schema: CddlSchema,
-    readonly maxDepth: number,
-    readonly maxSteps: number,
-    readonly features: Set<string>
-  ) {}
+    options: ItemValidateOptions | undefined
+  ) {
+    this.maxDepth = options?.maxDepth ?? 256;
+    this.maxSteps = options?.maxSteps ?? 1_000_000;
+    this.features = new Set(options?.features);
+    this.maxContentDepth = maxUnusedDepthOf({
+      maxDepth: options?.maxItemDepth,
+    });
+  }
 
   /**
    * Run `fn` with inference off first, then (only if that fails) on: at a
@@ -326,25 +359,49 @@ class Ctx {
     node: CddlNodeBase | undefined,
     message: Failure['message']
   ): false {
-    const suppressed = this.embeddedDepth > 0;
-    const startKey = suppressed ? -1 : (item?.start ?? -1);
-    if (this.isBest(startKey, path.length)) {
-      const schemaNode = this.preludeDepth > 0 ? this.preludeRef : node;
-      this.best = {
-        depth: path.length,
-        startKey,
-        message,
-        path: path.length === 0 ? '/' : '/' + path.join('/'),
-        ...(!suppressed && item?.start !== undefined
-          ? { start: item.start, end: item.end }
-          : {}),
-        ...(this.ruleName !== undefined ? { ruleName: this.ruleName } : {}),
-        ...(schemaNode
-          ? { schemaStart: schemaNode.start, schemaEnd: schemaNode.end }
-          : {}),
-      };
-    }
+    if (this.isBest(this.startKeyOf(item), path.length))
+      this.best = this.failureAt(path, item, node, message);
     return false;
+  }
+
+  /**
+   * End the validation. Unlike with `fail()`, no other alternative can match
+   * the item instead.
+   */
+  abort(
+    path: readonly PathSeg[],
+    item: CborItem,
+    node: CddlNodeBase,
+    reason: string
+  ): never {
+    const message = `validation aborted: ${reason}`;
+    throw new LimitExceeded(message, this.failureAt(path, item, node, message));
+  }
+
+  private startKeyOf(item: CborItem | undefined): number {
+    return this.embeddedDepth > 0 ? -1 : (item?.start ?? -1);
+  }
+
+  private failureAt(
+    path: readonly PathSeg[],
+    item: CborItem | undefined,
+    node: CddlNodeBase | undefined,
+    message: Failure['message']
+  ): Failure {
+    const schemaNode = this.preludeDepth > 0 ? this.preludeRef : node;
+    return {
+      depth: path.length,
+      startKey: this.startKeyOf(item),
+      message,
+      path: path.length === 0 ? '/' : '/' + path.join('/'),
+      ...(this.embeddedDepth === 0 && item?.start !== undefined
+        ? { start: item.start, end: item.end }
+        : {}),
+      ...(this.ruleName !== undefined ? { ruleName: this.ruleName } : {}),
+      ...(schemaNode
+        ? { schemaStart: schemaNode.start, schemaEnd: schemaNode.end }
+        : {}),
+    };
   }
 
   /** Record a failure that was the best one of a part of the matching. */
@@ -389,12 +446,7 @@ export function validateItem(
         },
       ],
     };
-  const ctx = new Ctx(
-    schema,
-    options?.maxDepth ?? 256,
-    options?.maxSteps ?? 1_000_000,
-    new Set(options?.features ?? [])
-  );
+  const ctx = new Ctx(schema, options);
   if (tags) {
     ctx.infer = tags.infer ?? false;
     ctx.stripped = tags.stripped;
@@ -434,7 +486,9 @@ export function validateItem(
     if (!(e instanceof LimitExceeded)) throw e;
     return {
       valid: false,
-      errors: [{ message: e.message, path: '/' }],
+      errors: [
+        e.failure ? reportOf(e.failure) : { message: e.message, path: '/' },
+      ],
       ...(ctx.warnings.length ? { warnings: ctx.warnings } : {}),
     };
   }
@@ -468,12 +522,7 @@ function withCtx<T>(
   run: (ctx: Ctx) => T,
   passOn = true
 ): T | undefined {
-  const ctx = new Ctx(
-    schema,
-    options?.maxDepth ?? 256,
-    options?.maxSteps ?? 1_000_000,
-    new Set(options?.features ?? [])
-  );
+  const ctx = new Ctx(schema, options);
   ctx.passOn = passOn;
   try {
     return run(ctx);
@@ -2912,8 +2961,10 @@ function makeControlDeps(env: Env, ctx: Ctx, depth: number): ControlDeps {
     existsIntGE: (t2, min) => existsIntGE(t2, min, env, ctx),
     matchesLiteral,
     fail: (path, item, node, message) => ctx.fail(path, item, node, message),
+    abort: (path, item, node, reason) => ctx.abort(path, item, node, reason),
     warnOnce: (message, node) => ctx.warnOnce(message, node),
     features: ctx.features,
+    maxContentDepth: ctx.maxContentDepth,
     uint: (n) => new CborUint(n),
   };
 }
