@@ -611,7 +611,7 @@ export function serializeContainer(p: {
    * or, for a `CborTag`, `isMultiWordRenderedLiteral`. Omitted = never
    * disqualifies.
    */
-  entryIsMultiWordText?: (i: number) => boolean;
+  entryIsMultiWordText?: (i: number, rendered: string) => boolean;
   /**
    * Always run the one-line collapse probe, regardless of
    * `options.inlineLeafContainers`. Set only by `CborEmbeddedCBOR`
@@ -744,13 +744,9 @@ export function serializeContainer(p: {
   // renders without a line break. `alwaysInlineLeaf` runs the same probe
   // unconditionally (see its doc) — the container-specific option value
   // doesn't otherwise change what the probe checks.
-  // *This* function never calls `renderEntry` more than once per entry per
-  // parent render (see `entries`). This doesn't extend to what `entryIsLeaf`/
-  // `entryIsMultiWordText` do internally, though: `CborTag`'s
-  // `_isMultiWordText` deliberately renders `this.content` once here (via
-  // its prefixed-literal fallback) and `renderEntry` renders it again for
-  // real — an accepted double-render, not an oversight (see CborTag.ts for
-  // why an instance-level cache to avoid it turned out to be unsafe).
+  // Nothing in here may render an entry again (see `entries`): that would
+  // take exponential time when containers are nested. What there is to know
+  // about the text is found out from the text.
   if (
     (options?.inlineLeafContainers || p.alwaysInlineLeaf) &&
     count > 0 &&
@@ -773,12 +769,8 @@ export function serializeContainer(p: {
         flat = false;
         break;
       }
-      if (p.entryIsMultiWordText?.(i)) {
-        flat = false;
-        break;
-      }
       const s = entries[i]!.text;
-      if (s.includes('\n')) {
+      if (s.includes('\n') || p.entryIsMultiWordText?.(i, s)) {
         flat = false;
         break;
       }
@@ -1173,24 +1165,27 @@ export function isMultiWordRenderedLiteral(
   rendered: string,
   strict: boolean
 ): boolean {
-  let tokens: Token[];
+  const tokens: Token[] = [];
   try {
-    tokens = tokenizeAll(rendered);
+    const tokenizer = new Tokenizer(rendered);
+    let isInTagsOnly = true;
+    for (;;) {
+      const token = tokenizer.consume();
+      if (token.type === 'EOF') break;
+      // `24(<<…>>)` never counts. Not reading what is in there matters when
+      // it is nested, as every level of it is checked.
+      if (isInTagsOnly && token.type === 'LT_LT') return false;
+      isInTagsOnly &&= TAG_HEAD_TYPES.has(token.type);
+      tokens.push(token);
+    }
   } catch {
     return false;
   }
   return isMultiWordTokenRange(tokens, 0, tokens.length, strict);
 }
 
-function tokenizeAll(source: string): Token[] {
-  const tokenizer = new Tokenizer(source);
-  const tokens: Token[] = [];
-  for (;;) {
-    const token = tokenizer.consume();
-    if (token.type === 'EOF') return tokens;
-    tokens.push(token);
-  }
-}
+/** Token types of `tagNum[_EI](`. */
+const TAG_HEAD_TYPES = new Set(['INTEGER', 'ENCODING_INDICATOR', 'LPAREN']);
 
 // Token types that open/close a bracket-like span. A single, type-agnostic
 // depth counter is safe for matching (no need to verify e.g. RPAREN closes

@@ -185,12 +185,11 @@ export class CborMap extends CborItem {
       },
       entryIsMultiWordText: (i) => {
         const [k, v] = this.entries[i];
-        const [key, kOpts, vOpts] = resolveKV(i);
-        const kPath = dispatch ? basePath : undefined;
-        const vPath = dispatch ? [...basePath, key] : undefined;
+        const [, kOpts, vOpts] = resolveKV(i);
+        const [key, value] = renderKV(i);
         if (
-          k._isMultiWordText(kOpts, true, kPath) ||
-          v._isMultiWordText(vOpts, true, vPath)
+          k._isMultiWordText(kOpts, true, key.text) ||
+          v._isMultiWordText(vOpts, true, value.text)
         )
           return true;
         // serializeContainer's own isPrefixedLiteralText check only sees a
@@ -199,7 +198,7 @@ export class CborMap extends CborItem {
         // one embedded inside the other's own quoted content — so check
         // each side's own rendering here instead, same as the multi-word
         // check above already does for text/byte strings.
-        return renderKV(i).some(({ text }) => isPrefixedLiteralText(text));
+        return [key, value].some(({ text }) => isPrefixedLiteralText(text));
       },
       entryLeadingNode: (i) => commentsOf(i).leading,
       entryTrailing: (i, _unwritten, entryOptions, indent) =>

@@ -100,12 +100,8 @@ export class CborArray extends CborItem {
           dispatch ? [...basePath, i] : undefined
         ),
       entryIsLeaf: (i) => !this.items[i]._containsCdnContainer,
-      entryIsMultiWordText: (i) =>
-        this.items[i]._isMultiWordText(
-          childOptions(i),
-          true,
-          dispatch ? [...basePath, i] : undefined
-        ),
+      entryIsMultiWordText: (i, text) =>
+        this.items[i]._isMultiWordText(childOptions(i), true, text),
       entryLeadingNode: (i) => {
         const item = this.items[i];
         const leading = added?.get(item)?.leading;

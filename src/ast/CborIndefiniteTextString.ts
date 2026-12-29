@@ -49,10 +49,7 @@ export class CborIndefiniteTextString extends CborItem {
    * unused: a chunk is always CborTextString, whose own word count doesn't
    * depend on it.
    */
-  override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    _strict = true
-  ): boolean {
+  override _isMultiWordText(options: ToCDNOptions | undefined): boolean {
     return this.chunks.some((c) => c._isMultiWordText(options));
   }
 
@@ -123,11 +120,7 @@ export class CborIndefiniteTextString extends CborItem {
       entryIsLeaf: useIlts ? undefined : () => true,
       alwaysInlineLeaf: useIlts,
       entryIsMultiWordText: (i) =>
-        this.chunks[i]._isMultiWordText(
-          childOptions(i),
-          !useIlts,
-          dispatch ? [...basePath, i] : undefined
-        ),
+        this.chunks[i]._isMultiWordText(childOptions(i)),
       entryLeadingNode: (i) => this.chunks[i],
       entryTrailing: (i, unwritten, options, indent) =>
         formatTrailingComments(this.chunks[i], unwritten, options, indent),

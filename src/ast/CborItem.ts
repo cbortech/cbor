@@ -455,14 +455,10 @@ function recordOccurrence(
 // Much simpler than toJS()'s: there is no reviver, so no scenario ever
 // needs a node's itemOptions decision to be tied to *which* of two
 // differently-revived contexts produced it — the one thing DispatchCache's
-// whole occurrence/RAW_PASS_MARKER design exists for. toCDN() already has
-// its own, unrelated reason a node can be rendered more than once per
-// parent render (see `CdnItemContext`'s own doc), and the existing code's
-// own answer to that (see `serializeContainer` in cdn/serialize-utils.ts)
-// is to accept it rather than cache around it — a real, resolved
-// instance-level cache having already turned out unsafe there (see
-// `CborTag._isMultiWordText`). So `itemOptions` here just resolves fresh
-// on every call, with no cache at all.
+// whole occurrence/RAW_PASS_MARKER design exists for. A container renders
+// each entry once, but may resolve its options a few times (see
+// `CdnItemContext`'s own doc). `itemOptions` just resolves fresh on every
+// call, with no cache at all.
 
 /**
  * @internal
@@ -705,21 +701,15 @@ export abstract class CborItem {
    * it either way) — only `CborTag` (and, transitively, `CborAppSeqResult`
    * delegating to its inner value) actually consult it.
    *
-   * `path` is this entry's own full path (see `CdnItemContext.path`),
-   * passed down by the same caller for the same reason `renderEntry`
-   * receives it: `CborTag`/`CborAppSeqResult` re-render `this` here (see
-   * their own overrides) purely to answer this method's question, and that
-   * re-render must resolve any of *its own* descendants' `itemOptions`
-   * against the entry's real path — not an empty one — or a descendant
-   * several levels inside a tag-wrapped entry could see a different
-   * `ctx.path` here than the real render further down gives it. Only
-   * `CborTag`/`CborAppSeqResult` consult it; every other override ignores
-   * it, the same as `strict`.
+   * `rendered` is what this was rendered as, without a line break: with one,
+   * the container can't be on one line anyway, so nobody asks. Rendering it
+   * here instead would take exponential time for nested items. Only
+   * `CborTag`/`CborAppSeqResult` consult it, the same as `strict`.
    */
   _isMultiWordText(
     _options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
+    _strict: boolean,
+    _rendered: string
   ): boolean {
     return false;
   }
@@ -985,9 +975,7 @@ export abstract class CborItem {
    * options a caller should use for both this node's own `_toCDN()` call
    * and (via `_isMultiWordText()`) any layout probe of it — see
    * `CdnItemContext`. Unlike `toJS()`'s `_toJSChild()`, this never caches:
-   * see the "toCDN() per-item dispatch" note above `needsCdnItemDispatch`
-   * for why that's both unnecessary and, per this codebase's own prior
-   * experience with `CborTag._isMultiWordText`, unsafe here specifically.
+   * see the "toCDN() per-item dispatch" note above `needsCdnItemDispatch`.
    *
    * `ctx` follows the same "no `key`, derived from `path`'s last element"
    * convention `_toJSChild()` uses (see there) — a caller passes

@@ -1002,13 +1002,11 @@ export interface FromJSOptions {
  * doing.
  *
  * Unlike `ItemContext`, a node's `toCDN()` `itemOptions` callback can run
- * more than once for reasons `toJS()`'s never does: `inlineLeafContainers`
- * (and a tag/app-sequence value's own multi-word check) render an entry a
- * second time, at the *same* depth and options, purely to answer a layout
- * question (does it fit on one line? is it multi-word?) before the real
- * render — an existing, deliberate characteristic of `toCDN()` itself (see
- * `serializeContainer` in `cdn/serialize-utils.ts`), not something
- * `itemOptions` introduces. Write this callback as a pure function of
+ * more than once for a reason `toJS()`'s never does: the layout of a
+ * container (does an entry fit on one line? does it show comments?) also
+ * depends on the options of its entries, which are asked for again when they
+ * are needed (see `serializeContainer` in `cdn/serialize-utils.ts`). An entry
+ * is only rendered once, though. Write this callback as a pure function of
  * `item`/`ctx`, the same guidance as `ItemContext`'s own, for the same
  * reason: it must not assume, or count, how many times it runs.
  */
