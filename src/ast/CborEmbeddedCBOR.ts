@@ -106,12 +106,8 @@ export class CborEmbeddedCBOR extends CborItem {
       // inlineLeafContainers at all — there's no structural reason to ever
       // spread a flat encoded-item sequence one item per line if it fits.
       alwaysInlineLeaf: true,
-      entryIsMultiWordText: (i) =>
-        this.items[i]._isMultiWordText(
-          childOptions(i),
-          false,
-          dispatch ? [...basePath, i] : undefined
-        ),
+      entryIsMultiWordText: (i, text) =>
+        this.items[i]._isMultiWordText(childOptions(i), false, text),
       entryLeadingNode: (i) => this.items[i],
       entryTrailing: (i, unwritten, options, indent) =>
         formatTrailingComments(this.items[i], unwritten, options, indent),

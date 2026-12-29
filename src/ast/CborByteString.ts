@@ -179,11 +179,7 @@ export class CborByteString extends CborItem {
    * needed here at all now — it's accepted purely for interface
    * consistency with the base class.
    */
-  override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
-  ): boolean {
+  override _isMultiWordText(options: ToCDNOptions | undefined): boolean {
     return isMultiWordByteString(this.value, options?.sqstr);
   }
 

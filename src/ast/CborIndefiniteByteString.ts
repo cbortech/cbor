@@ -57,10 +57,7 @@ export class CborIndefiniteByteString extends CborItem {
    * regardless (see `CborByteString`'s doc — its "prefixed literal" case
    * was removed there too).
    */
-  override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    _strict = true
-  ): boolean {
+  override _isMultiWordText(options: ToCDNOptions | undefined): boolean {
     return this.chunks.some((c) => c._isMultiWordText(options));
   }
 
@@ -139,11 +136,7 @@ export class CborIndefiniteByteString extends CborItem {
       entryIsLeaf: useIlbs ? undefined : () => true,
       alwaysInlineLeaf: useIlbs,
       entryIsMultiWordText: (i) =>
-        this.chunks[i]._isMultiWordText(
-          childOptions(i),
-          !useIlbs,
-          dispatch ? [...basePath, i] : undefined
-        ),
+        this.chunks[i]._isMultiWordText(childOptions(i)),
       entryLeadingNode: (i) => this.chunks[i],
       entryTrailing: (i, unwritten, options, indent) =>
         formatTrailingComments(this.chunks[i], unwritten, options, indent),

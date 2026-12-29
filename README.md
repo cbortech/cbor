@@ -868,11 +868,9 @@ console.log(text);
 ```
 
 There is no `reviver` for `toCDN()`, so it can't be called more than once for
-that reason — but it can still be called more than once for a node that's
-also a `toCDN()` layout decision (`inlineLeafContainers`'s one-line collapse
-check, or a tag/app-sequence value's own multi-word check re-render an entry
-purely to answer that question before the real render). Write it as a pure
-function here too.
+that reason — but it can still be called more than once for the same node,
+because the layout of the container around it also depends on the options of the
+node. Write it as a pure function here too.
 
 ## String Concatenation and Indefinite-Length Strings
 

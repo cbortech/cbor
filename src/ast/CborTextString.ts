@@ -99,11 +99,7 @@ export class CborTextString extends CborItem {
     this.ednPartSpans = options?.ednPartSpans;
   }
 
-  override _isMultiWordText(
-    _options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
-  ): boolean {
+  override _isMultiWordText(_options: ToCDNOptions | undefined): boolean {
     return isMultiWordText(this.value);
   }
 

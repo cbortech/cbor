@@ -889,18 +889,18 @@ describe('CborTag.toCDN()', () => {
 
 describe('CborTag.toCDN() — inlineLeafContainers _isMultiWordText fallback', () => {
   // _isMultiWordText's prefixed-literal fallback (added to detect e.g.
-  // 100(dt'...') and, with preserveByteString, 100(h'68')) renders
-  // `this.content` to check its shape, and the real _toCDN() call right
-  // after (via the array's renderEntry) renders it again — a deliberate,
-  // uncached double-render (see CborTag.ts). An earlier version cached
-  // this on the instance, which was wrong two ways, both regression-tested
-  // below: the cache ignored depth (breaking preserveConcatenation's
-  // depth-dependent continuation-line indentation) and never expired
-  // (returning a stale render after the same `options` object was mutated
-  // and reused for a second `toCDN()` call).
+  // 100(dt'...') and, with preserveByteString, 100(h'68')) looks at the text
+  // that the container around the tag has rendered. An early version rendered
+  // it itself and cached that on the instance, which was wrong two ways, both
+  // regression-tested below: the cache ignored depth (breaking
+  // preserveConcatenation's depth-dependent continuation-line indentation) and
+  // never expired (returning a stale render after the same `options` object
+  // was mutated and reused for a second `toCDN()` call). A later one rendered
+  // it twice, which took exponential time for nested tags (see
+  // `ast/nested-output.test.ts`).
   const opts = { indent: 2, inlineLeafContainers: true };
 
-  test('a tagged entry that stays inline renders its content more than once (accepted cost)', () => {
+  test('a tagged entry that stays inline renders its content only once', () => {
     let renderCount = 0;
     class Counting extends CborTextString {
       override _toCDN(o: ToCDNOptions | undefined, d: number): string {
@@ -910,7 +910,7 @@ describe('CborTag.toCDN() — inlineLeafContainers _isMultiWordText fallback', (
     }
     const node = new CborArray([new CborTag(100n, new Counting('word'))]);
     expect(toCDN(node, opts)).toBe('[100("word")]');
-    expect(renderCount).toBe(2);
+    expect(renderCount).toBe(1);
   });
 
   test('a tagged entry with no options passed at all does not throw', () => {

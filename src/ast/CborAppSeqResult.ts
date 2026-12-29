@@ -92,7 +92,7 @@ export class CborAppSeqResult extends CborItem {
    * it as multi-word — but the *actual* rendering is the preserved
    * `ilbs<<...>>` app-sequence spelling, where that chunk appears as a
    * `h'...'` literal, never as decoded text; the semantic prediction and
-   * the real output disagree. Tokenizing `this._toCDN()` directly sees
+   * the real output disagree. Tokenizing the output itself sees
    * whichever one actually happens: the preserved `ednSource` verbatim
    * (`isMultiWordRenderedLiteral` peels the `prefix<<...>>` wrapper and
    * checks each item under the loose rule, same as `<<...>>` — a
@@ -105,11 +105,11 @@ export class CborAppSeqResult extends CborItem {
    * `s.includes('\n')` check picks up independently either way).
    */
   override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    strict = true,
-    path?: readonly unknown[]
+    _options: ToCDNOptions | undefined,
+    strict: boolean,
+    rendered: string
   ): boolean {
-    return isMultiWordRenderedLiteral(this._toCDN(options, 0, path), strict);
+    return isMultiWordRenderedLiteral(rendered, strict);
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
