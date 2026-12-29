@@ -17,6 +17,7 @@ import {
   serializeContainer,
 } from '../cdn/serialize-utils';
 import { byteToHexUpper } from '../utils/hex';
+import { concatBytes } from '../utils/bytes';
 
 /** CBOR Major Type 2 — indefinite-length byte string (chunked). */
 export class CborIndefiniteByteString extends CborItem {
@@ -79,13 +80,7 @@ export class CborIndefiniteByteString extends CborItem {
     path?: readonly unknown[]
   ): string {
     if ((options?.encodingIndicators ?? 'auto') === 'never') {
-      const totalLen = this.chunks.reduce((sum, c) => sum + c.value.length, 0);
-      const merged = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const chunk of this.chunks) {
-        merged.set(chunk.value, offset);
-        offset += chunk.value.length;
-      }
+      const merged = concatBytes(this.chunks, (c) => c.value);
       return new CborByteString(merged)._toCDN(options, depth);
     }
     const basePath = path ?? [];
@@ -159,13 +154,6 @@ export class CborIndefiniteByteString extends CborItem {
   }
 
   _toJS(_options?: ToJSOptions): unknown {
-    const totalLen = this.chunks.reduce((sum, c) => sum + c.value.length, 0);
-    const result = new Uint8Array(totalLen);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      result.set(chunk.value, offset);
-      offset += chunk.value.length;
-    }
-    return result;
+    return concatBytes(this.chunks, (c) => c.value);
   }
 }

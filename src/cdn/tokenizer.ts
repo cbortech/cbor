@@ -11,6 +11,7 @@ import {
   commentEnd,
   commentMarkerAt,
   type ByteCommentSyntax,
+  type CommentMarker,
 } from '../utils/comments';
 import { positionAt } from '../utils/lines';
 
@@ -111,7 +112,7 @@ type EscapeWarning = [
 
 export interface EdnComment {
   kind: 'line' | 'block';
-  marker: '#' | '//' | '/*' | '/';
+  marker: CommentMarker;
   text: string;
   start: number;
   end: number;
@@ -304,6 +305,17 @@ export class Tokenizer {
     return c;
   }
 
+  private _advanceTo(end: number): void {
+    // Not with `indexOf()`: it would look for a newline behind `end`, too
+    for (let i = this.pos; i < end; i++) {
+      if (this.input.charCodeAt(i) !== 0x0a) continue;
+      this.line++;
+      this.col = this.pos - i; // so that the column after it is 1
+    }
+    this.col += end - this.pos;
+    this.pos = end;
+  }
+
   private _fail(msg: string, line = this.line, col = this.col): never {
     const offset =
       line === this.line && col === this.col
@@ -345,87 +357,27 @@ export class Tokenizer {
         break;
       }
 
-      const c = this._ch();
-
-      // CDN line comment: # to end of line
-      if (c === '#') {
-        const start = this.pos;
-        const line = this.line;
-        const col = this.col;
-        while (!this._eof() && this._ch() !== '\n') this._advance();
-        this.comments.push({
-          kind: 'line',
-          marker: '#',
-          text: this.input.slice(start, this.pos),
-          start,
-          end: this.pos,
-          line,
-          col,
-        });
-        continue;
-      }
-
-      // Comments starting with /
-      if (c === '/') {
-        const next = this.input[this.pos + 1] ?? '';
-        if (next === '/') {
-          // EDN end-of-line comment: // to end of line (§2.1)
-          const start = this.pos;
-          const line = this.line;
-          const col = this.col;
-          this._advance();
-          this._advance();
-          while (!this._eof() && this._ch() !== '\n') this._advance();
-          this.comments.push({
-            kind: 'line',
-            marker: '//',
-            text: this.input.slice(start, this.pos),
-            start,
-            end: this.pos,
-            line,
-            col,
-          });
-          continue;
-        }
-        if (next === '*') {
-          // EDN block comment: /* ... */ (§2.1)
-          const start = this.pos;
-          const line = this.line;
-          const col = this.col;
-          this._advance();
-          this._advance();
-          this._skipBlockCommentStar();
-          this.comments.push({
-            kind: 'block',
-            marker: '/*',
-            text: this.input.slice(start, this.pos),
-            start,
-            end: this.pos,
-            line,
-            col,
-          });
-          continue;
-        }
-        // EDN slash-delimited comment: / ... / (§2.1, first char must not be * or /)
-        const start = this.pos;
-        const line = this.line;
-        const col = this.col;
-        this._advance(); // consume opening /
-        this._skipBlockCommentSlash();
-        this.comments.push({
-          kind: 'block',
-          marker: '/',
-          text: this.input.slice(start, this.pos),
-          start,
-          end: this.pos,
-          line,
-          col,
-        });
-        continue;
-      }
-
-      return;
+      const marker = commentMarkerAt(this.input, this.pos);
+      if (marker === undefined) return;
+      this._readComment(marker);
     }
+  }
+
+  /** Read a comment between tokens (§2.1) into `comments`. */
+  private _readComment(marker: CommentMarker): void {
+    const { input, pos: start, line, col } = this;
+    const end = commentEnd(input, start, marker, { escapes: true });
+    this._advanceTo(end === -1 ? input.length : end);
+    if (end === -1) this._fail('unterminated block comment', line, col);
+    this.comments.push({
+      kind: marker === '#' || marker === '//' ? 'line' : 'block',
+      marker,
+      text: input.slice(start, end),
+      start,
+      end,
+      line,
+      col,
+    });
   }
 
   /**
@@ -553,38 +505,6 @@ export class Tokenizer {
         tokenCol
       );
     return end;
-  }
-
-  /** Skip the rest of a CDN block comment after `/`, up to a closing `/`. */
-  private _skipBlockCommentSlash(): void {
-    const line = this.line,
-      col = this.col - 1;
-    while (!this._eof()) {
-      if (this._ch() === '\\') {
-        this._advance();
-        if (!this._eof()) this._advance();
-        continue;
-      }
-      if (this._ch() === '/') break;
-      this._advance();
-    }
-    if (this._eof()) this._fail('unterminated block comment', line, col);
-    this._advance(); // consume closing /
-  }
-
-  /** Skip the rest of a JSONC block comment after `/*`, up to `*\/`. */
-  private _skipBlockCommentStar(): void {
-    const line = this.line,
-      col = this.col - 2;
-    while (!this._eof()) {
-      if (this._ch() === '*' && (this.input[this.pos + 1] ?? '') === '/') {
-        this._advance();
-        this._advance();
-        return;
-      }
-      this._advance();
-    }
-    this._fail('unterminated block comment', line, col);
   }
 
   /**

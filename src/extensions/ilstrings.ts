@@ -31,21 +31,10 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { escapeAppString } from '../cdn/serialize-utils';
+import { concatBytes } from '../utils/bytes';
 import { utf8Lenient, utf8Strict } from '../utils/utf8';
 
 const textEncoder = new TextEncoder();
-
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
-  }
-  return out;
-}
 
 function buildIndefinite(
   prefix: string,
@@ -79,7 +68,7 @@ function buildIndefinite(
     } else if (item instanceof CborIndefiniteTextString) {
       argText = item.chunks.map((c) => c.value).join('');
     } else if (item instanceof CborIndefiniteByteString) {
-      argBytes = concatBytes(item.chunks.map((c) => c.value));
+      argBytes = concatBytes(item.chunks, (c) => c.value);
     } else {
       throw new SyntaxError(
         `${prefix}<<...>> arguments must be (text or byte) strings`

@@ -43,6 +43,8 @@ import { isTooDeep, maxDepthOf } from './ast/nesting';
 import { MapEntries as _MapEntries } from './mapEntries';
 import { Simple as _Simple } from './simple';
 import { CBOR_TAG, Tag as _Tag } from './tag';
+import { concatBytes } from './utils/bytes';
+import { commentEnd, commentMarkerAt } from './utils/comments';
 
 /**
  * Cache for schemas compiled from CDDL source text passed as the `cddl`
@@ -660,14 +662,7 @@ export class CBOR {
     const byteArrays = [...CBOR.fromCDNSeq(text, options)].map((item) =>
       item.toCBOR(options)
     );
-    const total = byteArrays.reduce((s, b) => s + b.length, 0);
-    const result = new Uint8Array(total);
-    let off = 0;
-    for (const b of byteArrays) {
-      result.set(b, off);
-      off += b.length;
-    }
-    return result;
+    return concatBytes(byteArrays);
   }
 
   /**
@@ -707,14 +702,7 @@ export class CBOR {
     const byteArrays = [...CBOR.fromHexDumpSeq(text, options)].map((item) =>
       item.toCBOR(options)
     );
-    const total = byteArrays.reduce((s, b) => s + b.length, 0);
-    const result = new Uint8Array(total);
-    let off = 0;
-    for (const b of byteArrays) {
-      result.set(b, off);
-      off += b.length;
-    }
-    return result;
+    return concatBytes(byteArrays);
   }
 
   /**
@@ -1026,64 +1014,25 @@ export class CBOR {
   }
 }
 
+/** The comments of CDN, without escapes, and what starts with a dash. */
 function stripHexDumpComments(text: string): string {
   let out = '';
   let i = 0;
-
   while (i < text.length) {
-    const ch = text[i];
-    const next = text[i + 1] ?? '';
-
-    if (ch === '-' && next === '-') {
-      i = skipLineComment(text, i + 2);
-      out += ' ';
+    const isDash = text[i] === '—' || text.startsWith('--', i);
+    // Whatever starts a line comment, it ends like one with `#`
+    const marker = isDash ? '#' : commentMarkerAt(text, i);
+    if (marker === undefined) {
+      out += text[i++];
       continue;
     }
-
-    if (ch === '—') {
-      i = skipLineComment(text, i + 1);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '#') {
-      i = skipLineComment(text, i + 1);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      i = skipLineComment(text, i + 2);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      const end = text.indexOf('*/', i + 2);
-      if (end < 0) throw new SyntaxError('Unterminated comment in hex dump');
-      out += whitespaceLike(text.slice(i, end + 2));
-      i = end + 2;
-      continue;
-    }
-
-    if (ch === '/') {
-      const end = text.indexOf('/', i + 1);
-      if (end < 0) throw new SyntaxError('Unterminated comment in hex dump');
-      out += whitespaceLike(text.slice(i, end + 1));
-      i = end + 1;
-      continue;
-    }
-
-    out += ch;
-    i++;
+    const end = commentEnd(text, i, marker);
+    if (end === -1) throw new SyntaxError('Unterminated comment in hex dump');
+    const isLine = marker === '#' || marker === '//';
+    out += isLine ? ' ' : whitespaceLike(text.slice(i, end));
+    i = end;
   }
-
   return out;
-}
-
-function skipLineComment(text: string, start: number): number {
-  const end = text.indexOf('\n', start);
-  return end < 0 ? text.length : end;
 }
 
 function whitespaceLike(text: string): string {

@@ -44,6 +44,7 @@ import { CborTextString } from '../ast/CborTextString';
 import { CborByteString } from '../ast/CborByteString';
 import { CborSimple } from '../ast/CborSimple';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
+import { bytesEqual } from '../utils/bytes';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
@@ -674,8 +675,7 @@ function sameItem(a: CborItem, b: CborItem): boolean {
     return (
       b instanceof CborByteString &&
       a.encodingWidth === undefined &&
-      a.value.length === b.value.length &&
-      a.value.every((byte, i) => byte === b.value[i])
+      bytesEqual(a.value, b.value)
     );
   for (const type of [CborTextString, CborUint, CborNint])
     if (a instanceof type)

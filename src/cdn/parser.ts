@@ -50,6 +50,7 @@ import { parseHexFloat } from '../utils/hexfloat';
 import { hexToBytes } from '../utils/hex';
 import { LineIndex } from '../utils/lines';
 import { base64ToBytes } from '../utils/base64';
+import { concatBytes } from '../utils/bytes';
 import { float64ToFloat16Bits, float16BitsToFloat64 } from '../utils/float16';
 import {
   isDefaultExtension,
@@ -2142,7 +2143,7 @@ class CDNParser {
         start?: number;
         end?: number;
       }>;
-      const concat = this._concatBytes(byteParts.map((p) => p.bytes));
+      const concat = concatBytes(byteParts, (p) => p.bytes);
       const ew = this.consumeEncodingIndicator(() => BigInt(concat.length));
       return new CborByteString(concat, {
         ednEncoding,
@@ -2164,7 +2165,7 @@ class CDNParser {
     const flushPending = () => {
       if (pending.length > 0) {
         const node = new CborByteString(
-          this._concatBytes(pending.map((p) => p.bytes)),
+          concatBytes(pending, (p) => p.bytes),
           {
             // A single fragment (no merge across a real `+`) still needs its
             // own source spelling preserved — e.g. the sole byte atom
@@ -2217,17 +2218,6 @@ class CDNParser {
     flushPending();
 
     return new CborEllipsis(items, realBoundary);
-  }
-
-  private _concatBytes(parts: Uint8Array[]): Uint8Array {
-    const total = parts.reduce((n, p) => n + p.byteLength, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) {
-      out.set(p, off);
-      off += p.byteLength;
-    }
-    return out;
   }
 
   private parseSimple(): CborSimple {
