@@ -101,6 +101,7 @@ import {
   type ERefArrayScope,
   type ERefPosition,
 } from '../cddl/eRefScope';
+import { bytesEqual } from '../utils/bytes';
 
 export const PREFIX_EREF = 'e';
 
@@ -644,7 +645,7 @@ function expandEmbedded(
   const node = new CborEmbeddedCBOR(items, {
     encodingWidth: bytes.encodingWidth,
   });
-  if (!sameBytes(node.toCBOR(), bytes.toCBOR())) return undefined;
+  if (!bytesEqual(node.toCBOR(), bytes.toCBOR())) return undefined;
   node.start = bytes.start;
   node.end = bytes.end;
   node.comments = bytes.comments;
@@ -710,10 +711,6 @@ function decodeSequence(
     offset = item.end!;
   }
   return items;
-}
-
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
 /**

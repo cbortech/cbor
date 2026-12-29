@@ -24,6 +24,7 @@ import { CborArray } from '../ast/CborArray';
 import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
+import { bytesEqual, concatBytes } from '../utils/bytes';
 
 /**
  * The integer value of a node, including bignums (tags 2/3): CDDL *values*
@@ -66,35 +67,11 @@ export function textValue(item: CborItem): string | undefined {
  */
 export function byteValue(item: CborItem): Uint8Array | undefined {
   if (item instanceof CborByteString) return item.value;
-  if (item instanceof CborIndefiniteByteString) {
-    const parts = item.chunks.map((c) => c.value);
-    const total = parts.reduce((n, p) => n + p.length, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) {
-      out.set(p, off);
-      off += p.length;
-    }
-    return out;
-  }
-  if (item instanceof CborEmbeddedCBOR) {
-    const parts = item.items.map((i) => i.toCBOR());
-    const total = parts.reduce((n, p) => n + p.length, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) {
-      out.set(p, off);
-      off += p.length;
-    }
-    return out;
-  }
+  if (item instanceof CborIndefiniteByteString)
+    return concatBytes(item.chunks, (c) => c.value);
+  if (item instanceof CborEmbeddedCBOR)
+    return concatBytes(item.items.map((i) => i.toCBOR()));
   return undefined;
-}
-
-export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
 }
 
 /** CDDL value equality of two CBOR AST nodes (see module doc). */

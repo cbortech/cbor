@@ -1,8 +1,9 @@
 /**
- * The comments of draft-ietf-cbor-edn-literals §2.1 within byte literals and
- * app-strings, for all that has to find them: reading the bytes, and leaving
- * out or taking out the comments when a literal is written again. Where they
- * don't agree, a part of the bytes becomes a comment or the other way round.
+ * The comments of draft-ietf-cbor-edn-literals §2.1, for all that has to find
+ * them: between the tokens, within byte literals and app-strings, and in hex
+ * dumps. A literal is read, and its comments are left out or taken out when it
+ * is written again. Where these don't agree, a part of the bytes becomes a
+ * comment or the other way round.
  */
 
 /**
@@ -16,12 +17,14 @@ export type ByteCommentSyntax = 'full' | 'hash-only' | 'in-string';
 export type CommentMarker = '#' | '//' | '/*' | '/';
 
 export interface CommentRules {
-  /**
-   * The quote that ends the literal, if it is read from there: `\` escapes the
-   * character after it then. In a raw literal it has no meaning, nor in the
-   * value of a string.
-   */
+  /** The quote that ends the literal, if the comment is read from there. */
   quote?: string;
+  /**
+   * Whether `\` escapes the character after it, which is the default if there
+   * is a `quote`. It does between tokens, too, but has no meaning in a raw
+   * literal, in the value of a string, or in a hex dump.
+   */
+  escapes?: boolean;
 }
 
 /** What kind of comment starts at `i`, if any. */
@@ -45,7 +48,7 @@ export function commentEnd(
   text: string,
   start: number,
   marker: CommentMarker,
-  { quote }: CommentRules = {}
+  { quote, escapes = quote !== undefined }: CommentRules = {}
 ): number {
   let i = start + marker.length;
   if (marker === '/*') {
@@ -53,6 +56,10 @@ export function commentEnd(
     return end === -1 ? -1 : end + 2;
   }
   const isBlock = marker === '/';
+  if (!isBlock && quote === undefined) {
+    const end = text.indexOf('\n', i);
+    return end === -1 ? text.length : end;
+  }
   for (; i < text.length; i++) {
     const ch = text[i];
     if (isBlock) {
@@ -60,8 +67,7 @@ export function commentEnd(
     } else if (ch === '\n' || ch === quote) {
       return i;
     }
-    if (ch === '\\' && quote !== undefined && (isBlock || text[i + 1] !== '\n'))
-      i++;
+    if (ch === '\\' && escapes && (isBlock || text[i + 1] !== '\n')) i++;
   }
   return isBlock ? -1 : text.length;
 }

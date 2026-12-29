@@ -33,13 +33,8 @@ import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { maxUnusedDepthOf } from '../ast/nesting';
 import { autoSelectFloatPrecision } from '../cbor/encode';
-import {
-  textValue,
-  byteValue,
-  bytesEqual,
-  intValueOf,
-  describeInt,
-} from './equal';
+import { textValue, byteValue, intValueOf, describeInt } from './equal';
+import { bytesEqual } from '../utils/bytes';
 import type {
   CddlValidationError,
   CddlValidationWarning,
