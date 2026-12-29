@@ -1,5 +1,5 @@
 import type { CddlRef, CddlType1, CddlType2 } from './ast';
-import type { CddlEnv } from './validator';
+import type { CddlEnv } from './validation/context';
 
 /**
  * Identifies types by what they are, not by where they are written, with

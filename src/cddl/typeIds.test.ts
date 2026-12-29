@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import type { CddlRef } from './ast';
 import { compile } from './schema';
 import { TypeIds } from './typeIds';
-import type { CddlEnv } from './validator';
+import type { CddlEnv } from './validation/context';
 
 /** The reference that rule `name` consists of. */
 function refOf(cddl: string, name = 'r'): CddlRef {

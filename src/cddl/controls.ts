@@ -465,7 +465,7 @@ const stripParens = (t2: CddlType2): CddlType2 => {
  * either form may be parenthesized, e.g. `.feature (["x", "detail"])`.
  */
 export const featureName = (
-  deps: ControlDeps,
+  deps: Pick<ControlDeps, 'resolveValue'>,
   controller: CddlType2
 ): string | undefined => {
   let t2 = stripParens(controller);

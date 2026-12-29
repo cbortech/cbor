@@ -37,7 +37,7 @@
  * *Within* one alternative, though, an open/wildcard member key (e.g. a
  * `* tstr => any` catch-all, RFC 9290's own idiom for "any other field") no
  * longer blocks every name in that same alternative — only a member key at
- * or after it in the alternative's own declared order. `cddl/validator.ts`
+ * or after it in the alternative's own declared order. `validation/maps.ts`
  * assigns each wire key to a group entry in declaration order — an entry
  * earlier in the source gets first claim on any key it can match, before a
  * later, more permissive one (the wildcard) ever sees it, and only passes
@@ -102,12 +102,10 @@ import type {
 import type { CborItem } from '../ast/CborItem';
 import { getERefTables, literalIntOfType } from './eref';
 import { getPreludeRules } from './prelude';
-import {
-  itemMatchesType,
-  plainTextSpelling,
-  typesOfBody,
-  type ValidateOptions,
-} from './validator';
+import { itemMatchesType } from './validator';
+import { plainTextSpelling } from './validation/mapGroups';
+import type { ValidateOptions } from './validation/options';
+import { typesOfBody } from './validation/rules';
 import {
   GroupShapes,
   alwaysBefore,
@@ -503,7 +501,7 @@ function boundNames(
  * binding — e.g. a wildcard `* tstr => any` catch-all, or a key qualified by
  * a range/control operator. An alternative with such an entry is *open*.
  *
- * CDDL map-group matching in this library (`cddl/validator.ts`'s own
+ * CDDL map-group matching in this library (`validation/maps.ts`'s own
  * `exploreMap`) assigns each wire key to a group entry *in declaration
  * order*: an earlier entry of an alternative gets first claim on any wire
  * key it can match, before a later, more permissive entry (a wildcard, say)

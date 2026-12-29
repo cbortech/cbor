@@ -15,7 +15,7 @@ import {
   type ERefScope,
 } from './eRefScope';
 import { membersByIndex, type Shape } from './shape';
-import { plainTextMemberKeys } from './validator';
+import { plainTextMemberKeys } from './validation/mapGroups';
 
 describe('resolveRootScope / scopeNameToValue', () => {
   test('resolves the root rule and its own &(name: value) member keys', () => {
@@ -642,7 +642,7 @@ describe('resolveValueEnumName', () => {
 });
 
 describe('a named entry declared before a wildcard, in the same alternative, is safe (RFC 9290-style "any other field" idiom)', () => {
-  // cddl/validator.ts's own exploreMap assigns each wire key to a group entry
+  // exploreMap() in validation/maps.ts assigns each wire key to a group entry
   // greedily, in *declaration order* — an earlier entry always gets first
   // claim on a key it can match, before a later, more permissive one (a
   // wildcard) ever sees it (exploreMap's own doc: "put wildcard members last").
@@ -714,7 +714,7 @@ describe("respectDeclarationOrder: false — fromJS()'s own string-key conversio
   // A name declared before a same-alternative wildcard is safe to *annotate*
   // an already-decoded integer with (the wildcard, matched against a wire
   // key of a different, incompatible type or claimed after the named entry
-  // by validator.ts's own greedy matching, could never have consumed it
+  // by the validator's own greedy matching, could never have consumed it
   // first). But converting a JS *string* property into that name's integer
   // value is a different question: if the wildcard's own key type also
   // matches text, that exact string is just as validly the wildcard's own
