@@ -9,6 +9,7 @@ import { CborByteString } from '../ast/CborByteString';
 import { CborArray } from '../ast/CborArray';
 import { CborSimple } from '../ast/CborSimple';
 import { CborTag } from '../ast/CborTag';
+import type { CborItem } from '../ast/CborItem';
 
 // ─── cri'…' — bare CRI array ──────────────────────────────────────────────────
 
@@ -414,6 +415,87 @@ describe('cri — preserveAppPrefix', () => {
         preserveNumberFormat: false,
       })
     ).toBe('99([-4,["example","com"],[""]])');
+  });
+});
+
+describe('cri — encoding indicators and generic notation', () => {
+  test.each([
+    ["cri'/a'", "cri'/a'_i"],
+    ["CRI'/a'", "CRI'/a'_0"],
+    ['99([true,[1]])', '99_0([_i true,[_i 1_i]])'],
+  ])('encodingIndicators: always: %s', (cdn, expected) => {
+    expect(CBOR.format(cdn, { encodingIndicators: 'always' })).toBe(expected);
+  });
+
+  test('encodingIndicators applies to a map in raw tag notation', () => {
+    // A map, of which the parser doesn't note where the indicators are
+    const format = (encodingIndicators: 'always' | 'never') =>
+      CBOR.format('99([0x5_1, {1_1: 2}])', {
+        preserveAppPrefix: true,
+        encodingIndicators,
+      });
+    expect(format('never')).toBe('99([5,{1:2}])');
+    expect(format('always')).toBe('99_0([_i 5_1,{_i 1_1:2_i}])');
+  });
+
+  test.each([
+    // The same bytes as without it
+    ['i', (node: CborItem) => node],
+    // What was parsed is only known for the node itself
+    [1, (node: CborItem) => new Proxy(node, {})],
+  ] as const)('width %s set on the array after parsing', (width, wrap) => {
+    for (const cdn of ["CRI'/a'", "CRI<<'/a'>>"]) {
+      const node = wrap(CBOR.fromCDN(cdn)) as CborTaggedCriExt;
+      (node.content as CborArray).encodingWidth = width;
+      const text = node.toCDN({ preserveAppPrefix: true });
+      expect(text).toBe(`99(cri'/a'_${width})`);
+      expect(CBOR.fromCDN(text).toCBOR()).toEqual(node.toCBOR());
+    }
+  });
+
+  test('width of the array in raw tag notation', () => {
+    const cdn = '99([_1 -4, ["a"]])';
+    expect(CBOR.format(cdn)).toBe("99(cri'https://a'_1)");
+    expect(CBOR.format(cdn, { preserveAppPrefix: true })).toBe(cdn);
+  });
+
+  test('raw tag notation keeps app-strings in content that is no CRI', () => {
+    expect(
+      CBOR.format("99([0x5, dt'1970-01-01T00:00:02Z'])", {
+        preserveAppPrefix: true,
+        preserveNumberFormat: false,
+      })
+    ).toBe("99([5,dt'1970-01-01T00:00:02Z'])");
+  });
+
+  describe('options from a class', () => {
+    // What a class instance inherits is lost in a copy with `{ ...options }`
+    class Options {
+      get encodingIndicators() {
+        return 'never' as const;
+      }
+    }
+    class Generic extends Options {
+      appPrefix = false;
+    }
+    class RawTag extends Options {
+      preserveAppPrefix = true;
+      preserveNumberFormat = false;
+    }
+
+    test.each([
+      ["cri'/a'_1", '[true,["a"]]'],
+      ["CRI'/a'_1", '99([true,["a"]])'],
+    ])('appPrefix: false: %s', (cdn, expected) => {
+      expect(CBOR.fromCDN(cdn).toCDN(new Generic())).toBe(expected);
+    });
+
+    test('content that is no CRI', () => {
+      const node = CBOR.fromCDN('99_1([5_1])');
+      expect(node).toBeInstanceOf(CborTaggedCriExt);
+      expect(node.toCDN(new Options())).toBe('99([5])');
+      expect(node.toCDN(new RawTag())).toBe('99([5])');
+    });
   });
 });
 
