@@ -1,9 +1,12 @@
 /**
- * Shared UTF-8 decoders — constructing one per call is measurably expensive.
+ * Shared UTF-8 encoder and decoders — constructing one per call is measurably
+ * expensive.
  *
  * `ignoreBOM: true` *keeps* a U+FEFF at the start. The default is to drop it,
  * which is meant for the start of a file; in a string it is content.
  */
+
+export const textEncoder = new TextEncoder();
 
 /** Throws a `TypeError` for invalid UTF-8. */
 export const utf8Strict = new TextDecoder('utf-8', {
