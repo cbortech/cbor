@@ -30,7 +30,7 @@ import { CborIndefiniteTextString } from '../ast/CborIndefiniteTextString';
 import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
-import { escapeAppString } from '../cdn/serialize-utils';
+import { escapeAppString } from '../cdn/serializing/literals';
 import { concatBytes } from '../utils/bytes';
 import { utf8Lenient, utf8Strict } from '../utils/utf8';
 

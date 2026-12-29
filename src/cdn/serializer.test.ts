@@ -3,7 +3,7 @@ import type { ToCDNOptions, FromCDNOptions } from '../types';
 import { toCDN } from './serializer';
 import { parseCDN } from './parser';
 import { tokenizeLenient } from './index';
-import { convertCommentText } from './serialize-utils';
+import { convertCommentText } from './serializing/comments';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';

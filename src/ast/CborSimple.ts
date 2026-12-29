@@ -3,7 +3,8 @@ import { CborItem } from './CborItem';
 import { Simple } from '../simple';
 import { MT_SIMPLE, AI_1BYTE } from '../cbor/constants';
 import type { CborWriter } from '../cbor/encode';
-import { encloseWithComments, showsComments } from '../cdn/serialize-utils';
+import { showsComments } from '../cdn/serializing/comments';
+import { encloseWithComments } from '../cdn/serializing/containers';
 
 /**
  * CBOR Major Type 7 — simple value (0–255).

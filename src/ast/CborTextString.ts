@@ -12,21 +12,25 @@ import { parseCDN } from '../cdn/parser';
 // only needs token offsets so string formatting can split without changing text.
 import { Tokenizer, type TokenType, type SqstrToken } from '../cdn/tokenizer';
 import {
-  escapeString,
-  indentOf,
-  resolveIndent,
-  resolveEiSuffix,
-  canonicalEncodingWidth,
   convertCommentText,
   commentsOutsideGaps,
   groupCommentsByGap,
-  isMultiWordText,
-  joinAppSeqParts,
-  pushAll,
   shouldEmitComments,
   keepingCommentedParts,
   resolveCommentStyle,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from '../cdn/serializing/indicators';
+import {
+  indentOf,
+  resolveIndent,
+  joinAppSeqParts,
+} from '../cdn/serializing/layout';
+import { escapeString } from '../cdn/serializing/literals';
+import { isMultiWordText } from '../cdn/serializing/multiWord';
+import { pushAll } from '../utils/arrays';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
 import { utf8Lenient } from '../utils/utf8';
@@ -690,7 +694,7 @@ function collectCdnBreakpoints(
   };
 
   // Chain-aware multi-word tracking for `+`-concatenation, mirroring
-  // isMultiWordTokenRange's chain handling in serialize-utils.ts:
+  // isMultiWordTokenRange's chain handling in multiWord.ts:
   // `"one " + "word"` denotes one 2-word text string, not two 1-word ones,
   // so checking each TSTR individually (as every other token type in this
   // scan is checked, immediately, in isolation) under-counts. `chainKind`
@@ -746,7 +750,7 @@ function collectCdnBreakpoints(
   // (`... + (_ "a")`, `... + [1, 2]`, ...) — only an ellipsis-led chain's
   // continuations can be arbitrary value shapes at all (the restricted
   // string/byte-literal-led grammar never allows one), matching
-  // consumeOneItem's recursive handling in serialize-utils.ts. Pushing
+  // consumeOneItem's recursive handling in multiWord.ts. Pushing
   // saves the outer chain exactly as it was and resets the live
   // `chainKind`/etc. variables to a *fresh*, empty chain — the bracket's own
   // content is scanned completely normally against that fresh chain (its
@@ -1164,7 +1168,7 @@ function collectCdnBreakpoints(
         // text-leading chain doesn't get its own independent say — the
         // combined word count, computed once the chain ends, is what
         // decides it, exactly like isMultiWordTokenRange's chain decoding
-        // in serialize-utils.ts (`"a" + h'62'` merges to `"ab"`, one word,
+        // in multiWord.ts (`"a" + h'62'` merges to `"ab"`, one word,
         // and must not be disqualified just because one part happened to
         // be spelled as `h'62'`). APP_STRING never participates in
         // concatenation (draft-25 §5.1), so it never continues one; `BYTES_HEX_ELIDED`'s
@@ -1199,7 +1203,7 @@ function collectCdnBreakpoints(
         // stands alone — a byte-leading chain is never re-spelled as one
         // bare `sqstr`, so it disqualifies the same way a lone prefixed
         // literal already does, independent of chain length (see
-        // serialize-utils.ts's isMultiWordTokenRange for the same
+        // multiWord.ts's isMultiWordTokenRange for the same
         // reasoning) — but *not* when it's really a continuation of a
         // text-leading chain, handled above instead.
         const top = stack[stack.length - 1];
@@ -1225,7 +1229,7 @@ function collectCdnBreakpoints(
       // An elision-chain link (`"a" + ...`, or leading — `... + "b"`, an
       // unknown prefix concatenated with a known suffix — CDN's notation
       // for a value with a part deliberately omitted; see
-      // serialize-utils.ts's `CHAIN_ATOM_TYPES` for the same grammar,
+      // multiWord.ts's `CHAIN_ATOM_TYPES` for the same grammar,
       // accepted both as a chain's own first value and as any later
       // continuation). Either way its missing content makes the *combined*
       // word count of the whole chain unknowable, never just this part's —
@@ -1369,7 +1373,7 @@ const CLOSE_TOKENS = new Set<TokenType>([
 ]);
 
 // Token types that can appear as one part of a `+`-concatenation chain
-// (draft-25 §5.1) — mirrors `STRINGISH_TYPES` in serialize-utils.ts.
+// (draft-25 §5.1) — like `CHAIN_ATOM_TYPES` in multiWord.ts, without `ELLIPSIS`.
 const STRINGISH_CHAIN_TYPES = new Set<TokenType>([
   'TSTR',
   'RAWSTRING',

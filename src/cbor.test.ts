@@ -1097,6 +1097,31 @@ describe('CBOR.format()', () => {
     ).toBe("b1<<h'01', h'02'>>");
   });
 
+  test('modernConcat: true is as deep as what it is in, if it has comments', () => {
+    expect(
+      CBOR.format('[["a" + /c/ "b", h\'01\' + /d/ h\'02\']]', {
+        indent: 2,
+        preserveComments: true,
+        preserveByteString: true,
+        preserveConcatenation: true,
+        modernConcat: true,
+      })
+    ).toBe(`[
+  [
+    t1<<
+      "a",
+      /c/
+      "b"
+    >>,
+    b1<<
+      h'01',
+      /d/
+      h'02'
+    >>
+  ]
+]`);
+  });
+
   test('modernConcat: true falls back to + when appPrefix is false', () => {
     expect(
       CBOR.format('"a" + "b"', {
@@ -2022,7 +2047,7 @@ describe('CBOR.format()', () => {
     // unconditionally for *any* BYTES_HEX/etc token, even one that's really
     // just a continuation of an already-merging text-leading chain — so
     // `"a" + h'62'` (merges to "ab", one word) was wrongly disqualified
-    // under the strict rule despite serialize-utils.ts's isMultiWordTokenRange
+    // under the strict rule despite multiWord.ts's isMultiWordTokenRange
     // correctly reporting it as not multi-word. The unconditional check now
     // only applies when this token actually fixes the chain's element type
     // (byte-leading, or standalone) — not when it's a continuation of a
@@ -2036,7 +2061,7 @@ describe('CBOR.format()', () => {
     ).toBe('"[\\"a\\" + h\'62\']"');
     // The same fix also makes a leading-ellipsis chain with a byte
     // continuation correctly indeterminate *by word count* under the
-    // strict rule too, matching serialize-utils.ts — but it still
+    // strict rule too, matching multiWord.ts — but it still
     // disqualifies here, for the unrelated "elision chain is secretly a
     // nested container" reason a later round adds (see the elision-chain
     // container test below), so this still ends up multi-line overall.
@@ -2091,7 +2116,7 @@ describe('CBOR.format()', () => {
   });
 
   test("splitCdn: an elision chain's continuation may be any value shape (collectCdnBreakpoints already handles this via its bracket-frame stack)", () => {
-    // Unlike serialize-utils.ts's flat, index-based consumeOneItem (which
+    // Unlike multiWord.ts's flat, index-based consumeOneItem (which
     // needed an explicit recursive fix above), collectCdnBreakpoints scans
     // token-by-token with its own bracket-frame stack, so a nested value
     // like `(_ "a")` is already handled as its own independent
@@ -2144,7 +2169,7 @@ describe('CBOR.format()', () => {
   test("splitCdn: an ellipsis-led chain's poisoned state survives a bracketed continuation and resumes if a further `+` follows", () => {
     // `... + (_ "a") + "two words"` is one continuous elision chain — the
     // bracketed `(_ "a")` is just one continuation value among several, per
-    // consumeOneItem's recursive handling in serialize-utils.ts. But
+    // consumeOneItem's recursive handling in multiWord.ts. But
     // collectCdnBreakpoints's chainCanContinueHere didn't treat a bracket
     // opener as a valid way to keep the chain going, so it finalized right
     // before `(_ "a")` — losing the poisoned (indeterminate) state — and

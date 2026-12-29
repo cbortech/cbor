@@ -1007,8 +1007,8 @@ export interface FromJSOptions {
  * more than once for a reason `toJS()`'s never does: the layout of a
  * container (does an entry fit on one line? does it show comments?) also
  * depends on the options of its entries, which are asked for again when they
- * are needed (see `serializeContainer` in `cdn/serialize-utils.ts`). An entry
- * is only rendered once, though. Write this callback as a pure function of
+ * are needed (see `serializeContainer` in `cdn/serializing/containers.ts`). An
+ * entry is only rendered once, though. Write this callback as a pure function of
  * `item`/`ctx`, the same guidance as `ItemContext`'s own, for the same
  * reason: it must not assume, or count, how many times it runs.
  */

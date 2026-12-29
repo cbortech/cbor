@@ -14,8 +14,8 @@ import type {
   ReadonlyToCDNOptions,
 } from '../types';
 import { CBOR_OMIT } from '../types';
+import { decideTaggedAppSeqRendering } from '../cdn/serializing/appSeqSource';
 import {
-  decideTaggedAppSeqRendering,
   formatTrailingComments,
   splitLeadingComments,
   resolveCommentStyle,
@@ -23,7 +23,7 @@ import {
   ADDED_COMMENTS,
   IN_CHAIN,
   type RenderedCdn,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
 import { CborWriter } from '../cbor/encode';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 
@@ -668,7 +668,7 @@ export abstract class CborItem {
    * such a string onto the container's own line, even though the entry
    * itself has no nested array/map, since a multi-word string reads better
    * with room of its own. See `isMultiWordText()`/`isMultiWordByteString()`
-   * in `cdn/serialize-utils.ts`. Takes `options` because whether a byte
+   * in `cdn/serializing/multiWord.ts`. Takes `options` because whether a byte
    * string even renders as text (`'...'`) rather than a prefixed literal
    * (`h'...'`, `b64'...'`, ...) depends on the `sqstr` option.
    *

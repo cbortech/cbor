@@ -21,7 +21,7 @@ import {
 } from '../../utils/float16';
 import { textEncoder } from '../../utils/utf8';
 import { CdnSyntaxError } from '../errors';
-import { pushAll } from '../serialize-utils';
+import { pushAll } from '../../utils/arrays';
 import type { Token, TokenType, Tokenizer } from '../tokenizer';
 import { MISSING_EXTENSION_HINTS } from './hints';
 import { syntaxErrorAt, tokenPosition } from './positions';

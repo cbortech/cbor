@@ -16,7 +16,7 @@ import { addComments } from './parsing/comments';
 import { CDNParser } from './parsing/items';
 import { tokenPosition } from './parsing/positions';
 import { ParserState } from './parsing/state';
-import { shouldEmitComments } from './serialize-utils';
+import { shouldEmitComments } from './serializing/comments';
 import { Tokenizer, type Token } from './tokenizer';
 
 /**

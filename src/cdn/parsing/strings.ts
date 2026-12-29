@@ -11,7 +11,8 @@ import { concatBytes } from '../../utils/bytes';
 import { hexToBytes } from '../../utils/hex';
 import { textEncoder, utf8Lenient, utf8Strict } from '../../utils/utf8';
 import { CdnSyntaxError } from '../errors';
-import { pushAll, type ByteCommentSyntax } from '../serialize-utils';
+import { pushAll } from '../../utils/arrays';
+import type { ByteCommentSyntax } from '../../utils/comments';
 import type { SqstrToken, Token } from '../tokenizer';
 import { ParserState } from './state';
 

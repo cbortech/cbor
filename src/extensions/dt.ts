@@ -24,13 +24,15 @@ import { CborTag } from '../ast/CborTag';
 import type { EncodingWidth } from '../cbor/encode';
 import { autoSelectFloatPrecision } from '../cbor/encode';
 import {
-  resolveEiSuffix,
-  canonicalEncodingWidth,
-  floatSuffix,
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/appSeqSource';
+import {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+  floatSuffix,
+} from '../cdn/serializing/indicators';
 import { stringFromAppSequence } from './app-sequence';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

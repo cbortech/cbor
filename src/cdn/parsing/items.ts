@@ -36,7 +36,8 @@ import {
 } from '../../utils/float16';
 import { LineIndex } from '../../utils/lines';
 import { CdnSyntaxError } from '../errors';
-import { canonicalEncodingWidth, pushAll } from '../serialize-utils';
+import { pushAll } from '../../utils/arrays';
+import { canonicalEncodingWidth } from '../serializing/indicators';
 import type { Token, Tokenizer } from '../tokenizer';
 import {
   appSeqSourceFeatures,

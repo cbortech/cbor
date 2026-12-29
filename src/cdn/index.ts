@@ -22,13 +22,15 @@ export type { Token, TokenType, EdnComment } from './tokenizer';
 export { CdnSyntaxError } from './errors';
 
 export {
-  resolveEiSuffix,
-  canonicalEncodingWidth,
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
-} from './serialize-utils';
-export type { AppSeqRenderDecision } from './serialize-utils';
+  type AppSeqRenderDecision,
+} from './serializing/appSeqSource';
+export {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from './serializing/indicators';
 
 export interface TokenizeResult {
   /** Scanned tokens in source order, excluding the final EOF token. */

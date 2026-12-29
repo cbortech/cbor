@@ -13,21 +13,25 @@ import {
   type EncodingWidth,
 } from '../cbor/encode';
 import {
-  serializeBytes,
-  isMultiWordByteString,
-  resolveEiSuffix,
-  resolveIndent,
-  joinConcatParts,
-  joinAppSeqParts,
-  canonicalEncodingWidth,
-  stripByteLiteralComments,
   commentsOutsideGaps,
   danglingCommentsByGap,
   shouldEmitComments,
   keepingCommentedParts,
   resolveCommentStyle,
-  type ByteCommentSyntax,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from '../cdn/serializing/indicators';
+import {
+  resolveIndent,
+  joinConcatParts,
+  joinAppSeqParts,
+} from '../cdn/serializing/layout';
+import { stripByteLiteralComments } from '../cdn/serializing/literalComments';
+import { serializeBytes } from '../cdn/serializing/literals';
+import { isMultiWordByteString } from '../cdn/serializing/multiWord';
+import type { ByteCommentSyntax } from '../utils/comments';
 
 /**
  * A preserved literal source, with any embedded comment stripped unless

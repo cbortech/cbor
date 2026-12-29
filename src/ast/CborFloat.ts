@@ -7,11 +7,9 @@ import type {
 import { CborItem } from './CborItem';
 import { MT_SIMPLE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from '../cbor/constants';
 import { autoSelectFloatPrecision, type CborWriter } from '../cbor/encode';
-import {
-  floatValueToString,
-  floatSuffix,
-  resolveIndent,
-} from '../cdn/serialize-utils';
+import { floatSuffix } from '../cdn/serializing/indicators';
+import { resolveIndent } from '../cdn/serializing/layout';
+import { floatValueToString } from '../cdn/serializing/literals';
 import { floatToHexFloat } from '../utils/hexfloat';
 import { bytesToHex } from '../utils/hex';
 

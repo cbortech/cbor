@@ -68,8 +68,8 @@ import type { EncodingWidth } from '../cbor/encode';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  escapeAppString,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { escapeAppString } from '../cdn/serializing/literals';
 import { getERefTables } from '../cddl/eref';
 import type { CddlSchema } from '../cddl/schema';
 import type { CddlType, CddlType1 } from '../cddl/ast';
