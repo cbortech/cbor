@@ -37,8 +37,9 @@ Fetch the CSV files with:
 npm run fetch-test-vectors -- edn-abnf
 ```
 
-This clones the upstream repository into a temporary directory and copies
-the relevant `tests/*.csv` files into this directory. (Equivalent to cloning
+This clones the upstream repository, at the commit that is set in
+`scripts/fetch-test-vectors.mjs` (add `--latest` for the newest one), into a temporary
+directory and copies the relevant `tests/*.csv` files into this directory. (Equivalent to cloning
 https://github.com/cabo/edn-abnf.git and copying its `tests/` CSV files here
 by hand.)
 

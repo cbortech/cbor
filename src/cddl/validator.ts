@@ -69,8 +69,8 @@ import { TypeIds } from './typeIds';
 export interface ValidateOptions {
   /**
    * Recursion guard for rule references and nested groups (default 256). With
-   * a higher value, validation can fail with the `RangeError` that the
-   * JavaScript engine throws when the call stack is used up.
+   * a higher value, validation can fail with the error that the JavaScript
+   * engine throws when the call stack is used up.
    */
   maxDepth?: number;
   /** Total backtracking step budget (default 1e6). */

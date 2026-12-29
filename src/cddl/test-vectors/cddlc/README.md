@@ -28,10 +28,11 @@ Fetch the corpus with:
 npm run fetch-test-vectors -- cddlc
 ```
 
-This clones the upstream repository into a temporary directory and copies
-its `data/` and `test/` directories into this directory. (Equivalent to
-cloning https://github.com/cabo/cddlc.git and copying those directories here
-by hand.)
+This clones the upstream repository, at the commit that is set in
+`scripts/fetch-test-vectors.mjs` (add `--latest` for the newest one), into a temporary
+directory and copies its `data/` and `test/` directories into this directory.
+(Equivalent to cloning https://github.com/cabo/cddlc.git and copying those
+directories here by hand.)
 
 Then run:
 

@@ -626,9 +626,10 @@ CBOR.fromCDN('[[[1]]]', { maxDepth: 2 });
 // CdnSyntaxError: ... items are nested more than 2 levels deep ...
 ```
 
-With a higher value, any operation on such an item can fail with the
-`RangeError` of the JavaScript engine. How many levels are possible depends on
-the engine and on the item; it can be less than 1,000.
+With a higher value, any operation on such an item can fail with the error that
+the JavaScript engine throws when the call stack is used up (a `RangeError` in
+most of them). How many levels are possible depends on the engine and on the
+item; it can be less than 1,000.
 
 An app-sequence counts as what it stands for: `t1<<"a">>` is a string, so it is no
 level. There is a separate, higher limit for notation like this, which allows

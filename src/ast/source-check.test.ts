@@ -172,7 +172,10 @@ describe('output after changing the contents of a parsed node', () => {
     );
   });
 
-  test.each([1, 2000])('a Buffer of %i bytes', (length) => {
+  // Its `slice()` doesn't copy. Only Node.js has it, but these tests also run
+  // in browsers.
+  const hasBuffer = typeof Buffer !== 'undefined';
+  test.runIf(hasBuffer).each([1, 2000])('a Buffer of %i bytes', (length) => {
     const value = Buffer.alloc(length);
     const node = new CborByteString(value, { ednSource: 'source' });
     expect(node.toCDN({ preserveByteString: true })).toBe('source');

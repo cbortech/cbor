@@ -574,8 +574,10 @@ describe('content of byte strings that a CDDL schema describes', () => {
         outcome(`r = [int, ${type} / bstr]`, `[1, ${deep}]`, undefined)
       ).toMatchObject({ path: '/1', start: 4, end: 4 + deep.length });
       // The same if the limit is so high that the call stack is used up
+      // (a `RangeError`, but an `InternalError` in Firefox)
       const error = outcome(map, `{${bytes(100_000)}: 2}`, 200_000);
-      expect(error).toBeInstanceOf(RangeError);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toMatch(/call stack|recursion/);
     }
   );
 

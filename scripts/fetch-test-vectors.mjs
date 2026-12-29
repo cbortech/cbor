@@ -9,9 +9,12 @@
  * changes.
  *
  * Usage:
- *   node scripts/fetch-test-vectors.mjs [edn-test-vectors] [edn-abnf] [cddlc] [cbor-test-vectors]
+ *   node scripts/fetch-test-vectors.mjs [--latest] [edn-test-vectors] [edn-abnf] [cddlc] [cbor-test-vectors]
  *
- * With no arguments, all sources are fetched.
+ * With no source, all of them are fetched. Those that are not committed are
+ * fetched at a fixed commit, so that the tests don't start to fail (e.g. in CI)
+ * because of an upstream change. `--latest` fetches their newest version; if
+ * the tests pass with it, update `commit` below.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -33,6 +36,7 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const sources = {
   'edn-test-vectors': {
     url: 'https://github.com/hildjj/edn-test-vectors.git',
+    commit: '347a743996e7886e09b52ee88651c7707f0e5dba',
     fetch(cloneDir) {
       const dest = join(repoRoot, 'src/cdn/test-vectors/edn-test-vectors');
       for (const file of [
@@ -50,6 +54,7 @@ const sources = {
   },
   'edn-abnf': {
     url: 'https://github.com/cabo/edn-abnf.git',
+    commit: '9d1045ad444cc79afb4a84b7406b31306881181a',
     fetch(cloneDir) {
       const dest = join(repoRoot, 'src/cdn/test-vectors/edn-abnf');
       const files = [
@@ -69,6 +74,7 @@ const sources = {
   },
   cddlc: {
     url: 'https://github.com/cabo/cddlc.git',
+    commit: '261bea5ccd0082c7d6adab098bd74e8b3fcaaf0a',
     fetch(cloneDir) {
       const dest = join(repoRoot, 'src/cddl/test-vectors/cddlc');
       for (const dir of ['data', 'test']) {
@@ -106,7 +112,9 @@ const sources = {
   },
 };
 
-const requested = process.argv.slice(2);
+const args = process.argv.slice(2);
+const latest = args.includes('--latest');
+const requested = args.filter((arg) => arg !== '--latest');
 const names = requested.length > 0 ? requested : Object.keys(sources);
 
 for (const name of names) {
@@ -121,16 +129,18 @@ for (const name of names) {
 
   const cloneDir = mkdtempSync(join(tmpdir(), `cbor-${name}-`));
   try {
-    console.log(`Cloning ${source.url} ...`);
-    execFileSync(
-      'git',
-      ['clone', '--depth', '1', '--quiet', source.url, cloneDir],
-      {
-        stdio: 'inherit',
-      }
-    );
+    const revision = (!latest && source.commit) || 'HEAD';
+    const git = (...gitArgs) =>
+      execFileSync('git', ['-C', cloneDir, ...gitArgs], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'inherit'],
+      }).trim();
+    console.log(`Fetching ${source.url} (${revision}) ...`);
+    git('init', '--quiet');
+    git('fetch', '--depth', '1', '--quiet', source.url, revision);
+    git('checkout', '--quiet', 'FETCH_HEAD');
     source.fetch(cloneDir);
-    console.log(`Fetched ${name}`);
+    console.log(`Fetched ${name} at ${git('rev-parse', 'HEAD')}`);
   } finally {
     rmSync(cloneDir, { recursive: true, force: true });
   }
