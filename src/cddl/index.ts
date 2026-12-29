@@ -24,7 +24,7 @@ export type {
   CddlValidationWarning,
   ValidationResult,
 } from './errors';
-export type { ValidateOptions } from './validator';
+export type { ValidateOptions } from './validation/options';
 export { CddlSchema } from './schema';
 export type { CompileOptions } from './schema';
 export { parseCDDL } from './parser';

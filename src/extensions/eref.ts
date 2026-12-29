@@ -75,15 +75,16 @@ import type { CddlSchema } from '../cddl/schema';
 import type { CddlType, CddlType1 } from '../cddl/ast';
 import {
   itemMatchesType,
+  traceMapGroup,
+  validateItem,
+} from '../cddl/validator';
+import type { CddlEnv } from '../cddl/validation/context';
+import {
   mapGroupsOfTypes,
   plainTextMemberKeys,
-  traceMapGroup,
-  type CddlEnv,
-  type MapMember,
-  validateItem,
-  type TagTracing,
-  type ValidateOptions,
-} from '../cddl/validator';
+} from '../cddl/validation/mapGroups';
+import type { MapMember } from '../cddl/validation/maps';
+import type { TagTracing, ValidateOptions } from '../cddl/validation/options';
 import {
   NO_POSITION,
   arrayScopeOfType,

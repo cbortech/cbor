@@ -26,11 +26,8 @@
  */
 
 import type { CddlSchema } from './schema';
-import {
-  validateItem,
-  type TagRecord,
-  type ValidateOptions,
-} from './validator';
+import { validateItem } from './validator';
+import type { TagRecord, ValidateOptions } from './validation/options';
 import { CborItem } from '../ast/CborItem';
 import { CborArray } from '../ast/CborArray';
 import { CborMap } from '../ast/CborMap';

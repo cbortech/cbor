@@ -29,7 +29,7 @@ import type { CborItem } from './ast/CborItem';
 // so the main entry loads the CDDL chunks as well. Accepting only compiled
 // schemas would keep the compiler exclusive to the `/cddl` subpath.
 import type { CddlSchema } from './cddl/schema';
-import type { ValidateOptions as CddlValidateOptions } from './cddl/validator';
+import type { ValidateOptions as CddlValidateOptions } from './cddl/validation/options';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 
 // ─── Per-item option overrides ─────────────────────────────────────────────────

@@ -320,6 +320,13 @@ describe('validate: control operators', () => {
     const featured = CDDL.compile('t = uint .size (1000 .feature "large")');
     expect(featured.validate('1', { features: ['large'] }).valid).toBe(true);
     expect(featured.validate('1').valid).toBe(false);
+    const featuredByParameter = CDDL.compile(
+      't = G<"large">\nG<F> = uint .size (1000 .feature F)'
+    );
+    expect(
+      featuredByParameter.validate('1', { features: ['large'] }).valid
+    ).toBe(true);
+    expect(featuredByParameter.validate('1').valid).toBe(false);
     const featuredWithDetail = CDDL.compile(
       't = uint .size (1000 .feature ["large", "detail"])'
     );

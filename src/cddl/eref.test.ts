@@ -677,7 +677,7 @@ describe('post-validation e-ref annotation', () => {
   });
 
   describe('a name declared before a wildcard, in the same alternative, is annotated (RFC 9290-style "any other field" idiom)', () => {
-    // cddl/validator.ts's own exploreMap assigns each wire key to a group entry
+    // exploreMap() in validation/maps.ts assigns each wire key to a group entry
     // greedily, in *declaration order* — an earlier entry always gets first
     // claim on a key it can match, before a later, more permissive one (a
     // wildcard) ever sees it. RFC 9290 (Concise Problem Details) itself

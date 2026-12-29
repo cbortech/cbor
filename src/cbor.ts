@@ -23,12 +23,12 @@ import { parseCDN, parseCDNSeq } from './cdn/parser';
 import { CdnSyntaxError } from './cdn/errors';
 import { CddlMismatchError } from './cddl/errors';
 import { compile as compileCDDL, CddlSchema } from './cddl/schema';
-import {
-  validateItem,
-  type TagTracing,
-  type ItemValidateOptions,
-  type ValidateOptions as CddlValidateOptions,
-} from './cddl/validator';
+import { validateItem } from './cddl/validator';
+import type {
+  TagTracing,
+  ItemValidateOptions,
+  ValidateOptions as CddlValidateOptions,
+} from './cddl/validation/options';
 import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 import { annotateERefKeys, createERefExtension } from './extensions/eref';
