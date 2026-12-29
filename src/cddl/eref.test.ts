@@ -4,6 +4,8 @@ import { getERefTables } from './eref';
 import { CBOR } from '../cbor';
 import { CddlMismatchError } from './errors';
 import { MapEntries } from '../mapEntries';
+import type { CborArray } from '../ast/CborArray';
+import type { CborMap } from '../ast/CborMap';
 import { CBOR_OMIT } from '../types';
 import type { FromJSOptions, ToCDNOptions } from '../types';
 
@@ -989,6 +991,80 @@ describe('post-validation e-ref annotation', () => {
     expect(item.toJS({ mapAs: 'object', eRefKeys: false })).toEqual({
       '5': 'x',
     });
+  });
+});
+
+test('fromJS() with a sparse array', () => {
+  const cddl = 'm = [* any]';
+  expect(CBOR.fromJS([, 1], { cddl }).toJS()).toEqual([, 1]);
+  // An integer, as `fromJS()` itself gives the key of `{ t: 1 }` its name
+  const node = CBOR.fromJS([, MapEntries.from([[-1, 1]])], {
+    cddl: 'm = [any, {? &(t: -1) => int}]',
+  });
+  expect((node as CborArray).items[1]!.toCDN()).toBe("{e't':1}");
+});
+
+describe('nodes that annotation replaces keep what they had', () => {
+  const cddl = `
+    m = {? &(ti: -25) => int, ? &(de: 300) => &(on: 1, off: -300), ? &(x: 5) => int, ? &(y: -24) => int}
+    other = 1
+    old = 5
+  `;
+  const source = `{
+  # first
+  -25_1: 0x10, # a
+
+  /k/ 0x12c: /v/ -0x12c_2 /w/,
+  5: 1
+}`;
+  const parse = () =>
+    CBOR.fromCDN(source, { cddl, preserveComments: true }) as CborMap;
+
+  test('comments, blank lines, encoding widths and spelling of numbers', () => {
+    const node = parse();
+    expect(node.toCDN({ indent: 2, preserveComments: true })).toBe(`{
+  # first
+  e'ti'_1: 16, # a
+  /k/ e'de': e'off'_2, /v/ /w/
+  e'x': 1
+}`);
+    expect(node.entries[1]![0].blankLineBefore).toBe(true);
+    expect(node.toCDN({ appPrefix: false, preserveNumberFormat: true })).toBe(
+      '{-25_1:0x10,0x12c:-0x12c_2,5:1}'
+    );
+  });
+
+  test('positions', () => {
+    const texts = parse()
+      .entries.flat()
+      .map((node) => source.slice(node.start, node.end));
+    expect(texts).toEqual(['-25_1', '0x10', '0x12c', '-0x12c_2', '5', '1']);
+  });
+
+  test('encodingIndicators: always', () => {
+    // -24 is encoded as 23, -25 as 24
+    const cdn = '{-25: 24, 300: -300, 5: 1, -24: 1}';
+    expect(
+      CBOR.fromCDN(cdn, { cddl }).toCDN({ encodingIndicators: 'always' })
+    ).toBe("{_i e'ti'_0:24_0,e'de'_1:e'off'_1,e'x'_i:1_i,e'y'_i:1_i}");
+  });
+
+  test('appPrefix: false with options from a class', () => {
+    // What a class instance inherits is lost in a copy with `{ ...options }`
+    class Options {
+      appPrefix = false;
+      get encodingIndicators() {
+        return 'never' as const;
+      }
+    }
+    const node = CBOR.fromCDN('{-25_1: 1, 5_1: 1}', { cddl });
+    expect(node.toCDN(new Options())).toBe('{-25:1,5:1}');
+  });
+
+  test("another name written as e'…' stays on a value, but not on a key", () => {
+    const format = (cdn: string) => CBOR.fromCDN(cdn, { cddl }).toCDN();
+    expect(format("{300: e'other'}")).toBe("{e'de':e'other'}");
+    expect(format("{e'old'_1: 1}")).toBe('{5_1:1}');
   });
 });
 

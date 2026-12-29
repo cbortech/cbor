@@ -27,7 +27,7 @@ import { isTooDeepError } from '../cbor/decoder';
 import { Tag } from '../tag';
 import { Simple } from '../simple';
 import { MapEntries } from '../mapEntries';
-import { CborERefUint, CborERefNint } from '../extensions/eref';
+import { createERefNode } from '../extensions/eref';
 import {
   resolveElementPosition,
   resolveNestedPosition,
@@ -530,11 +530,8 @@ function eRefKeyItemFor(
 ): CborItem | undefined {
   const value = localNames?.get(name);
   if (value === undefined) return undefined;
-  if (schema && resolvesGloballyTo(schema, name, value)) {
-    return value >= 0n
-      ? new CborERefUint(value, name)
-      : new CborERefNint(value, name);
-  }
+  if (schema && resolvesGloballyTo(schema, name, value))
+    return createERefNode(value, name);
   return value >= 0n ? new CborUint(value) : new CborNint(value);
 }
 
