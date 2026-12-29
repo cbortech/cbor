@@ -14,11 +14,9 @@ import {
 import type { Occurrence, CdnOverrideTrackerBox } from './CborItem';
 import type { CborWriter } from '../cbor/encode';
 import { isAsParsed } from './source-check';
-import {
-  isMultiWordRenderedLiteral,
-  resolveIndent,
-  type RenderedCdn,
-} from '../cdn/serialize-utils';
+import type { RenderedCdn } from '../cdn/serializing/comments';
+import { resolveIndent } from '../cdn/serializing/layout';
+import { isMultiWordRenderedLiteral } from '../cdn/serializing/multiWord';
 
 /**
  * Wraps a resolved app-sequence result and preserves the original EDN source

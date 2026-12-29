@@ -29,11 +29,11 @@ import {
   trailingComments,
   hasPreservedComments,
   type RenderedCdn,
-  isPrefixedLiteralText,
-  pushAll,
-  serializeContainer,
   type Commented,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { isPrefixedLiteralText } from '../cdn/serializing/multiWord';
+import { pushAll } from '../utils/arrays';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
 import { setOwn } from '../utils/set-own';
 

@@ -23,7 +23,8 @@ import { CborUint } from '../../ast/CborUint';
 import { autoSelectFloatPrecision } from '../../cbor/encode';
 import type { CborComment } from '../../types';
 import { textEncoder } from '../../utils/utf8';
-import { canonicalEncodingWidth, pushAll } from '../serialize-utils';
+import { pushAll } from '../../utils/arrays';
+import { canonicalEncodingWidth } from '../serializing/indicators';
 import { Tokenizer, type EdnComment } from '../tokenizer';
 
 /**

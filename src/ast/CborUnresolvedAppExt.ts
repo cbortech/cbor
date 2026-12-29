@@ -28,13 +28,13 @@ import { CborAppSeqResult } from './CborAppSeqResult';
 import { CborEllipsis } from './CborEllipsis';
 import type { CborItem } from './CborItem';
 import {
-  escapeAppString,
   formatTrailingComments,
   hasPreservedComments,
-  serializeContainer,
   showsComments,
   type RenderedCdn,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { escapeAppString } from '../cdn/serializing/literals';
 
 /** Provisional tag number for the Unresolved App-Extension stand-in. */
 export const CPA999_TAG = 999n;

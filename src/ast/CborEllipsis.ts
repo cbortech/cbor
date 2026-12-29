@@ -22,27 +22,30 @@ import type { CborItem } from './CborItem';
 import { copyBytes, matchesAt, type BytesCopy } from './source-check';
 import { bytesToHex } from '../utils/hex';
 import {
-  escapeString,
-  resolveIndent,
-  serializeBytes,
   hasPreservedComments,
-  stripByteLiteralComments,
   convertCommentText,
   danglingCommentsByGap,
-  joinConcatParts,
-  joinAppSeqParts,
-  pushAll,
   shouldEmitComments,
   showsComments,
   keepingCommentedParts,
   resolveCommentStyle,
-  commentsInElidedLiteral,
   ADDED_COMMENTS,
   IN_CHAIN,
   type AddedComments,
-  type ByteCommentSyntax,
   type RenderedCdn,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import {
+  resolveIndent,
+  joinConcatParts,
+  joinAppSeqParts,
+} from '../cdn/serializing/layout';
+import {
+  stripByteLiteralComments,
+  commentsInElidedLiteral,
+} from '../cdn/serializing/literalComments';
+import { escapeString, serializeBytes } from '../cdn/serializing/literals';
+import { pushAll } from '../utils/arrays';
+import type { ByteCommentSyntax } from '../utils/comments';
 import { CPA888_TAG } from '../cbor/constants';
 
 /**

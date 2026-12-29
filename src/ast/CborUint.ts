@@ -9,7 +9,7 @@ import {
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
 
 /** CBOR Major Type 0 — unsigned integer (0 … 2^64−1). */
 export class CborUint extends CborItem {

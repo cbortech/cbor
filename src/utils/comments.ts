@@ -8,7 +8,8 @@
 
 /**
  * - `'full'`: `#`, `//`, `/* *\/` and `/ /`, as in `h'...'`.
- * - `'hash-only'`: only `#`, as in `b64'...'`, where `/` is data.
+ * - `'hash-only'`: only `#`, as in `b64'...'`, where `/` is data
+ *   (`//8=` is two bytes, and not a comment).
  * - `'in-string'`: like `'full'`, but in the value of a string, as in
  *   `b32'...'`. There, `\n` is a newline, which ends a line comment.
  */

@@ -46,13 +46,15 @@ import { CborSimple } from '../ast/CborSimple';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
 import { bytesEqual } from '../utils/bytes';
 import {
-  resolveEiSuffix,
-  canonicalEncodingWidth,
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
-  escapeAppString,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/appSeqSource';
+import {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from '../cdn/serializing/indicators';
+import { escapeAppString } from '../cdn/serializing/literals';
 import { stringFromAppSequence } from './app-sequence';
 
 // ─── Constants ────────────────────────────────────────────────────────────────

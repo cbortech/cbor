@@ -29,12 +29,14 @@ import { CborArray } from '../ast/CborArray';
 import { CborUint } from '../ast/CborUint';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
 import {
-  resolveEiSuffix,
-  canonicalEncodingWidth,
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/appSeqSource';
+import {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from '../cdn/serializing/indicators';
 import { stringFromAppSequence } from './app-sequence';
 
 const PREFIX_IP = 'ip';

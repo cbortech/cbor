@@ -9,13 +9,13 @@ import {
   type CborWriter,
   type EncodingWidth,
 } from '../cbor/encode';
+import { renderSingleChildWithComments } from '../cdn/serializing/containers';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  isMultiWordRenderedLiteral,
-  pushAll,
-  renderSingleChildWithComments,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { isMultiWordRenderedLiteral } from '../cdn/serializing/multiWord';
+import { pushAll } from '../utils/arrays';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 import { rfc9277TagLabel } from '../cbor/tagLabels';
 

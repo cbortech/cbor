@@ -19,11 +19,11 @@ import {
 import {
   formatTrailingComments,
   hasPreservedComments,
-  pushAll,
-  serializeContainer,
   ADDED_COMMENTS,
   type AddedComments,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { pushAll } from '../utils/arrays';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
 
 /** CBOR Major Type 4 — array (definite- or indefinite-length). */

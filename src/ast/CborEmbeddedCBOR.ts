@@ -11,9 +11,9 @@ import {
 import {
   formatTrailingComments,
   hasPreservedComments,
-  pushAll,
-  serializeContainer,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { pushAll } from '../utils/arrays';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 
 /**

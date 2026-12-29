@@ -19,7 +19,7 @@
 import type { ToCDNOptions, ToJSOptions } from '../types';
 import { CborTag } from './CborTag';
 import { CborByteString } from './CborByteString';
-import { hasInnerComments, showsComments } from '../cdn/serialize-utils';
+import { hasInnerComments, showsComments } from '../cdn/serializing/comments';
 import { bytesToHex } from '../utils/hex';
 
 export const BIGNUM_UINT_TAG = 2n;
