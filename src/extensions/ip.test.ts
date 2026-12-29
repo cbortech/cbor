@@ -572,6 +572,17 @@ describe('ip — preserveAppPrefix', () => {
         encodingIndicators: 'always',
       })
     ).toBe('52_0([_i "x"_i])');
+    // A map, of which the parser doesn't note where the indicators are
+    const map = "52([24_1, {1_1: h'00'}])";
+    expect(
+      CBOR.format(map, { preserveAppPrefix: true, encodingIndicators: 'never' })
+    ).toBe("52([24,{1:h'00'}])");
+    expect(
+      CBOR.format(map, {
+        preserveAppPrefix: true,
+        encodingIndicators: 'always',
+      })
+    ).toBe("52_0([_i 24_1,{_i 1_1:h'00'_i}])");
   });
 });
 
@@ -816,6 +827,36 @@ describe('ip — appPrefix: false', () => {
     expect(v.toCDN({ appPrefix: false })).toBe(
       "54(h'20010db8000000000000000000000042')"
     );
+  });
+});
+
+describe('ip — generic notation with options from a class', () => {
+  // What a class instance inherits is lost in a copy with `{ ...options }`
+  class Options {
+    get bstrEncoding() {
+      return 'base64' as const;
+    }
+    get encodingIndicators() {
+      return 'never' as const;
+    }
+  }
+  class Generic extends Options {
+    appPrefix = false;
+  }
+
+  test.each([
+    ["ip'192.0.2.42'_1", "h'c000022a'"],
+    ["ip'192.0.2.0/24'_1", "[24,h'c00002']"],
+    ["IP'192.0.2.42'_1", "52(h'c000022a')"],
+    ["IP'192.0.2.0/24'_1", "52([24,h'c00002'])"],
+  ])('appPrefix: false: %s', (cdn, expected) => {
+    expect(CBOR.fromCDN(cdn).toCDN(new Generic())).toBe(expected);
+  });
+
+  test('content that is no address', () => {
+    const node = CBOR.fromCDN("52_1(h'010203'_1)");
+    expect(node).toBeInstanceOf(CborTaggedIpExt);
+    expect(node.toCDN(new Options())).toBe("52(b64'AQID')");
   });
 });
 
