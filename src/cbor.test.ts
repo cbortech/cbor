@@ -730,7 +730,7 @@ describe('CBOR.format()', () => {
 
   test('comment stripping never touches an unrecognized app-string prefix', () => {
     // The parser propagates ednSource to *any* extension whose
-    // parseAppString returns a plain CborByteString (see parser.ts),
+    // parseAppString returns a plain CborByteString (see parsing/items.ts),
     // regardless of what that extension's own content syntax is. A `#`/`/`
     // there could be the extension's own ordinary data — stripping must not
     // guess at comment syntax for a prefix it doesn't specifically know.
@@ -750,7 +750,7 @@ describe('CBOR.format()', () => {
 
   test('comment stripping is not fooled by a user extension overriding a built-in prefix', () => {
     // A user extension registered under the same prefix as a built-in
-    // (`b32`) overrides it (see parser.ts's extension registration) — the
+    // (`b32`) overrides it (see `ParserState`'s constructor) — the
     // resolved extension is this custom one, not the real b32, so its
     // content must not be treated as hex/b32 comment syntax.
     const textEncoder = new TextEncoder();
@@ -1984,7 +1984,7 @@ describe('CBOR.format()', () => {
 
   test('inlineLeafContainers: an elision chain may also *start* with `...`, not just continue with it', () => {
     // consumeOneItem's chain-continuation check (round 8) accepted ELLIPSIS
-    // only as the token *after* a `+` — but src/cdn/parser.ts's own
+    // only as the token *after* a `+` — but src/cdn/parsing/items.ts's own
     // `+`-chain grammar also lets a value *start* with ELLIPSIS
     // (`... + "b"`, an unknown prefix concatenated with a known suffix).
     // Previously, the leading `...` was treated as its own independent
@@ -2061,7 +2061,7 @@ describe('CBOR.format()', () => {
   test("inlineLeafContainers: an elision chain's continuation may be any value shape, not just a string/byte literal", () => {
     // consumeOneItem's ELLIPSIS-start handling (added in the previous round)
     // still used the string/byte-literal-only CHAIN_ATOM_TYPES rule for
-    // each continuation after `+` — but src/cdn/parser.ts's own grammar
+    // each continuation after `+` — but src/cdn/parsing/items.ts's own grammar
     // reads an elision chain's continuations with the *general* value
     // parser (parseValue()), so any value shape is valid there: a tag, a
     // container, an indefinite-length string group, an app-sequence, even
@@ -2110,7 +2110,7 @@ describe('CBOR.format()', () => {
 
   test('splitCdn: an elision chain is a synthetic nested container, disqualifying a strict array/map regardless of word count', () => {
     // `"a" + ...` resolves, in the real AST, to a CborEllipsis wrapping a
-    // CborArray of fragments (src/cdn/parser.ts's concatenate()) — a
+    // CborArray of fragments (src/cdn/parsing/strings.ts) — a
     // *container*-shaped node per CborArray._containsCdnContainer (always
     // true) and CborTag._containsCdnContainer (delegates to its content) —
     // even though its own written source has no literal `[`/`{` at all.
@@ -2175,7 +2175,7 @@ describe('CBOR.format()', () => {
 
   test("splitCdn: an ellipsis-led chain's continuation may be a bare atom or a tag, not just a bracketed value", () => {
     // Round 13 only suspended chain tracking for OPEN_TOKENS (bracketed)
-    // continuations — but parseValue() (what src/cdn/parser.ts actually
+    // continuations — but parseValue() (what src/cdn/parsing/items.ts actually
     // uses to parse an ellipsis-led chain's continuations) also accepts a
     // bare atom (a number, e.g.) or a tag (`INTEGER [EI] LPAREN ... RPAREN`
     // — which *starts* with an INTEGER token, not a bracket opener at all).

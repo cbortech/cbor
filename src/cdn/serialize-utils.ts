@@ -273,7 +273,7 @@ export function convertCommentText(
  * `start`/`end` span. A comment is dropped (as it already was before this
  * function existed) when either neighbouring part lacks a known span — a
  * part merged from a single elided literal's own internal segments, which
- * cannot have a comment between them anyway (see `_elidedHexAtoms`).
+ * cannot have a comment between them anyway (see `elidedHexAtoms()`).
  *
  * Returns `undefined` (rather than an all-empty array) when nothing landed
  * in any gap, so callers can cheaply skip the mid-comment rendering path
@@ -1205,7 +1205,7 @@ const BRACKET_CLOSERS = new Set(['RPAREN', 'RBRACKET', 'RBRACE', 'GT_GT']);
 // Token types that can appear as any part — the chain's own first value,
 // or any later one joined by `+` — of a `+`-concatenation chain: a
 // text-string/byte-string literal (draft-25 §5.1), or `ELLIPSIS` (`...`), CDN's
-// elision-chain notation (src/cdn/parser.ts's own `+`-chain grammar
+// elision-chain notation (src/cdn/parsing/items.ts's own `+`-chain grammar
 // accepts it both as the chain's *own* first value — `... + "b"`, an
 // unknown prefix concatenated with a known suffix — and as any later
 // continuation — `"a" + ...` — building a tag-888-wrapped value instead of
@@ -1264,7 +1264,7 @@ function findMatchingClose(
  *   `+`-concatenation chain (`"a" + "b" + h'63'`, `"a" + ...`, `... + "b"`,
  *   ...) is consumed as this one item — a chain never continues past any
  *   other atom. **Except**: when the chain's own first atom is `ELLIPSIS`,
- *   `src/cdn/parser.ts`'s grammar reads each `+`-joined continuation via
+ *   `src/cdn/parsing/items.ts` reads each `+`-joined continuation via
  *   its *general* value parser (`parseValue()`), not the restricted
  *   string/byte-literal-only rule that governs every other chain — so
  *   `... + (_ "a")`, `... + [1, 2]`, `... + 100(2)`, even `... + ...`, are

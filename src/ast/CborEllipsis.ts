@@ -1109,7 +1109,7 @@ export class CborEllipsis extends CborTag {
       if (!options?.preserveByteString || !group.every((s) => s.unchanged))
         return undefined;
       const elided = group.find((s) => 'ellipsis' in s && s.literalSource);
-      // Always came from a BYTES_HEX_ELIDED token (see `_elidedHexAtoms`),
+      // Always came from a BYTES_HEX_ELIDED token (see `elidedHexAtoms()`),
       // so its comment syntax is unconditionally hex's full syntax.
       return elided && 'ellipsis' in elided
         ? preservedSource(elided.literalSource, options, indentStr, 'full')

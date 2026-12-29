@@ -800,8 +800,8 @@ function collectCdnBreakpoints(
   const finalizeChain = (): void => {
     if (chainHasEllipsis && chainSawPlus) {
       // An elision chain resolves, in the real AST, to a `CborEllipsis`
-      // wrapping a `CborArray` of fragments (see `src/cdn/parser.ts`'s
-      // `concatenate()`) — a *container*-shaped node per
+      // wrapping a `CborArray` of fragments (see
+      // `src/cdn/parsing/strings.ts`) — a *container*-shaped node per
       // `CborArray._containsCdnContainer` (always `true`) and
       // `CborTag._containsCdnContainer` (delegates to its content) — even
       // though its own written source has no literal `[`/`{` of its own.
@@ -846,7 +846,7 @@ function collectCdnBreakpoints(
     // next chained literal or elision-chain `...` link, or (for an
     // ellipsis-led chain specifically, whose continuations aren't
     // restricted to string/byte literals at all — `parseValue()` in
-    // src/cdn/parser.ts accepts *any* value there) into a bracketed value,
+    // src/cdn/parsing/items.ts accepts *any* value there) into a bracketed value,
     // a tag, or a bare atom — anything else means it's over, and must be
     // resolved before this token's own handling (e.g. a closing bracket
     // popping the frame the chain's break belongs on). This always
