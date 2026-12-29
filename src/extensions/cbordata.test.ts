@@ -247,7 +247,7 @@ describe('tag 24: embedded CBOR (RFC 8949 §3.4.5.1)', () => {
     const toCBOR = vi.spyOn(CborItem.prototype, 'toCBOR');
     try {
       const onWarning = vi.fn();
-      CBOR.fromCBOR(bytes, { strict: false, onWarning });
+      CBOR.fromCBOR(bytes, { strict: false, onWarning, maxDepth: 1000 });
       expect(onWarning).toHaveBeenCalledTimes(levels);
       expect(toCBOR).not.toHaveBeenCalled();
     } finally {

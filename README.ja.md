@@ -577,6 +577,39 @@ CBOR.validate('83  -- Array of length 3\n   01     -- 1\n   02     -- 2', {
 // { valid: false, count: 0, warnings: [], hints: [], error: Error(...) }
 ```
 
+### 入れ子の深さを制限する
+
+入れ子にできるのは 512 段までです。それより深い入力は、`strict: false` の場合も
+含めてエラーになり、呼び出しスタックを使い切ることを防ぎます。配列、マップ、
+タグ、埋め込み CBOR(`<<...>>`)をそれぞれ 1 段と数えます。上限は CBOR、CDN、
+hex dump、JavaScript の値で共通で、自分自身を含む JavaScript の値もこの制限により
+エラーになります。上限は `maxDepth` で変更できます。信頼できない入力では小さくする
+こともできます。
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+CBOR.fromCDN('[[[1]]]', { maxDepth: 2 });
+// CdnSyntaxError: ... items are nested more than 2 levels deep ...
+```
+
+上限を大きくすると、深い item に対する操作が JavaScript エンジンの `RangeError` で
+失敗することがあります。何段まで処理できるかはエンジンと item の内容によって異なり、
+1,000 段未満の場合もあります。
+
+app-sequence は、それが表す値で数えます。たとえば `t1<<"a">>` は文字列なので、
+段数に含みません。このような表記の入れ子には、別のより大きな上限があります。
+既定では、app-sequence を約 190 段まで重ねられます。
+
+CDDL スキーマで `.cbor` や `.cborseq` を指定したバイト文字列も、段数に含みません。
+その内容の上限は、`maxDepth` と 512 段の大きいほうです。内容を検証する際にこの上限を
+超えた場合は、ほかの選択肢を試さずに検証を中断します。
+
+`strict: false` の `fromCDNSeq` では、CDN の解析中に深さの上限を超えると、ほかの
+エラーと同様に、例外を投げずに `fatal: true` の警告を通知して終了します。
+
+CDDL テキストの括弧の入れ子は 512 段までで、この上限は変更できません。
+
 ## AST を扱う
 
 `CBOR.fromCBOR()`、`CBOR.fromCDN()`、`CBOR.fromJS()` は CBOR item を返します。
@@ -1207,7 +1240,9 @@ console.log(schema.validate('{"x": 12, "y": -3}').valid);
 検証は throw せず結果オブジェクトを返し、失敗時は入力内のパスと入力・
 スキーマ双方のソース位置を報告します。既定では最初のルールを使い、`rule`
 で別の非 generic 型ルールを指定できます。このほか `features`、`maxDepth`、
-`maxSteps` を指定できます。
+`maxSteps` を指定できます。`maxDepth`(既定値 256)は検証時に型をたどる深さの
+上限で、[item を読み込むときの同名のオプション](#入れ子の深さを制限する)とは別の
+ものです。大きな値を指定すると、呼び出しスタックを使い切ることがあります。
 
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) の全 control operator と、
 [RFC 9165](https://www.rfc-editor.org/rfc/rfc9165) の `.plus`、`.cat`、

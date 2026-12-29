@@ -2,7 +2,10 @@ import type { FromCBOROptions, FromJSOptions } from '../types';
 import { CBOR_OMIT } from '../types';
 import type { CborItem } from '../ast/CborItem';
 import type { CborExtension } from '../extensions/types';
-import { resolveBuiltinExtensions } from '../extensions/builtins';
+import {
+  isDefaultExtension,
+  resolveBuiltinExtensions,
+} from '../extensions/builtins';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
@@ -13,6 +16,14 @@ import { CborMap } from '../ast/CborMap';
 import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { CborTag } from '../ast/CborTag';
+import {
+  isTooDeep,
+  maxDepthOf,
+  mayBeTooDeep,
+  tooDeepMessage,
+} from '../ast/nesting';
+import cbordata, { parseTagAt } from '../extensions/cbordata';
+import { isTooDeepError } from '../cbor/decoder';
 import { Tag } from '../tag';
 import { Simple } from '../simple';
 import { MapEntries } from '../mapEntries';
@@ -58,6 +69,33 @@ interface ResolvedExtensions {
   fromJS: readonly CborExtension[];
   /** Extensions with a parseTag hook (user extensions first). */
   parseTag: readonly CborExtension[];
+}
+
+/** What is the same for all the values within the one that is converted. */
+interface Conversion extends ResolvedExtensions {
+  /** The most containers that a value was in. */
+  deepest: number;
+  /** Whether an extension that isn't a default one may have made a part. */
+  hasCustomItems: boolean;
+}
+
+/**
+ * The depth of what is directly in a container that is itself within `depth`
+ * others. Without a limit, a value that contains itself would go on forever.
+ */
+function enterContainer(
+  depth: number,
+  options: { maxDepth?: number } | undefined
+): number {
+  if (depth >= maxDepthOf(options)) failTooDeep(options);
+  return depth + 1;
+}
+
+export function failTooDeep(options: { maxDepth?: number } | undefined): never {
+  // What the engine throws if there is no limit
+  throw new RangeError(
+    `fromJS: ${tooDeepMessage(maxDepthOf(options))}, or a value contains itself`
+  );
 }
 
 /**
@@ -143,6 +181,7 @@ export function fromJS(
   options?: FromJSOptions,
   schema?: CddlSchema
 ): CborItem {
+  const maxDepth = maxDepthOf(options);
   if (options?.replacer) {
     const { replacer, ...rest } = options;
     const replaced = _applyReplacer(
@@ -150,7 +189,8 @@ export function fromJS(
       replacer,
       rest.extensions,
       rest.undefinedOmits,
-      rest.builtinExtensions
+      rest.builtinExtensions,
+      rest.maxDepth
     );
     if (replaced === CBOR_OMIT) return CborSimple.UNDEFINED;
     return fromJS(
@@ -163,7 +203,18 @@ export function fromJS(
     options?.eRefKeys !== false && schema
       ? resolveActiveScope(schema, options?.cddlValidationOptions?.rule)
       : undefined;
-  return _fromJS(value, options, true, resolveExtensions(options), eRefScope);
+  const conversion = {
+    ...resolveExtensions(options),
+    deepest: 0,
+    hasCustomItems: false,
+  };
+  const item = _fromJS(value, options, true, conversion, eRefScope, 0);
+  if (
+    mayBeTooDeep(conversion.deepest, conversion.hasCustomItems, options) &&
+    isTooDeep(item, maxDepth)
+  )
+    failTooDeep(options);
+  return item;
 }
 
 /**
@@ -177,22 +228,30 @@ export function tagFromJS(
   inner: CborItem,
   options?: FromJSOptions
 ): CborItem {
-  return _tagged(tag, inner, options, resolveExtensions(options));
+  return _tagged(tag, inner, options, resolveExtensions(options), 1);
 }
 
 function _tagged(
   tag: bigint,
   inner: CborItem,
   options: FromJSOptions | undefined,
-  exts: ResolvedExtensions
+  exts: ResolvedExtensions,
+  depth: number
 ): CborItem {
   // For what the content of tag 24 is decoded with
   const decodeOptions: FromCBOROptions = {
     extensions: options?.extensions,
     builtinExtensions: options?.builtinExtensions,
+    maxDepth: options?.maxDepth,
   };
   for (const ext of exts.parseTag) {
-    const result = ext.parseTag!(tag, inner, decodeOptions);
+    let result: CborItem | undefined;
+    try {
+      result = parseTagAt(ext, tag, inner, decodeOptions, depth);
+    } catch (e) {
+      if (ext === cbordata && isTooDeepError(e)) failTooDeep(options);
+      throw e;
+    }
     if (result !== undefined) return result;
   }
   return new CborTag(tag, inner);
@@ -246,13 +305,18 @@ function _fromJS(
   value: unknown,
   options: FromJSOptions | undefined,
   checkTag: boolean,
-  exts: ResolvedExtensions,
-  eRefScope: ActiveERefScope | undefined
+  exts: Conversion,
+  eRefScope: ActiveERefScope | undefined,
+  depth: number
 ): CborItem {
+  if (depth > exts.deepest) exts.deepest = depth;
+
   // ── Extension fromJS hooks ───────────────────────────────────────────────────
   for (const ext of exts.fromJS) {
     const result = ext.fromJS!(value, options ?? {});
-    if (result !== undefined) return result;
+    if (result === undefined) continue;
+    exts.hasCustomItems ||= !isDefaultExtension(ext);
+    return result;
   }
 
   // ── CBOR tag annotation (Symbol key) ────────────────────────────────────────
@@ -268,8 +332,11 @@ function _fromJS(
     Tag.symbol in (value as object)
   ) {
     const tag = (value as Record<symbol, bigint>)[Tag.symbol];
-    const innerValue = _fromJS(value, options, false, exts, eRefScope);
-    return _tagged(tag, innerValue, options, exts);
+    const inner = enterContainer(depth, options);
+    if (options?.extensions?.length || options?.builtinExtensions)
+      exts.hasCustomItems = true;
+    const innerValue = _fromJS(value, options, false, exts, eRefScope, inner);
+    return _tagged(tag, innerValue, options, exts, inner);
   }
 
   // ── Null wrapper (from CborTag.toJS() of tagged null) ───────────────────────
@@ -309,21 +376,21 @@ function _fromJS(
 
   // ── Boxed primitives — unwrap and recurse ───────────────────────────────────
   // Same eRefScope: unwrapping a box doesn't change the schema position.
-  if (value instanceof Number)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  if (value instanceof Boolean)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  if (value instanceof String)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  // Object(bigint) — detected via Object.prototype.toString
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return _fromJS(
-      (value as { valueOf(): bigint }).valueOf(),
-      options,
-      false,
-      exts,
-      eRefScope
-    );
+  // Object(bigint) is detected via Object.prototype.toString.
+  if (
+    value instanceof Number ||
+    value instanceof Boolean ||
+    value instanceof String ||
+    Object.prototype.toString.call(value) === '[object BigInt]'
+  ) {
+    const primitive = (value as { valueOf(): unknown }).valueOf();
+    // An own valueOf() can return anything, also the box itself
+    const inner =
+      typeof primitive === 'object' && primitive !== null
+        ? enterContainer(depth, options)
+        : depth;
+    return _fromJS(primitive, options, false, exts, eRefScope, inner);
+  }
 
   // ── ArrayBuffer / SharedArrayBuffer ─────────────────────────────────────────
   if (
@@ -337,6 +404,7 @@ function _fromJS(
   // ── ArrayBufferView (TypedArray variants, DataView) ─────────────────────────
   if (ArrayBuffer.isView(value)) {
     if (value instanceof Uint8Array && options?.uint8ArrayAs === 'array') {
+      enterContainer(depth, options);
       return new CborArray(Array.from(value, (b) => new CborUint(BigInt(b))));
     }
     return new CborByteString(
@@ -358,6 +426,7 @@ function _fromJS(
     // the same way `annotateERefKeys()` matches a decoded integer key — so
     // a map `toJS()` produced as MapEntries (see `annotateERefKeys()`'s own
     // doc) still lets that nested content convert back correctly.
+    const inner = enterContainer(depth, options);
     return new CborMap(
       [...value].map(([k, v]): [CborItem, CborItem] => {
         const isStringKey = typeof k === 'string';
@@ -379,8 +448,8 @@ function _fromJS(
             ? nestActiveScope(eRefScope, name, !isStringKey)
             : undefined;
         return [
-          _fromJS(k, options, true, exts, undefined),
-          _fromJS(v, options, true, exts, nestedScope),
+          _fromJS(k, options, true, exts, undefined, inner),
+          _fromJS(v, options, true, exts, nestedScope, inner),
         ];
       })
     );
@@ -391,6 +460,7 @@ function _fromJS(
     // the same way `annotateERefKeys()` walks a decoded array, so a
     // `toJS()` → `fromJS()` round trip converts back exactly the names it
     // labeled (see `cddl/eRefScope.ts`'s `ERefArrayScope`).
+    const inner = enterContainer(depth, options);
     return new CborArray(
       value.map((item, i) =>
         _fromJS(
@@ -398,13 +468,15 @@ function _fromJS(
           options,
           true,
           exts,
-          elementActiveScope(eRefScope, i, value.length)
+          elementActiveScope(eRefScope, i, value.length),
+          inner
         )
       )
     );
   }
 
   if (typeof value === 'object') {
+    const inner = enterContainer(depth, options);
     const entries: [CborItem, CborItem][] = [];
     // `false`: a JS property name is always a string that could equally be
     // preserved as a literal text key by a same-alternative wildcard whose
@@ -423,7 +495,10 @@ function _fromJS(
         eRefScope && v !== null && typeof v === 'object'
           ? nestActiveScope(eRefScope, k, false)
           : undefined;
-      entries.push([keyItem, _fromJS(v, options, true, exts, nestedScope)]);
+      entries.push([
+        keyItem,
+        _fromJS(v, options, true, exts, nestedScope, inner),
+      ]);
     }
     return new CborMap(entries);
   }
@@ -491,8 +566,11 @@ export function _applyReplacer(
   replacer: _Replacer,
   extensions?: readonly CborExtension[],
   undefinedOmits?: boolean,
-  builtinExtensions?: CborExtension[] | false
+  builtinExtensions?: CborExtension[] | false,
+  maxDepth?: number
 ): unknown {
+  const limit = { maxDepth };
+  maxDepthOf(limit);
   // Only isJSType hooks are consulted below; filter once, not per node.
   const jsTypeExts: readonly CborExtension[] = [
     ...(extensions ?? []),
@@ -506,14 +584,23 @@ export function _applyReplacer(
 
   if (Array.isArray(replacer)) {
     const allowed = (replacer as (string | number)[]).map(String);
-    function filterKeys(v: unknown): unknown {
+    function filterKeys(
+      v: unknown,
+      depth: number,
+      callsToJSON = true
+    ): unknown {
       if (v === null || typeof v !== 'object') return v;
       if (v instanceof MapEntries)
         return MapEntries.from(
           v,
-          ([k, val]) => [k, filterKeys(val)] as [unknown, unknown]
+          ([k, val]) =>
+            [k, filterKeys(val, enterContainer(depth, limit))] as [
+              unknown,
+              unknown,
+            ]
         );
-      if (Array.isArray(v)) return v.map(filterKeys);
+      if (Array.isArray(v))
+        return v.map((item) => filterKeys(item, enterContainer(depth, limit)));
       // Tagged objects pass through so fromJS can encode the tag natively.
       if (Tag.symbol in (v as object)) return v;
       // Built-in types pass through so fromJS can handle them natively.
@@ -524,21 +611,32 @@ export function _applyReplacer(
       const proto = Object.getPrototypeOf(v as object) as unknown;
       if (proto === Object.prototype || proto === null) {
         const toJSON = (v as Record<string, unknown>)['toJSON'];
-        if (typeof toJSON === 'function')
-          return filterKeys((toJSON as () => unknown).call(v));
+        // Only once for each value, as JSON.stringify does
+        if (callsToJSON && typeof toJSON === 'function')
+          return filterKeys((toJSON as () => unknown).call(v), depth, false);
       }
+      const inner = enterContainer(depth, limit);
       const result: Record<string, unknown> = {};
       for (const k of allowed) {
         if (Object.prototype.hasOwnProperty.call(v, k))
-          setOwn(result, k, filterKeys((v as Record<string, unknown>)[k]));
+          setOwn(
+            result,
+            k,
+            filterKeys((v as Record<string, unknown>)[k], inner)
+          );
       }
       return result;
     }
-    return filterKeys(value);
+    return filterKeys(value, 0);
   }
 
   const fn = replacer as _FnReplacer;
-  function applyFn(val: unknown, key: unknown, holder: unknown): unknown {
+  function applyFn(
+    val: unknown,
+    key: unknown,
+    holder: unknown,
+    depth: number
+  ): unknown {
     // Call toJSON() only on plain objects (proto === Object.prototype or null).
     // Non-plain objects (Date, TypedArray, extension-backed classes…) pass
     // through so fromJS extensions can handle them; MapEntries is also skipped
@@ -560,16 +658,18 @@ export function _applyReplacer(
       // Tagged objects pass through so fromJS can encode the tag natively.
       if (Tag.symbol in (val as object)) return val;
       if (val instanceof MapEntries) {
+        const inner = enterContainer(depth, limit);
         const result = new MapEntries();
         for (const [k, v] of val) {
-          const newV = applyFn(v, k, val);
+          const newV = applyFn(v, k, val, inner);
           if (!_omits(newV)) result.push([k, newV]);
         }
         return result;
       }
       if (Array.isArray(val)) {
+        const inner = enterContainer(depth, limit);
         return (val as unknown[]).map((v, i) => {
-          const child = applyFn(v, String(i), val);
+          const child = applyFn(v, String(i), val, inner);
           // CBOR.OMIT / undefined-omits in arrays → null (matches JSON.stringify).
           return _omits(child) ? null : child;
         });
@@ -578,14 +678,20 @@ export function _applyReplacer(
       if (_isNativelyHandled(val as object)) return val;
       // Extension-owned values pass through so fromJS can handle them natively.
       if (jsTypeExts.some((ext) => ext.isJSType!(val))) return val;
+      const inner = enterContainer(depth, limit);
       const result: Record<string, unknown> = {};
       for (const k of Object.keys(val as object)) {
-        const child = applyFn((val as Record<string, unknown>)[k], k, val);
+        const child = applyFn(
+          (val as Record<string, unknown>)[k],
+          k,
+          val,
+          inner
+        );
         if (!_omits(child)) setOwn(result, k, child);
       }
       return result;
     }
     return val;
   }
-  return applyFn(value, '', { '': value });
+  return applyFn(value, '', { '': value }, 0);
 }

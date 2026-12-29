@@ -483,6 +483,20 @@ export interface FromCBOROptions {
   builtinExtensions?: CborExtension[] | false;
 
   /**
+   * How many levels deep items may be nested. More is an error, also with
+   * `strict: false`. Every array, map and tag is a level, and so is embedded
+   * CBOR (`<<…>>`). The limit is the same for CBOR, CDN and JavaScript values.
+   *
+   * It keeps input from using up the call stack. With a higher value, all
+   * operations on the item can fail with the `RangeError` of the JavaScript
+   * engine; at how many levels depends on the engine and on the item.
+   * Anything but a non-negative integer is a `RangeError`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
+
+  /**
    * Controls how CBOR validity violations are handled.
    *
    * - `true` (default): violations call `onWarning` and then throw, stopping
@@ -563,6 +577,14 @@ export interface FromHexDumpOptions {
    * Mirrors `FromCBOROptions.builtinExtensions`.
    */
   builtinExtensions?: CborExtension[] | false;
+
+  /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * Controls how CBOR validity violations are handled during hex-dump decoding.
@@ -735,6 +757,26 @@ export interface FromCDNOptions {
   preserveAll?: boolean;
 
   /**
+   * How many levels deep items may be nested. More is an error, also with
+   * `strict: false`. Every array, map and tag is a level, and so is embedded
+   * CBOR (`<<…>>`). The limit is the same for CBOR, CDN and JavaScript values.
+   * An app-sequence counts as what it stands for: `t1<<"a">>` is no level.
+   * For the notation itself there is another limit, which is higher.
+   *
+   * `fromCDNSeq()` with `strict: false` reports the error like any other in the
+   * CDN text that it can't go on after: as a warning with `fatal: true`, and
+   * the sequence ends before that item.
+   *
+   * It keeps input from using up the call stack. With a higher value, all
+   * operations on the item can fail with the `RangeError` of the JavaScript
+   * engine; at how many levels depends on the engine and on the item.
+   * Anything but a non-negative integer is a `RangeError`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
+
+  /**
    * Controls how CDN/EDN validity violations are handled.
    *
    * - `true` (default): recoverable violations call `onWarning` and then throw.
@@ -821,6 +863,15 @@ export interface FromJSOptions {
    * @default 'bytes'
    */
   uint8ArrayAs?: 'bytes' | 'array';
+
+  /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`. A value that contains itself is an
+   * error for the same reason.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * Pre-encoding replacer function or key allowlist, applied before the
@@ -1683,6 +1734,14 @@ export interface ValidateOptions {
    * Mirrors `FromCBOROptions.builtinExtensions`.
    */
   builtinExtensions?: CborExtension[] | false;
+
+  /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * How to handle unrecognised app-extension identifiers.

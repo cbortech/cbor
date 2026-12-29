@@ -26,13 +26,20 @@ import { compile as compileCDDL, CddlSchema } from './cddl/schema';
 import {
   validateItem,
   type TagTracing,
+  type ItemValidateOptions,
   type ValidateOptions as CddlValidateOptions,
 } from './cddl/validator';
 import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 import { annotateERefKeys, createERefExtension } from './extensions/eref';
 import { dt_as_Date as _dt_as_Date } from './extensions/dt';
-import { fromJS as _fromJS, _applyReplacer, tagFromJS } from './js/fromJS';
+import {
+  fromJS as _fromJS,
+  _applyReplacer,
+  failTooDeep,
+  tagFromJS,
+} from './js/fromJS';
+import { isTooDeep, maxDepthOf } from './ast/nesting';
 import { MapEntries as _MapEntries } from './mapEntries';
 import { Simple as _Simple } from './simple';
 import { CBOR_TAG, Tag as _Tag } from './tag';
@@ -77,31 +84,45 @@ function assertCddl(
   item: CborItem,
   schema: CddlSchema | undefined,
   validationOptions?: CddlValidateOptions,
-  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>,
+  decodeOptions?: Pick<
+    FromCBOROptions,
+    'extensions' | 'builtinExtensions' | 'maxDepth'
+  >,
   jsOptions?: FromJSOptions
 ): CborItem {
   if (schema) {
+    const validateOptions = withItemDepth(validationOptions, decodeOptions);
     // A converted JS value may leave out tags the schema implies (see
     // `cddl/implicitTags.ts`); add them before validating.
-    if (jsOptions && jsOptions.implicitTags !== false)
-      item = inferImplicitTags(schema, item, validationOptions, (tag, inner) =>
+    if (jsOptions && jsOptions.implicitTags !== false) {
+      item = inferImplicitTags(schema, item, validateOptions, (tag, inner) =>
         tagFromJS(tag, inner, jsOptions)
       );
+      if (isTooDeep(item, maxDepthOf(jsOptions))) failTooDeep(jsOptions);
+    }
     const tracing: TagTracing = { trail: [] };
-    const result = validateItem(schema, item, validationOptions, tracing);
+    const result = validateItem(schema, item, validateOptions, tracing);
     if (!result.valid) {
       throw new CddlMismatchError(result.errors, result.warnings);
     }
-    markImplicitTags(schema, item, validationOptions, tracing.trail);
+    markImplicitTags(schema, item, validateOptions, tracing.trail);
     annotateERefKeys(
       item,
       schema,
-      validationOptions,
+      validateOptions,
       decodeOptions,
       tracing.passedOn
     );
   }
   return item;
+}
+
+/** What the validator needs besides `cddlValidationOptions`. */
+function withItemDepth(
+  options: CddlValidateOptions | undefined,
+  readOptions: { maxDepth?: number } | undefined
+): ItemValidateOptions {
+  return { ...options, maxItemDepth: readOptions?.maxDepth };
 }
 
 /**
@@ -131,6 +152,7 @@ function checkCddl(
   options?: {
     cddl?: CddlSchema | string;
     cddlValidationOptions?: CddlValidateOptions;
+    maxDepth?: number;
     extensions?: CborExtension[];
     builtinExtensions?: CborExtension[] | false;
   }
@@ -483,8 +505,9 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions
   ): Generator<CborItem> {
-    // Resolve up front so invalid CDDL source text throws even when the
-    // sequence turns out to be empty.
+    // Check the options up front so that invalid ones (e.g. CDDL source text)
+    // throw even when the sequence turns out to be empty.
+    maxDepthOf(options);
     const cddlSchema = resolveCddl(options?.cddl);
     const bytes =
       input instanceof ArrayBuffer ||
@@ -733,6 +756,8 @@ export class CBOR {
     const warnings: (DecodeWarning | ParseWarning)[] = [];
     const hints: ParseWarning[] = [];
     let fatal: ParseWarning | undefined;
+    // A mistake in the options isn't one of the input
+    maxDepthOf(options);
     const schema = resolveCddl(options?.cddl);
     // `cddl` is deliberately not forwarded to the Seq generators (a mismatch
     // must be collected below, not thrown from inside the generator), but
@@ -744,6 +769,7 @@ export class CBOR {
         ? [createERefExtension(schema), ...(options?.extensions ?? [])]
         : options?.extensions,
       builtinExtensions: options?.builtinExtensions,
+      maxDepth: options?.maxDepth,
       onWarning: (w: DecodeWarning | ParseWarning) => {
         if ('hint' in w && w.hint) {
           hints.push(w);
@@ -758,9 +784,13 @@ export class CBOR {
     };
     const cddlErrors: CddlValidationError[] = [];
     const cddlWarnings: CddlValidationWarning[] = [];
+    const validateOptions = withItemDepth(
+      options?.cddlValidationOptions,
+      options
+    );
     const checkItem = (item: CborItem) => {
       if (!schema) return;
-      const result = schema.validate(item, options?.cddlValidationOptions);
+      const result = schema.validate(item, validateOptions);
       cddlErrors.push(...result.errors);
       if (result.warnings) cddlWarnings.push(...result.warnings);
     };
@@ -959,7 +989,8 @@ export class CBOR {
         opts.replacer,
         opts.extensions,
         opts.undefinedOmits,
-        opts.builtinExtensions
+        opts.builtinExtensions,
+        opts.maxDepth
       );
       if (replaced === undefined || replaced === CBOR_OMIT)
         return undefined as unknown as string;

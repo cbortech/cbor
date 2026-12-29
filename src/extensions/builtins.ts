@@ -41,6 +41,14 @@ export const BUILTIN_EXTENSIONS: readonly CborExtension[] = [
   float,
 ];
 
+/**
+ * Whether `ext` comes with the library and is active by default. What the
+ * others make of an item, also those in `builtinExtensions`, is unknown.
+ */
+export function isDefaultExtension(ext: CborExtension): boolean {
+  return CORE_EXTENSIONS.includes(ext) || BUILTIN_EXTENSIONS.includes(ext);
+}
+
 let _defaultResolved: readonly CborExtension[] | undefined;
 
 /**

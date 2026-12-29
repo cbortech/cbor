@@ -1,0 +1,170 @@
+/**
+ * The limit on how deep items can be nested (`maxDepth`).
+ *
+ * Reading, writing and converting items is recursive, and what the call stack
+ * can take isn't known: it depends on the engine, on what the items are, and
+ * on where the caller is. So items are only read up to a depth that leaves
+ * enough of it, and anything deeper is an error of the input.
+ *
+ * What counts are the arrays, maps and tags around each other in the CBOR
+ * encoding, and embedded CBOR. That way the limit is the same whether an item
+ * is read from CBOR, CDN or JavaScript.
+ */
+
+import type { CborItem } from './CborItem';
+import { CborAppSeqResult } from './CborAppSeqResult';
+import { CborArray } from './CborArray';
+import { CborEmbeddedCBOR } from './CborEmbeddedCBOR';
+import { CborMap } from './CborMap';
+import { CborTag } from './CborTag';
+
+/**
+ * Every operation has to work at this depth in a process that has just been
+ * started: code that isn't optimized yet takes more of the call stack.
+ */
+export const DEFAULT_MAX_DEPTH = 512;
+
+/**
+ * The limit that `options` ask for. Every function that takes them calls this
+ * before anything else: with a `NaN`, for example, there would be no limit.
+ */
+export function maxDepthOf(options: { maxDepth?: number } | undefined): number {
+  const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
+  if (!Number.isInteger(maxDepth) || maxDepth < 0)
+    throw new RangeError(
+      `maxDepth must be a non-negative integer, not ${typeof maxDepth === 'string' ? JSON.stringify(maxDepth) : String(maxDepth)}`
+    );
+  return maxDepth;
+}
+
+/**
+ * The limit for content that is only looked at and isn't a part of the result.
+ * It is there for the call stack, so it isn't lower than the default.
+ */
+export function maxUnusedDepthOf(
+  options: { maxDepth?: number } | undefined
+): number {
+  return Math.max(maxDepthOf(options), DEFAULT_MAX_DEPTH);
+}
+
+export function tooDeepMessage(maxDepth: number): string {
+  return `items are nested more than ${maxDepth} levels deep (see the maxDepth option)`;
+}
+
+/**
+ * How deep a notation can be nested whatever it stands for: `t1<<t1<<"a">>>>`
+ * is a string, but reading it takes the call stack like two arrays do. There is
+ * room for notation around or within a value that is as deep as it can be.
+ */
+export function maxNotationDepthOf(
+  options: { maxDepth?: number } | undefined
+): number {
+  return maxUnusedDepthOf(options) + 64;
+}
+
+/**
+ * Whether an item could be too deep in its encoding although reading it went
+ * only `depth` levels down. A bignum or `ip'…'` has levels only there, but at
+ * most four of them. How many there are in what a custom extension has made is
+ * unknown.
+ */
+export function mayBeTooDeep(
+  depth: number,
+  hasCustomItems: boolean,
+  options: { maxDepth?: number } | undefined
+): boolean {
+  return hasCustomItems || depth + 4 > maxDepthOf(options);
+}
+
+function unwrap(item: CborItem): CborItem {
+  while (item instanceof CborAppSeqResult) item = item.inner;
+  return item;
+}
+
+/** What is directly in `item`, if it is a container. */
+function childrenOf(item: CborItem): readonly CborItem[] | undefined {
+  if (item instanceof CborArray || item instanceof CborEmbeddedCBOR)
+    return item.items;
+  if (item instanceof CborTag) return [item.content];
+  if (item instanceof CborMap) return item.entries.flat();
+  return undefined;
+}
+
+/**
+ * How many levels each container within `root` has, including itself. What a
+ * custom extension has made can have the same item in many places, or even
+ * within itself, for which the number is infinite. So each one is only looked
+ * at once. Not recursive.
+ */
+function countLevels(root: CborItem): Map<CborItem, number> {
+  const levels = new Map<CborItem, number>();
+  let inner = 0;
+  const open: {
+    item: CborItem;
+    children: Iterator<CborItem>;
+    siblings: number;
+  }[] = [];
+  const visit = (item: CborItem): void => {
+    item = unwrap(item);
+    const known = levels.get(item);
+    if (known !== undefined) {
+      inner = Math.max(inner, known);
+      return;
+    }
+    const children = childrenOf(item);
+    if (!children) return;
+    // Until it is done: whoever gets here again before that is within it
+    levels.set(item, Infinity);
+    open.push({ item, children: children.values(), siblings: inner });
+    inner = 0;
+  };
+  visit(root);
+  for (let last = open.at(-1); last; last = open.at(-1)) {
+    const next = last.children.next();
+    if (!next.done) {
+      visit(next.value);
+      continue;
+    }
+    open.pop();
+    levels.set(last.item, inner + 1);
+    inner = Math.max(last.siblings, inner + 1);
+  }
+  return levels;
+}
+
+/** Whether an item within `root` is nested too deep. */
+export function isTooDeep(root: CborItem, maxDepth: number): boolean {
+  return (countLevels(root).get(unwrap(root)) ?? 0) > maxDepth;
+}
+
+/**
+ * Where the first item starts that is nested too deep, or the closest one
+ * around it that has a position, for a `root` that `isTooDeep()`. What is
+ * within one of `customItems` can have a position in another text, and gets
+ * that of the custom item.
+ */
+export function findTooDeep(
+  root: CborItem,
+  maxDepth: number,
+  customItems: readonly CborItem[]
+): number | undefined {
+  const levels = countLevels(root);
+  const custom = new Set(customItems);
+  // An item within itself is too deep wherever it is
+  const visited = new Set<CborItem>();
+  let start: number | undefined;
+  let isPlaced = true;
+  let next: CborItem | undefined = root;
+  // `next` always has more than `left` levels
+  for (let left = maxDepth; next; left--) {
+    if (isPlaced) start = next.start ?? start;
+    const item = unwrap(next);
+    if (left === 0 || visited.has(item)) break;
+    visited.add(item);
+    isPlaced &&= !custom.has(next) && !custom.has(item);
+    next = childrenOf(item)?.find(
+      (child) => (levels.get(unwrap(child)) ?? 0) >= left
+    );
+  }
+  return start;
+}
