@@ -100,9 +100,8 @@ export function failTooDeep(options: { maxDepth?: number } | undefined): never {
 
 /**
  * Default resolved builtins (no `builtinExtensions` override) pre-filtered
- * per hook, cached after first use. Lazy (not module-level) because
- * mapEntries.ts imports fromJS.ts, forming a cycle that leaves the builtins
- * module's exports undefined at module init time.
+ * per hook, cached after first use. Lazy (not module-level) because the
+ * extensions may not be loaded yet (see `builtins.ts`).
  */
 let _defaultResolvedExts: ResolvedExtensions | undefined;
 function getBuiltinResolvedExts(
