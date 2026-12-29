@@ -16,10 +16,10 @@ export default defineConfig({
   build: {
     lib: {
       entry: {
-        index: resolve(__dirname, 'src/index.ts'),
-        'ast/index': resolve(__dirname, 'src/ast/index.ts'),
-        'cdn/index': resolve(__dirname, 'src/cdn/index.ts'),
-        'cddl/index': resolve(__dirname, 'src/cddl/index.ts'),
+        index: resolve(import.meta.dirname, 'src/index.ts'),
+        'ast/index': resolve(import.meta.dirname, 'src/ast/index.ts'),
+        'cdn/index': resolve(import.meta.dirname, 'src/cdn/index.ts'),
+        'cddl/index': resolve(import.meta.dirname, 'src/cddl/index.ts'),
       },
       name: 'CBOR',
       formats: ['es', 'cjs'],
@@ -41,6 +41,9 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // Some tests that go through many combinations take more than half of the
+    // default 5 seconds on 2 CPUs, and CI can be slower than that.
+    testTimeout: 20_000,
     include: ['src/**/*.test.ts', 'site/src/**/*.test.ts'],
     // Playground UI smoke tests run against a real browser DOM (see
     // site/vitest.browser.config.ts) — they crash immediately under this
@@ -58,7 +61,7 @@ export default defineConfig({
     // so the checks fail even though the data is valid. Alias just this
     // one entrypoint to source so both sides share the same classes.
     alias: {
-      '@cbortech/cbor/ast': resolve(__dirname, 'src/ast/index.ts'),
+      '@cbortech/cbor/ast': resolve(import.meta.dirname, 'src/ast/index.ts'),
     },
     // Vitest externalizes node_modules deps to Node's own resolver by
     // default, bypassing the alias above. Inlining this one dependency

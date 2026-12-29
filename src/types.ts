@@ -488,8 +488,9 @@ export interface FromCBOROptions {
    * CBOR (`<<…>>`). The limit is the same for CBOR, CDN and JavaScript values.
    *
    * It keeps input from using up the call stack. With a higher value, all
-   * operations on the item can fail with the `RangeError` of the JavaScript
-   * engine; at how many levels depends on the engine and on the item.
+   * operations on the item can fail with the error that the JavaScript engine
+   * throws when the call stack is used up (a `RangeError` in most of them); at
+   * how many levels depends on the engine and on the item.
    * Anything but a non-negative integer is a `RangeError`.
    *
    * @default 512
@@ -768,8 +769,9 @@ export interface FromCDNOptions {
    * the sequence ends before that item.
    *
    * It keeps input from using up the call stack. With a higher value, all
-   * operations on the item can fail with the `RangeError` of the JavaScript
-   * engine; at how many levels depends on the engine and on the item.
+   * operations on the item can fail with the error that the JavaScript engine
+   * throws when the call stack is used up (a `RangeError` in most of them); at
+   * how many levels depends on the engine and on the item.
    * Anything but a non-negative integer is a `RangeError`.
    *
    * @default 512

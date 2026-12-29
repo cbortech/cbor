@@ -36,8 +36,9 @@ Fetch the CSV files with:
 npm run fetch-test-vectors -- edn-test-vectors
 ```
 
-This clones the upstream fixture repository into a temporary directory and
-copies the CSV files into this directory. (Equivalent to cloning
+This clones the upstream fixture repository, at the commit that is set in
+`scripts/fetch-test-vectors.mjs` (add `--latest` for the newest one), into a temporary
+directory and copies the CSV files into this directory. (Equivalent to cloning
 https://github.com/hildjj/edn-test-vectors.git and copying its `*.csv` files
 here by hand.)
 
