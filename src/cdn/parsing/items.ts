@@ -7,7 +7,7 @@ import { CborEmbeddedCBOR } from '../../ast/CborEmbeddedCBOR';
 import { CborFloat } from '../../ast/CborFloat';
 import { CborIndefiniteByteString } from '../../ast/CborIndefiniteByteString';
 import { CborIndefiniteTextString } from '../../ast/CborIndefiniteTextString';
-import type { CborItem } from '../../ast/CborItem';
+import type { AppSeqSourceFeatures, CborItem } from '../../ast/CborItem';
 import { CborMap } from '../../ast/CborMap';
 import { CborNint } from '../../ast/CborNint';
 import { CborSimple } from '../../ast/CborSimple';
@@ -55,9 +55,9 @@ import { pushAll } from '../../utils/arrays';
 import { canonicalEncodingWidth } from '../serializing/indicators';
 import type { Token, Tokenizer } from '../tokenizer';
 import {
-  appSeqSourceFeatures,
   collectContentEncodingEdits,
-  relativeComments,
+  LiteralFeatures,
+  SourceComments,
   setSourceSpan,
 } from './notation';
 import { parseBigInt, parseFloatToken, parseIntegerRaw } from './numbers';
@@ -100,6 +100,9 @@ export class CDNParser {
 
   /** For what custom extensions return, if `float'...'` can't be read. */
   private _results: ExtensionResults | undefined;
+
+  /** Those of the current top-level item. */
+  private _comments!: SourceComments;
 
   private readonly t: Tokenizer;
 
@@ -160,7 +163,9 @@ export class CDNParser {
     this.state.isInArguments = false;
     this._customItems = [];
     this._results = extensionResultsFor(this.state.extensionOptions);
+    this._comments = new SourceComments(this.t.comments);
     const node = this.parseValue();
+    this._comments.keep();
     if (
       mayBeTooDeep(
         this.state.deepest,
@@ -189,7 +194,11 @@ export class CDNParser {
     if (isCustom) this._results?.expectChanges();
     // Others can be called for what is in `24(h'...')`
     if (isCustom || (ext === cbordata && content instanceof CborByteString))
-      this.state.forgetLengths();
+      this.state.forgetItems();
+  }
+
+  private _featuresOf(item: CborItem): AppSeqSourceFeatures | undefined {
+    return (this.state.literalFeatures ??= new LiteralFeatures()).of(item);
   }
 
   /** To be called for the `result` that `ext` has returned. */
@@ -197,6 +206,8 @@ export class CDNParser {
     if (!isDefaultExtension(ext)) {
       this._results?.add(result);
       this._customItems.push(result);
+      // It may be an item that was in the arguments, and has got a source now
+      this.state.forgetItems();
     }
     return result;
   }
@@ -428,8 +439,8 @@ export class CDNParser {
               result.appSeqSource = rawSource;
               setSourceSpan(result, tok.offset, bracketsEnd);
               this._keepsSource(result, rawSource);
-              result.appSeqComments = relativeComments(
-                this.t.comments,
+              this._comments.setOn(
+                result,
                 commentStartIndex,
                 tok.offset,
                 bracketsEnd
@@ -442,7 +453,7 @@ export class CDNParser {
               if (items.length === 1) {
                 if (items[0].end !== undefined)
                   result.appSeqInnerEnd = items[0].end - tok.offset;
-                result.appSeqSourceFeatures = appSeqSourceFeatures(items[0]);
+                result.appSeqSourceFeatures = this._featuresOf(items[0]);
               }
             } else if (result instanceof CborFloat) {
               if (result.ednSource === undefined) {
@@ -633,8 +644,8 @@ export class CDNParser {
               );
               this._keepsSource(result, result.appSeqSource);
               setSourceSpan(result, tok.offset, this.t.lastEndOffset);
-              result.appSeqComments = relativeComments(
-                this.t.comments,
+              this._comments.setOn(
+                result,
                 commentStartIndex,
                 tok.offset,
                 this.t.lastEndOffset
@@ -658,7 +669,7 @@ export class CDNParser {
               ];
               if (contentEdits === undefined)
                 result.appSeqEncodingEditsComplete = false;
-              result.appSeqSourceFeatures = appSeqSourceFeatures(content);
+              result.appSeqSourceFeatures = this._featuresOf(content);
             }
           }
           if (setupWarnings.length > 0) {

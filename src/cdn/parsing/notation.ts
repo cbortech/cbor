@@ -20,11 +20,11 @@ import { CborNint } from '../../ast/CborNint';
 import { CborTag } from '../../ast/CborTag';
 import { CborTextString } from '../../ast/CborTextString';
 import { CborUint } from '../../ast/CborUint';
+import { ownValue } from '../../ast/source-check';
 import { nodeBehind } from '../../ast/without-float';
 import { autoSelectFloatPrecision } from '../../cbor/encode';
 import type { CborComment } from '../../types';
 import { textEncoder } from '../../utils/utf8';
-import { pushAll } from '../../utils/arrays';
 import { canonicalEncodingWidth } from '../serializing/indicators';
 import { Tokenizer, type EdnComment } from '../tokenizer';
 
@@ -52,35 +52,90 @@ export function sourceSpanOf(node: CborItem): SourceSpan | undefined {
   return sourceSpans.get(nodeBehind(node));
 }
 
+/** Up to that many items are gone through again rather than remembered. */
+const FEW_ITEMS = 16;
+
+/** How deep an item is only if it may contain itself. */
+const SUSPICIOUS_DEPTH = 100;
+
 /**
- * `item`'s own literal-preservation features, combined with those of
- * whatever it structurally contains.
- *
- * A node can carry `appSeqSourceFeatures` on itself — set when it is *also*
- * the result of parsing a `prefix<<item>>` / `prefix'...'` source, recording
- * features of *that* inner item (see the `appSeqSourceFeatures` field on
- * `CborItem`) — independently of whatever `structuralAppSeqSourceFeatures`
- * finds by walking its children. Both must be combined: a nested extension
- * result (e.g. a `dt<<b64'...'>>` that resolved to a plain epoch number, so
- * `structuralAppSeqSourceFeatures` finds nothing byte-string-like in it
- * structurally) still carries its own inner byte-string literal's features
- * on itself, and an explicitly disabled sibling `preserve*` option must see
- * that when this node is nested inside an outer `preserveAppPrefix`
- * raw-tag/`<<...>>` source (e.g. `ip`'s array content).
+ * Finds what kinds of literals are in an item. It remembers that of containers,
+ * so that nested ones aren't gone through again for each tag around them, and
+ * must not be used any more after one may have been changed.
  */
-export function appSeqSourceFeatures(
-  item: CborItem | undefined
-): AppSeqSourceFeatures | undefined {
-  if (item === undefined) return undefined;
-  return combineAppSeqSourceFeatures([
-    item.appSeqSourceFeatures,
-    structuralAppSeqSourceFeatures(item),
-  ]);
+export class LiteralFeatures {
+  private known:
+    WeakMap<CborItem, AppSeqSourceFeatures | undefined> | undefined;
+
+  /** The items gone through so far. */
+  private count = 0;
+
+  /**
+   * `item`'s own literal-preservation features, combined with those of
+   * whatever it structurally contains.
+   *
+   * A node can carry `appSeqSourceFeatures` on itself — set when it is *also*
+   * the result of parsing a `prefix<<item>>` / `prefix'...'` source, recording
+   * features of *that* inner item (see the `appSeqSourceFeatures` field on
+   * `CborItem`) — independently of whatever is found by walking its children.
+   * Both must be combined: a nested extension result (e.g. a `dt<<b64'...'>>`
+   * that resolved to a plain epoch number, with nothing byte-string-like in it
+   * structurally) still carries its own inner byte-string literal's features
+   * on itself, and an explicitly disabled sibling `preserve*` option must see
+   * that when this node is nested inside an outer `preserveAppPrefix`
+   * raw-tag/`<<...>>` source (e.g. `ip`'s array content).
+   */
+  of(item: CborItem | undefined, depth = 0): AppSeqSourceFeatures | undefined {
+    if (item === undefined) return undefined;
+    this.count++;
+    if (this.known?.has(item)) return this.known.get(item);
+    const children = childrenOf(item);
+    if (children === undefined)
+      return addFeatures(
+        addFeatures(undefined, item.appSeqSourceFeatures),
+        stringFeatures(item)
+      );
+    const start = this.count;
+    const isSuspicious = depth > SUSPICIOUS_DEPTH;
+    if (isSuspicious) this.remember(item, undefined);
+    let features = addFeatures(undefined, item.appSeqSourceFeatures);
+    for (const child of children)
+      features = addFeatures(features, this.of(child, depth + 1));
+    if (isSuspicious || this.count - start > FEW_ITEMS)
+      this.remember(item, features);
+    return features;
+  }
+
+  private remember(
+    item: CborItem,
+    features: AppSeqSourceFeatures | undefined
+  ): void {
+    (this.known ??= new WeakMap()).set(item, features);
+  }
 }
 
-function structuralAppSeqSourceFeatures(
-  item: CborItem
-): AppSeqSourceFeatures | undefined {
+/** What is directly in `item`, if it is a container or has chunks. */
+function childrenOf(item: CborItem): readonly CborItem[] | undefined {
+  if (item instanceof CborArray || item instanceof CborEmbeddedCBOR)
+    return item.items;
+  // ip accepts an arbitrary CborArray as tag content, so a nested map's
+  // own byte-string/text-string/concatenation literals must also be
+  // detected — otherwise an explicitly disabled sibling `preserve*`
+  // option silently has no effect on them (see collectContentEncodingEdits,
+  // which has the analogous "unsupported nested node" concern for
+  // encoding-indicator edits).
+  if (item instanceof CborMap) return item.entries.flat();
+  if (item instanceof CborTag) return [item.content];
+  if (
+    item instanceof CborIndefiniteByteString ||
+    item instanceof CborIndefiniteTextString
+  )
+    return item.chunks;
+  return undefined;
+}
+
+/** Those of the literals of a string. */
+function stringFeatures(item: CborItem): AppSeqSourceFeatures | undefined {
   if (item instanceof CborByteString) {
     return {
       byteString: true,
@@ -114,50 +169,167 @@ function structuralAppSeqSourceFeatures(
       concatenation: hasParts && item.ednParts!.length > 1,
     };
   }
-  if (item instanceof CborArray) {
-    return combineAppSeqSourceFeatures(item.items.map(appSeqSourceFeatures));
-  }
-  if (item instanceof CborMap) {
-    // ip accepts an arbitrary CborArray as tag content, so a nested map's
-    // own byte-string/text-string/concatenation literals must also be
-    // detected — otherwise an explicitly disabled sibling `preserve*`
-    // option silently has no effect on them (see collectContentEncodingEdits,
-    // which has the analogous "unsupported nested node" concern for
-    // encoding-indicator edits).
-    return combineAppSeqSourceFeatures(
-      item.entries.flatMap(([k, v]) => [
-        appSeqSourceFeatures(k),
-        appSeqSourceFeatures(v),
-      ])
-    );
-  }
-  if (item instanceof CborTag) return appSeqSourceFeatures(item.content);
-  if (
-    item instanceof CborIndefiniteByteString ||
-    item instanceof CborIndefiniteTextString ||
-    item instanceof CborEmbeddedCBOR
-  ) {
-    const children: CborItem[] =
-      item instanceof CborEmbeddedCBOR ? item.items : item.chunks;
-    return combineAppSeqSourceFeatures(children.map(appSeqSourceFeatures));
-  }
   return undefined;
 }
 
-function combineAppSeqSourceFeatures(
-  values: (AppSeqSourceFeatures | undefined)[]
+/** `features`, which may be changed, with those of `more`. */
+function addFeatures(
+  features: AppSeqSourceFeatures | undefined,
+  more: AppSeqSourceFeatures | undefined
 ): AppSeqSourceFeatures | undefined {
-  const features = values.filter((value) => value !== undefined);
-  if (features.length === 0) return undefined;
-  return {
-    byteString: features.some((value) => value.byteString),
-    textString: features.some((value) => value.textString),
-    rawString: features.some((value) => value.rawString),
-    concatenation: features.some((value) => value.concatenation),
+  if (more === undefined) return features;
+  features ??= {
+    byteString: false,
+    textString: false,
+    rawString: false,
+    concatenation: false,
   };
+  if (more.byteString) features.byteString = true;
+  if (more.textString) features.textString = true;
+  if (more.rawString) features.rawString = true;
+  if (more.concatenation) features.concatenation = true;
+  return features;
 }
 
-export function relativeComments(
+/** Up to that many comments are always copied. */
+const FEW_COMMENTS = 16;
+
+/** Comments that are to be copied later, by one or more nodes. */
+interface CommentRange {
+  readonly from: number;
+  readonly to: number;
+  /**
+   * Where they are: the comments of the text, or those from `offset` on. Or
+   * the range of a tag around it, which has these comments as well.
+   */
+  source: CommentRange | CommentList;
+}
+
+interface CommentList {
+  readonly comments: readonly EdnComment[];
+  readonly offset: number;
+}
+
+/** The comments in the text of an item, for what is in there. */
+export class SourceComments {
+  /** Those that aren't in another one, in the order of the text. */
+  private readonly ranges: CommentRange[] = [];
+
+  constructor(private readonly comments: readonly EdnComment[]) {}
+
+  /**
+   * Set `node.appSeqComments` to those from `start` to `end`, of which the
+   * first one has `from` or a higher index.
+   *
+   * Every tag around a comment has a copy of its own. So that it doesn't take
+   * that much time and memory if there are many of both, these are only made
+   * when somebody asks for them.
+   */
+  setOn(node: CborItem, from: number, start: number, end: number): void {
+    const { comments, ranges } = this;
+    // The parser has looked at what follows
+    let to = comments.length;
+    while (to > from && comments[to - 1]!.start >= end) to--;
+    if (to - from > FEW_COMMENTS) {
+      const source = { comments, offset: 0 };
+      const range: CommentRange = { from, to, source };
+      if (setCommentsLazily(node, () => copyComments(range, start, end))) {
+        // Whatever is in there was complete before
+        while (ranges.length > 0 && ranges[ranges.length - 1]!.from >= from)
+          ranges.pop()!.source = range;
+        ranges.push(range);
+        return;
+      }
+    }
+    node.appSeqComments = relativeComments(comments, from, start, end);
+  }
+
+  /**
+   * To be called when the item is complete. The tokenizer drops the comments
+   * then, and only those that are still needed may stay in memory.
+   */
+  keep(): void {
+    for (const range of this.ranges) {
+      const { from, to } = range;
+      range.source = { comments: this.comments.slice(from, to), offset: from };
+    }
+  }
+}
+
+function copyComments(
+  { from, source }: CommentRange,
+  start: number,
+  end: number
+): CborComment[] {
+  while ('source' in source) source = source.source;
+  return relativeComments(source.comments, from - source.offset, start, end);
+}
+
+/**
+ * Where a node has what a lazy `appSeqComments` was replaced with after the node
+ * was sealed: `{ value }`. As this is a property of the node, too, that is an
+ * error if it is frozen, and a copy of the node is independent.
+ */
+const REPLACED_COMMENTS = Symbol('replacedComments');
+
+/** The setter for each getter that was made here. */
+const lazyAccessors = new WeakMap<() => unknown, unknown>();
+
+/**
+ * Give `node` an `appSeqComments` that calls `make` when it is first read.
+ * Returns `false` if it has to be assigned instead: there is a setter for it,
+ * or the node takes no new properties.
+ */
+function setCommentsLazily(node: CborItem, make: () => CborComment[]): boolean {
+  const key = 'appSeqComments';
+  const current = Reflect.getOwnPropertyDescriptor(node, key);
+  // Lazy already, if an extension returns the same node again
+  const isLazy =
+    current?.get !== undefined &&
+    current.set !== undefined &&
+    lazyAccessors.get(current.get) === current.set;
+  if (!current?.configurable || !(current.writable || isLazy)) return false;
+  const isDefined = Reflect.defineProperty(node, REPLACED_COMMENTS, {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: undefined,
+  });
+  if (!isDefined) return false;
+
+  // Only the getter has these, so that they are gone together with it
+  let pending: typeof make | undefined = make;
+  let made: CborComment[] | undefined;
+  const get = function (this: object): CborComment[] | undefined {
+    const replaced = ownValue(this, REPLACED_COMMENTS);
+    if (replaced) return (replaced as { value: typeof made }).value;
+    if (pending) made = pending();
+    pending = undefined; // and with it the comments of the text
+    return made;
+  };
+  const set = function (this: object, value: typeof made): void {
+    const own = Reflect.getOwnPropertyDescriptor(this, key);
+    if (own?.configurable === false)
+      Object.defineProperty(this, REPLACED_COMMENTS, { value: { value } });
+    else
+      Object.defineProperty(this, key, {
+        configurable: true,
+        enumerable: own?.enumerable ?? true,
+        writable: true,
+        value,
+      });
+  };
+  lazyAccessors.set(get, set);
+  const { enumerable } = current;
+  return Reflect.defineProperty(node, key, {
+    configurable: true,
+    enumerable,
+    get,
+    set,
+  });
+}
+
+function relativeComments(
   comments: readonly EdnComment[],
   fromIndex: number,
   start: number,
@@ -217,11 +389,27 @@ export function collectContentEncodingEdits(
   sourceStart: number,
   node: CborItem
 ): AppSeqEncodingEdit[] | undefined {
-  const edits = collectOwnEncodingEdits(source, sourceStart, node);
+  const edits: AppSeqEncodingEdit[] = [];
+  const context = { source, sourceStart, edits, arrays: new Set<CborItem>() };
+  return addEncodingEdits(context, node) ? edits : undefined;
+}
+
+interface EditContext {
+  readonly source: string;
+  readonly sourceStart: number;
+  readonly edits: AppSeqEncodingEdit[];
+  /** Those done, as an extension may return one that is in several places. */
+  readonly arrays: Set<CborItem>;
+}
+
+/** Returns `false` if there is something that no edit is known for. */
+function addEncodingEdits(context: EditContext, node: CborItem): boolean {
+  if (!addOwnEncodingEdits(context, node)) return false;
   // `ip<<'192.0.2.1'_1>>`: as in `adjustAppSeqIndicator`, the indicator of the
   // item in there can be removed, but is not known to be added
   const span = sourceSpanOf(node);
-  if (edits && span && node.appSeqInnerEnd !== undefined) {
+  if (span && node.appSeqInnerEnd !== undefined) {
+    const { source, sourceStart, edits } = context;
     const end = span.start + node.appSeqInnerEnd;
     const indicator = source.slice(end - 2, end);
     if (/^_[0-3i]$/.test(indicator))
@@ -232,48 +420,51 @@ export function collectContentEncodingEdits(
         never: '',
       });
   }
-  return edits;
+  return true;
 }
 
-/** `collectContentEncodingEdits` without what is within an app-sequence. */
-function collectOwnEncodingEdits(
-  source: string,
-  sourceStart: number,
-  node: CborItem
-): AppSeqEncodingEdit[] | undefined {
+/** `addEncodingEdits()` without what is within an app-sequence. */
+function addOwnEncodingEdits(context: EditContext, node: CborItem): boolean {
+  const { source, sourceStart, edits } = context;
+  const addSuffix = (always: string): boolean => {
+    const edit = sourceSuffixEdit(source, sourceStart, node, always);
+    if (edit) edits.push(edit);
+    return edit !== undefined;
+  };
   if (node instanceof CborUint) {
     const width = node.encodingWidth ?? canonicalEncodingWidth(node.value);
-    const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
-    return edit ? [edit] : [];
+    addSuffix(`_${width}`);
+    return true;
   }
   if (node instanceof CborNint) {
     const width = node.encodingWidth ?? canonicalEncodingWidth(node.argument);
-    const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
-    return edit ? [edit] : [];
+    addSuffix(`_${width}`);
+    return true;
   }
   if (node instanceof CborFloat) {
     const precision = node.precision ?? autoSelectFloatPrecision(node.value);
     const suffix =
       precision === 'half' ? '_1' : precision === 'single' ? '_2' : '_3';
-    const edit = sourceSuffixEdit(source, sourceStart, node, suffix);
-    return edit ? [edit] : [];
+    addSuffix(suffix);
+    return true;
   }
   if (node instanceof CborByteString) {
     const width =
       node.encodingWidth ?? canonicalEncodingWidth(BigInt(node.value.length));
-    const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
-    return edit ? [edit] : [];
+    addSuffix(`_${width}`);
+    return true;
   }
   if (node instanceof CborTextString) {
     const width =
       node.encodingWidth ??
       canonicalEncodingWidth(BigInt(textEncoder.encode(node.value).length));
-    const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
-    return edit ? [edit] : [];
+    addSuffix(`_${width}`);
+    return true;
   }
   if (node instanceof CborArray) {
-    const edits: AppSeqEncodingEdit[] = [];
-    if (node.indefiniteLength) return undefined;
+    if (node.indefiniteLength) return false;
+    if (context.arrays.has(node)) return true;
+    context.arrays.add(node);
     if (node.start !== undefined) {
       // The position is of no interest here
       const position = { line: 1, column: 1 };
@@ -283,12 +474,11 @@ function collectOwnEncodingEdits(
         // `ip<<'192.0.2.0/24'>>` results in an array, too. What is in there
         // has no encoding of its own, unlike with an extension that returns
         // an array that was written as `[...]`.
-        if (node.appSeqSource === undefined) return undefined;
+        if (node.appSeqSource === undefined) return false;
         const width =
           node.encodingWidth ??
           canonicalEncodingWidth(BigInt(node.items.length));
-        const edit = sourceSuffixEdit(source, sourceStart, node, `_${width}`);
-        return edit ? [edit] : undefined;
+        return addSuffix(`_${width}`);
       }
       const next = tokenizer.peek();
       const hasIndicator = next.type === 'ENCODING_INDICATOR';
@@ -306,12 +496,9 @@ function collectOwnEncodingEdits(
         never: '',
       });
     }
-    for (const item of node.items) {
-      const itemEdits = collectContentEncodingEdits(source, sourceStart, item);
-      if (itemEdits === undefined) return undefined;
-      pushAll(edits, itemEdits);
-    }
-    return edits;
+    for (const item of node.items)
+      if (!addEncodingEdits(context, item)) return false;
+    return true;
   }
-  return undefined;
+  return false;
 }
