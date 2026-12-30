@@ -31,7 +31,6 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { escapeAppString } from '../cdn/serializing/literals';
-import { concatBytes } from '../utils/bytes';
 import { utf8Lenient, utf8Strict } from '../utils/utf8';
 
 const textEncoder = new TextEncoder();
@@ -66,9 +65,9 @@ function buildIndefinite(
       argBytes = item.value;
       ew = item.encodingWidth;
     } else if (item instanceof CborIndefiniteTextString) {
-      argText = item.chunks.map((c) => c.value).join('');
+      argText = item._joinChunks();
     } else if (item instanceof CborIndefiniteByteString) {
-      argBytes = concatBytes(item.chunks, (c) => c.value);
+      argBytes = item._joinChunks();
     } else {
       throw new SyntaxError(
         `${prefix}<<...>> arguments must be (text or byte) strings`

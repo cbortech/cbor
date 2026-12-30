@@ -217,6 +217,13 @@ function addWarning(node: CborItem, warning: DecodeWarning): void {
   node.warnings.push(warning);
 }
 
+/** Written chunk by chunk, since joining the bytes first would copy them. */
+function indefiniteByteKeyHex(key: CborIndefiniteByteString): string {
+  let hex = '';
+  for (const chunk of key.chunks) hex += bytesToHex(chunk.value);
+  return hex;
+}
+
 /**
  * Return a data-model fingerprint for a CBOR map key.
  *
@@ -239,14 +246,10 @@ function fingerprintKeyVal(key: CborItem): unknown {
   if (key instanceof CborUint) return ['u', String(key.value)];
   if (key instanceof CborNint) return ['n', String(key.value)];
   if (key instanceof CborTextString) return ['t', key.value];
-  if (key instanceof CborIndefiniteTextString)
-    return ['t', key.chunks.map((c) => c.value).join('')];
+  if (key instanceof CborIndefiniteTextString) return ['t', key._joinChunks()];
   if (key instanceof CborByteString) return ['b', bytesToHex(key.value)];
-  if (key instanceof CborIndefiniteByteString) {
-    let h = '';
-    for (const chunk of key.chunks) h += bytesToHex(chunk.value);
-    return ['b', h];
-  }
+  if (key instanceof CborIndefiniteByteString)
+    return ['b', indefiniteByteKeyHex(key)];
   if (key instanceof CborFloat) {
     // Use String() for all float cases: avoids JSON.stringify silently converting
     // NaN and ±Infinity to null, and -0 to "0".
@@ -288,16 +291,14 @@ function fingerprintKey(key: CborItem): string {
   if (key instanceof CborNint) return 'n' + key.value;
   if (key instanceof CborTextString) return 't' + key.value;
   if (key instanceof CborIndefiniteTextString) {
+    // Faster than `_joinChunks()` for the usual few chunks
     let s = 't';
-    for (const c of key.chunks) s += c.value;
+    for (const chunk of key.chunks) s += chunk.value;
     return s;
   }
   if (key instanceof CborByteString) return 'b' + bytesToHex(key.value);
-  if (key instanceof CborIndefiniteByteString) {
-    let s = 'b';
-    for (const chunk of key.chunks) s += bytesToHex(chunk.value);
-    return s;
-  }
+  if (key instanceof CborIndefiniteByteString)
+    return 'b' + indefiniteByteKeyHex(key);
   if (key instanceof CborFloat) {
     if (isNaN(key.value)) return 'fNaN';
     if (Object.is(key.value, -0)) return 'f-0';

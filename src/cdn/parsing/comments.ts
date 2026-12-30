@@ -8,8 +8,7 @@ import { CborArray } from '../../ast/CborArray';
 import { CborByteString } from '../../ast/CborByteString';
 import { CborEllipsis } from '../../ast/CborEllipsis';
 import { CborEmbeddedCBOR } from '../../ast/CborEmbeddedCBOR';
-import { CborIndefiniteByteString } from '../../ast/CborIndefiniteByteString';
-import { CborIndefiniteTextString } from '../../ast/CborIndefiniteTextString';
+import { CborIndefiniteString } from '../../ast/CborIndefiniteString';
 import type { CborItem } from '../../ast/CborItem';
 import { CborMap } from '../../ast/CborMap';
 import { CborTag } from '../../ast/CborTag';
@@ -264,10 +263,7 @@ function collectNodes(root: CborItem): NodeInfo[] {
       }
       return;
     }
-    if (
-      node instanceof CborIndefiniteByteString ||
-      node instanceof CborIndefiniteTextString
-    ) {
+    if (node instanceof CborIndefiniteString) {
       for (const chunk of node.chunks) visit(chunk);
       return;
     }
@@ -336,10 +332,7 @@ function promoteEllipsisTailComments(node: CborItem): void {
     }
     return;
   }
-  if (
-    node instanceof CborIndefiniteByteString ||
-    node instanceof CborIndefiniteTextString
-  ) {
+  if (node instanceof CborIndefiniteString) {
     for (const chunk of node.chunks) promoteEllipsisTailComments(chunk);
     return;
   }
