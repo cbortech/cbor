@@ -33,12 +33,7 @@ import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 import { annotateERefKeys, createERefExtension } from './extensions/eref';
 import { dt_as_Date as _dt_as_Date } from './extensions/dt';
-import {
-  fromJS as _fromJS,
-  _applyReplacer,
-  failTooDeep,
-  tagFromJS,
-} from './js/fromJS';
+import { fromJS as _fromJS, _applyReplacer, failTooDeep } from './js/fromJS';
 import { isTooDeep, maxDepthOf } from './ast/nesting';
 import { MapEntries as _MapEntries } from './mapEntries';
 import { Simple as _Simple } from './simple';
@@ -90,19 +85,10 @@ function assertCddl(
   decodeOptions?: Pick<
     FromCBOROptions,
     'extensions' | 'builtinExtensions' | 'maxDepth'
-  >,
-  jsOptions?: FromJSOptions
+  >
 ): CborItem {
   if (schema) {
     const validateOptions = withItemDepth(validationOptions, decodeOptions);
-    // A converted JS value may leave out tags the schema implies (see
-    // `cddl/implicitTags.ts`); add them before validating.
-    if (jsOptions && jsOptions.implicitTags !== false) {
-      item = inferImplicitTags(schema, item, validateOptions, (tag, inner) =>
-        tagFromJS(tag, inner, jsOptions)
-      );
-      if (isTooDeep(item, maxDepthOf(jsOptions))) failTooDeep(jsOptions);
-    }
     const tracing: TagTracing = { trail: [] };
     const result = validateItem(schema, item, validateOptions, tracing);
     if (!result.valid) {
@@ -118,6 +104,26 @@ function assertCddl(
     );
   }
   return item;
+}
+
+/** `_fromJS()` with the checks for `schema`, if there is one. */
+function convertJS(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  schema: CddlSchema | undefined
+): CborItem {
+  if (!schema) return _fromJS(value, options);
+  const { cddlValidationOptions, implicitTags } = options ?? {};
+  // A converted JS value may leave out tags the schema implies (see
+  // `cddl/implicitTags.ts`); add them before validating.
+  const item = _fromJS(value, options, schema, (item, makeTag) => {
+    if (implicitTags === false) return item;
+    const validateOptions = withItemDepth(cddlValidationOptions, options);
+    item = inferImplicitTags(schema, item, validateOptions, makeTag);
+    if (isTooDeep(item, maxDepthOf(options))) failTooDeep(options);
+    return item;
+  });
+  return assertCddl(item, schema, cddlValidationOptions, options);
 }
 
 /** What the validator needs besides `cddlValidationOptions`. */
@@ -627,8 +633,7 @@ export class CBOR {
     // conversion) so `options.eRefKeys` can be honored during conversion
     // itself — see `_fromJS()`'s own doc in `js/fromJS.ts`.
     const schema = resolveCddl(own?.cddl);
-    const item = _fromJS(value, own, schema);
-    return assertCddl(item, schema, own?.cddlValidationOptions, own, own ?? {});
+    return convertJS(value, own, schema);
   }
 
   /**
@@ -1035,29 +1040,9 @@ export class CBOR {
       if (replaced === undefined || replaced === CBOR_OMIT)
         return undefined as unknown as string;
       const { replacer: _r, ...restFromJS } = opts;
-      const item = _fromJS(
-        replaced,
-        Object.keys(restFromJS).length > 0
-          ? (restFromJS as FromJSOptions)
-          : undefined,
-        schema
-      );
-      return assertCddl(
-        item,
-        schema,
-        opts.cddlValidationOptions,
-        opts,
-        restFromJS as FromJSOptions
-      ).toCDN(opts);
+      return convertJS(replaced, restFromJS, schema).toCDN(opts);
     }
-    const item = _fromJS(value, opts as FromJSOptions | undefined, schema);
-    return assertCddl(
-      item,
-      schema,
-      opts?.cddlValidationOptions,
-      opts,
-      opts ?? {}
-    ).toCDN(opts);
+    return convertJS(value, opts, schema).toCDN(opts);
   }
 
   /** Normalize a CDN text string by parsing and re-serializing it. */

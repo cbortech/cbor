@@ -15,6 +15,7 @@ import type {
 } from '../types';
 import { CBOR_OMIT } from '../types';
 import { decideTaggedAppSeqRendering } from '../cdn/serializing/appSeqSource';
+import { NO_FLOAT_LITERAL, shownAs } from './without-float';
 import {
   formatTrailingComments,
   splitLeadingComments,
@@ -25,6 +26,7 @@ import {
   type RenderedCdn,
 } from '../cdn/serializing/comments';
 import { CborWriter } from '../cbor/encode';
+import { Comparison } from '../cbor/comparison';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 import { OPTION_NAMES, ownOptions, withDefaults } from '../utils/options';
 
@@ -160,6 +162,82 @@ const NO_COMMENTS: readonly CborComment[] = [];
 
 const EMPTY_PATH: readonly unknown[] = Object.freeze([]);
 
+/** What the default `_toCBOR()` returned or threw, and that to compare. */
+interface DefaultEncoding {
+  node: CborItem;
+  result: Uint8Array | { error: unknown };
+  bytes: Uint8Array;
+  marks: readonly number[];
+}
+
+/** Set while comparing: where the default `_toCBOR()` adds what it did. */
+let defaultEncodings: DefaultEncoding[] | undefined;
+
+/** `CborItem._encode()` for comparing nodes. Doesn't throw. */
+function encodeToCompare(
+  node: CborItem,
+  writer: CborWriter,
+  comparison: Comparison,
+  options: ToCBOROptions | undefined
+): void {
+  const endSpan = comparison.startSpan(node, writer);
+  try {
+    if (node._toCBOR === CborItem.prototype._toCBOR)
+      node._encodeTo(writer, options);
+    else writeWithMarks(node, writer, comparison, options);
+  } catch (error) {
+    comparison.failure ??= { error };
+    // One that no CBOR item starts with
+    writer.writeByte(0x1c);
+  }
+  endSpan?.();
+}
+
+/**
+ * `writer.writeBytes(node._toCBOR(options))`, but also with the marks, if that
+ * gets to the default `_toCBOR()`: through `super`, or because a `Proxy` wraps
+ * the methods of the node.
+ */
+function writeWithMarks(
+  node: CborItem,
+  writer: CborWriter,
+  comparison: Comparison,
+  options: ToCBOROptions | undefined
+): void {
+  const outer = defaultEncodings;
+  const found: DefaultEncoding[] = (defaultEncodings = []);
+  let bytes: Uint8Array | undefined;
+  let failure: { error: unknown } | undefined;
+  try {
+    bytes = node._toCBOR(options);
+  } catch (error) {
+    failure = { error };
+  } finally {
+    defaultEncodings = outer;
+  }
+  // Other nodes can have been encoded meanwhile. A `Proxy` may have called the
+  // method for the node itself, which then isn't `node` but has the same class.
+  const prototype: unknown = Object.getPrototypeOf(node);
+  const own =
+    found.find(({ result }) =>
+      failure
+        ? 'error' in result && result.error === failure.error
+        : result === bytes
+    ) ??
+    found.find((encoding) => encoding.node === node) ??
+    found.find(
+      (encoding) => Object.getPrototypeOf(encoding.node) === prototype
+    );
+  if (failure) {
+    comparison.failure ??= failure;
+    if (!own) throw failure.error;
+  }
+  const written = bytes ?? own!.bytes;
+  for (const mark of own?.marks ?? [])
+    if (mark < written.length) comparison.addMark(writer.length + mark);
+  writer.writeBytes(written);
+}
+
 /**
  * @internal
  * Cheap upfront check for whether per-node option/extension resolution is
@@ -230,6 +308,7 @@ export function toReadonlyNodeOptions(
   options: ToJSOptions
 ): ReadonlyToJSNodeOptions {
   const { reviver: _reviver, extensions, ...rest } = options;
+  delete (rest as { [NO_FLOAT_LITERAL]?: unknown })[NO_FLOAT_LITERAL];
   return extensions ? { ...rest, extensions: [...extensions] } : rest;
 }
 
@@ -490,10 +569,12 @@ export function toReadonlyCdnOptions(
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
     [ADDED_COMMENTS]?: unknown;
     [IN_CHAIN]?: unknown;
+    [NO_FLOAT_LITERAL]?: unknown;
   };
   delete rest[CDN_OVERRIDE_TRACKER];
   delete rest[ADDED_COMMENTS];
   delete rest[IN_CHAIN];
+  delete rest[NO_FLOAT_LITERAL];
   return textStringFormat
     ? { ...rest, textStringFormat: [...textStringFormat] }
     : rest;
@@ -860,12 +941,11 @@ export abstract class CborItem {
    * built-in base classes implements `_encodeTo()`.
    */
   _encode(writer: CborWriter, options?: ToCBOROptions): void {
-    const start = writer.length;
-    if (this._toCBOR !== CborItem.prototype._toCBOR)
-      writer.writeBytes(this._toCBOR(options));
-    else this._encodeTo(writer, options);
-    if (writer.spans?.has(this))
-      writer.spans.set(this, { start, end: writer.length });
+    if (writer.comparison)
+      encodeToCompare(this, writer, writer.comparison, options);
+    else if (this._toCBOR === CborItem.prototype._toCBOR)
+      this._encodeTo(writer, options);
+    else writer.writeBytes(this._toCBOR(options));
   }
 
   /**
@@ -894,8 +974,19 @@ export abstract class CborItem {
    */
   _toCBOR(options?: ToCBOROptions): Uint8Array {
     const writer = new CborWriter();
+    const encodings = defaultEncodings;
+    if (!encodings) {
+      this._encodeTo(writer, options);
+      return writer.finish();
+    }
+    // Something else than CBOR is only for `encodings`, not for the caller
+    const comparison = (writer.comparison = new Comparison());
     this._encodeTo(writer, options);
-    return writer.finish();
+    const bytes = writer.finish();
+    const { failure, marks } = comparison;
+    encodings.push({ node: this, result: failure ?? bytes, bytes, marks });
+    if (failure) throw failure.error;
+    return bytes;
   }
 
   /**
@@ -1000,8 +1091,9 @@ export abstract class CborItem {
     const key =
       ctx.isMapKey || path.length === 0 ? undefined : path[path.length - 1];
     const override = ownOptions(
-      options!.itemOptions!(this, {
+      options!.itemOptions!(shownAs(this, options), {
         ...ctx,
+        parent: shownAs(ctx.parent, options),
         key,
         path,
         options: toReadonlyCdnOptions(options!),
@@ -1132,8 +1224,9 @@ export abstract class CborItem {
       // always reflects exactly what's in effect for *this* call, not a
       // stale snapshot from an earlier resolution of the same occurrence.
       override = ownOptions(
-        options.itemOptions(this, {
+        options.itemOptions(shownAs(this, options), {
           ...ctx,
+          parent: shownAs(ctx.parent, options),
           key,
           path,
           options: toReadonlyNodeOptions(options),

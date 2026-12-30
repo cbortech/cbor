@@ -17,7 +17,7 @@ import { CborTextString } from '../../ast/CborTextString';
 import type { CborComment } from '../../types';
 import type { LineIndex } from '../../utils/lines';
 import type { EdnComment } from '../tokenizer';
-import { sourceSpans } from './notation';
+import { sourceSpanOf } from './notation';
 
 interface NodeInfo {
   node: CborItem;
@@ -104,7 +104,7 @@ function attachComments(
     }
 
     // Not in the source that the node may be written as, so not part of it
-    const span = container && sourceSpans.get(container.node);
+    const span = container && sourceSpanOf(container.node);
     if (span && (raw.end <= span.start || raw.start >= span.end)) {
       const isBefore = raw.end <= span.start;
       if (isBefore)

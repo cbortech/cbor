@@ -2,6 +2,7 @@ import type { FromCBOROptions, DecodeWarning, CborExtension } from '../types';
 import type { CborItem } from '../ast/CborItem';
 import {
   isDefaultExtension,
+  readsFloatLiterals,
   resolveBuiltinExtensions,
 } from '../extensions/builtins';
 import cbordata, { parseTagAt } from '../extensions/cbordata';
@@ -14,8 +15,12 @@ import { CborIndefiniteTextString } from '../ast/CborIndefiniteTextString';
 import { CborArray } from '../ast/CborArray';
 import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
-import { CborFloat } from '../ast/CborFloat';
+import { CborFloat, isDefaultNaN, type FloatPrecision } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
+import {
+  extensionResultsFor,
+  type ExtensionResults,
+} from '../ast/float-literals';
 import { isTooDeep, maxDepthOf, tooDeepMessage } from '../ast/nesting';
 import { float16BitsToFloat64 } from '../utils/float16';
 import { bytesToHex } from '../utils/hex';
@@ -80,6 +85,12 @@ interface DecodeContext {
   readonly tagExts: readonly CborExtension[];
   /** Whether an extension that isn't a default one has made a part of it. */
   hasCustomItems: boolean;
+  /** Whether a NaN would need `float'...'` in CDN, but can't have it. */
+  hasUnwritableNaN: boolean;
+  /** For what custom extensions return, if `float'...'` can't be read. */
+  readonly results: ExtensionResults | undefined;
+  /** Whether one of them was called, which can change any item it gets. */
+  isChangeable: boolean;
 }
 
 /** The errors that this decoder has created; their class is a plain `Error`. */
@@ -144,10 +155,11 @@ function callParseTag(
   tag: bigint,
   value: CborItem,
   options: FromCBOROptions | undefined,
-  depth: number
+  depth: number,
+  results: ExtensionResults | undefined
 ): CborItem | undefined {
   try {
-    return parseTagAt(ext, tag, value, options, depth);
+    return parseTagAt(ext, tag, value, options, depth, results);
   } catch (e) {
     // The content of tag 24 belongs to the bytes that are decoded here
     if (ext !== cbordata && e instanceof Error) decodeErrors.delete(e);
@@ -492,21 +504,35 @@ function decodeItem(
 ): DecodeResult {
   const startOffset = offset;
   const result = decodeItemInner(view, offset, options, context, depth);
+  context.results?.addRead(result.value);
   result.value.start = startOffset;
   result.value.end = result.nextOffset;
   return result;
 }
 
 /**
- * Copy a float's encoded payload bytes out of the input, so NaN payloads
- * survive a decode → encode round-trip (see `CborFloat.rawBits`).
+ * The node for a float with `length` bytes at `offset`. Of a NaN, they are
+ * copied out of the input, so its payload survives a decode → encode
+ * round-trip (see `CborFloat.rawBits`).
  */
-function floatPayloadBytes(
+function floatNode(
+  value: number,
+  precision: FloatPrecision,
   view: DataView,
   offset: number,
-  length: number
-): Uint8Array {
-  return new Uint8Array(view.buffer, view.byteOffset + offset, length).slice();
+  length: number,
+  options: FromCBOROptions | undefined,
+  context: DecodeContext
+): CborFloat {
+  if (!Number.isNaN(value)) return new CborFloat(value, { precision });
+  const start = view.byteOffset + offset;
+  const rawBits = new Uint8Array(view.buffer, start, length).slice();
+  const node = new CborFloat(value, { precision, rawBits });
+  if (!readsFloatLiterals(options)) {
+    node._avoidLiteral();
+    if (!isDefaultNaN(rawBits)) context.hasUnwritableNaN = true;
+  }
+  return node;
 }
 
 function decodeItemInner(
@@ -742,17 +768,26 @@ function decodeItemInner(
         inner
       );
       for (const ext of context.tagExts) {
+        const isCustom = !isDefaultExtension(ext);
+        if (isCustom) {
+          context.isChangeable = true;
+          context.results?.expectChanges();
+        }
         const result = callParseTag(
           ext,
           tagNum,
           contentResult.value,
           options,
-          inner
+          inner,
+          context.results
         );
         if (result !== undefined) {
-          context.hasCustomItems ||= !isDefaultExtension(ext);
           if (result instanceof CborTag && tagEncodingWidth !== undefined)
             result.encodingWidth = tagEncodingWidth;
+          if (isCustom) {
+            context.hasCustomItems = true;
+            context.results?.add(result);
+          }
           return { value: result, nextOffset: contentResult.nextOffset };
         }
       }
@@ -806,12 +841,7 @@ function decodeItemInner(
         const bits = view.getUint16(offset, false);
         const value = float16BitsToFloat64(bits);
         return {
-          value: new CborFloat(value, {
-            precision: 'half',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 2)
-              : undefined,
-          }),
+          value: floatNode(value, 'half', view, offset, 2, options, context),
           nextOffset: offset + 2,
         };
       }
@@ -822,12 +852,7 @@ function decodeItemInner(
           decodeError('unexpected end of input');
         const value = view.getFloat32(offset, false);
         return {
-          value: new CborFloat(value, {
-            precision: 'single',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 4)
-              : undefined,
-          }),
+          value: floatNode(value, 'single', view, offset, 4, options, context),
           nextOffset: offset + 4,
         };
       }
@@ -838,12 +863,7 @@ function decodeItemInner(
           decodeError('unexpected end of input');
         const value = view.getFloat64(offset, false);
         return {
-          value: new CborFloat(value, {
-            precision: 'double',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 8)
-              : undefined,
-          }),
+          value: floatNode(value, 'double', view, offset, 8, options, context),
           nextOffset: offset + 8,
         };
       }
@@ -894,6 +914,30 @@ export function decodeCBOR(
   options?: FromCBOROptions,
   depth = 0
 ): CborItem {
+  return decode(input, options, depth, false).item;
+}
+
+/**
+ * The same, but also tells whether the payload of a NaN would be lost in CDN,
+ * as the options leave out the `float` extension. What custom extensions return
+ * is added to `results`, for who called this to `finish()`.
+ */
+export function decodeEmbedded(
+  input: ArrayBufferView | ArrayBufferLike,
+  options: FromCBOROptions | undefined,
+  depth: number,
+  results: ExtensionResults | undefined
+): { item: CborItem; hasUnwritableNaN: boolean } {
+  return decode(input, options, depth, true, results);
+}
+
+function decode(
+  input: ArrayBufferView | ArrayBufferLike,
+  options: FromCBOROptions | undefined,
+  depth: number,
+  isEmbedded: boolean,
+  outerResults?: ExtensionResults
+): { item: CborItem; hasUnwritableNaN: boolean } {
   const maxDepth = maxDepthOf(options);
   const bytes = toInputBytes(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -913,7 +957,14 @@ export function decodeCBOR(
         ...builtinTagExts,
       ]
     : builtinTagExts;
-  const context: DecodeContext = { tagExts, hasCustomItems: false };
+  const results = outerResults ?? extensionResultsFor(options);
+  const context: DecodeContext = {
+    tagExts,
+    hasCustomItems: false,
+    hasUnwritableNaN: false,
+    results,
+    isChangeable: false,
+  };
   const { value, nextOffset } = decodeItem(
     view,
     offset,
@@ -923,6 +974,11 @@ export function decodeCBOR(
   );
   if (context.hasCustomItems && isTooDeep(value, maxDepth - depth))
     failTooDeep(options);
+  // An extension can also have dropped what was read
+  const hasUnwritableNaN =
+    isEmbedded && context.isChangeable && results
+      ? results.hasNaNPayload(value)
+      : context.hasUnwritableNaN;
   if (!options?.allowTrailing && nextOffset !== view.byteLength) {
     const w = strictViolation(
       `${view.byteLength - nextOffset} trailing byte(s) after end of CBOR item`,
@@ -945,5 +1001,6 @@ export function decodeCBOR(
       ({ nextOffset: pos } = decodeItem(view, pos, scanOpts, context, depth));
     }
   }
-  return value;
+  const item = outerResults ? value : (results?.finish(value) ?? value);
+  return { item, hasUnwritableNaN };
 }

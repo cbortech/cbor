@@ -441,8 +441,16 @@ describe('cri — encoding indicators and generic notation', () => {
   test.each([
     // The same bytes as without it
     ['i', (node: CborItem) => node],
-    // What was parsed is only known for the node itself
     [1, (node: CborItem) => new Proxy(node, {})],
+    // Not known to have been parsed
+    [
+      1,
+      (node: CborItem) =>
+        Object.assign(
+          Object.create(Object.getPrototypeOf(node) as object) as CborItem,
+          node
+        ),
+    ],
   ] as const)('width %s set on the array after parsing', (width, wrap) => {
     for (const cdn of ["CRI'/a'", "CRI<<'/a'>>"]) {
       const node = wrap(CBOR.fromCDN(cdn)) as CborTaggedCriExt;

@@ -1035,6 +1035,33 @@ describe('dt — CBOR → CDN → CBOR keeps value and type', () => {
     expect(cdn("dt'0000-01-01T00:00:00+01:00'")).toBe('-62167222800');
   });
 
+  test.each([
+    // [content of tag 1, CDN, CDN without `appPrefix`]
+    ['f97f82', "1(float'7f82')", '1(NaN)'],
+    ['f9fe00', "1(float'fe00')", '1(NaN)'],
+    ['fa7fc00001', "1(float'7fc00001'_2)", '1(NaN_2)'],
+    ['fbfff8000000000000', "1(float'fff8000000000000'_3)", '1(NaN_3)'],
+  ])('c1%s → %s, a NaN with a payload', (content, cdn, raw) => {
+    const extensions = [dt_as_Date];
+    const nodes = [
+      CBOR.fromCBOR(fromHex('c1' + content)),
+      CBOR.fromCDN(cdn),
+      CBOR.fromCDN(cdn, { extensions }),
+      CBOR.fromCDN(`1(float<<h'${content.slice(2)}'>>)`),
+    ];
+    for (const node of nodes) {
+      expect(toHex(node.toCBOR())).toBe('c1' + content);
+      expect(node.toCDN()).toBe(cdn);
+      expect(node.toCDN({ preserveAll: true })).toMatch(/^1\(float/);
+      expect(node.toCDN({ appPrefix: false })).toBe(raw);
+    }
+  });
+
+  test('the content stays a plain number if it could be a dt literal', () => {
+    for (const cdn of ['1(1.5_3)', '1(1_3)', '1(-1_3)'])
+      expect(CBOR.fromCDN(cdn).toCDN()).toBe(cdn);
+  });
+
   test('NaN payload survives decoding and re-encoding', () => {
     for (const hex of ['c1f97e01', 'c1fb7ff8000000000001'])
       expect(toHex(CBOR.fromCBOR(fromHex(hex)).toCBOR())).toBe(hex);
@@ -1202,5 +1229,53 @@ describe('dt — appPrefix: false with options from a class', () => {
       }
     }
     expect(CBOR.fromCDN('1(42)').toCDN(new Hexadecimal())).toBe('1(0x2a)');
+  });
+});
+
+describe('dt — a precision that the value does not fit in', () => {
+  const preserve = { preserveAll: true };
+  test.each([
+    [
+      '2020-01-01T00:00:00.5Z',
+      'single',
+      'fa4ebc17c2',
+      "dt'2020-01-01T00:00:00.000Z'",
+    ],
+    [
+      '1970-01-01T00:00:01.1Z',
+      'single',
+      'fa3f8ccccd',
+      "dt'1970-01-01T00:00:01.100000023841858Z'",
+    ],
+    [
+      '1970-01-01T00:00:01.1Z',
+      'half',
+      'f93c66',
+      "dt'1970-01-01T00:00:01.099609375Z'",
+    ],
+    ['2020-01-01T00:00:00.5Z', 'half', 'f97c00', 'Infinity'],
+  ] as const)('%s, %s', (time, precision, cbor, cdn) => {
+    for (const prefix of ['dt', 'DT'])
+      for (const options of [
+        undefined,
+        preserve,
+        { encodingIndicators: 'always' as const },
+        { appPrefix: false },
+      ]) {
+        const node = CBOR.fromCDN(`${prefix}'${time}'`);
+        const isTagged = node instanceof CborTag;
+        const epoch = (isTagged ? node.content : node) as CborFloat;
+        epoch.precision = precision;
+        const encoded = (isTagged ? 'c1' : '') + cbor;
+        const hex = (item: CborItem) =>
+          Array.from(item.toCBOR(), (b) =>
+            b.toString(16).padStart(2, '0')
+          ).join('');
+        expect(hex(node)).toBe(encoded);
+        const text = node.toCDN(options);
+        expect(hex(CBOR.fromCDN(text))).toBe(encoded);
+        if (!isTagged && options !== undefined && 'preserveAll' in options)
+          expect(text).toBe(cdn);
+      }
   });
 });

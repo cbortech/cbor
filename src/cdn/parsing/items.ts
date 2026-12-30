@@ -23,13 +23,27 @@ import {
   mayBeTooDeep,
   tooDeepMessage,
 } from '../../ast/nesting';
+import {
+  extensionResultsFor,
+  type ExtensionResults,
+} from '../../ast/float-literals';
 import { rememberEncodings } from '../../ast/source-check';
+import { nodeBehind } from '../../ast/without-float';
 import { isDecodeError } from '../../cbor/decoder';
 import type { EncodingWidth } from '../../cbor/encode';
 import { b32, h32 } from '../../extensions/b32';
-import { isDefaultExtension } from '../../extensions/builtins';
+import {
+  isDefaultExtension,
+  readsFloatLiterals,
+} from '../../extensions/builtins';
 import cbordata, { parseTagAt } from '../../extensions/cbordata';
-import type { DecodeWarning, FromCBOROptions, ParseWarning } from '../../types';
+import { float } from '../../extensions/float';
+import type {
+  CborExtension,
+  DecodeWarning,
+  FromCBOROptions,
+  ParseWarning,
+} from '../../types';
 import {
   float16BitsToFloat64,
   float64ToFloat16Bits,
@@ -43,7 +57,7 @@ import {
   appSeqSourceFeatures,
   collectContentEncodingEdits,
   relativeComments,
-  sourceSpans,
+  setSourceSpan,
 } from './notation';
 import { parseBigInt, parseFloatToken, parseIntegerRaw } from './numbers';
 import { errorAt, positioned } from './positions';
@@ -83,6 +97,9 @@ export class CDNParser {
   /** Nodes that keep source text of all that they contain. */
   private _nodesWithSource: CborItem[] = [];
 
+  /** For what custom extensions return, if `float'...'` can't be read. */
+  private _results: ExtensionResults | undefined;
+
   private readonly t: Tokenizer;
 
   constructor(private readonly state: ParserState) {
@@ -116,6 +133,7 @@ export class CDNParser {
     const notationDepth = this.state.notationDepth;
     const isInArguments = this.state.isInArguments;
     const node = this._parseValueNode();
+    this._results?.addRead(node);
     this.state.depth = depth;
     this.state.notationDepth = notationDepth;
     this.state.isInArguments = isInArguments;
@@ -140,6 +158,7 @@ export class CDNParser {
     this.state.deepest = 0;
     this.state.isInArguments = false;
     this._customItems = [];
+    this._results = extensionResultsFor(this.state.options);
     const node = this.parseValue();
     if (
       mayBeTooDeep(
@@ -150,7 +169,23 @@ export class CDNParser {
     )
       this._checkDepth(node);
     rememberEncodings(this._nodesWithSource);
-    return node;
+    return this._results?.finish(node) ?? node;
+  }
+
+  /** To be called for a node that has got `source`, from the input. */
+  private _keepsSource(node: CborItem, source: string): void {
+    node = nodeBehind(node);
+    this._nodesWithSource.push(node);
+    this._results?.keepSource(node, source);
+  }
+
+  /** To be called for the `result` that `ext` has returned. */
+  private _addResult(result: CborItem, ext: CborExtension): CborItem {
+    if (!isDefaultExtension(ext)) {
+      this._results?.add(result);
+      this._customItems.push(result);
+    }
+    return result;
   }
 
   /** Check the levels of the encoding that `enter()` doesn't know of. */
@@ -251,7 +286,6 @@ export class CDNParser {
               this.state.extOnError(tok),
               appStrEw !== undefined ? { encodingWidth: appStrEw } : undefined
             );
-            if (!isDefaultExtension(ext)) this._customItems.push(result);
             // Generic EI post-processing: apply encoding indicator when the
             // extension didn't handle it itself (e.g. dt'...'_2).
             if (appStrEw !== undefined)
@@ -262,15 +296,13 @@ export class CDNParser {
               // round-trip prefix`...` (and non-canonical prefix'...')
               // spellings without changing the node's class/identity.
               result.appSeqSource = tok.raw + appStrEiRaw;
-              sourceSpans.set(result, {
-                start: tok.offset,
-                end: tok.endOffset,
-              });
-              this._nodesWithSource.push(result);
-              return result;
+              setSourceSpan(result, tok.offset, tok.endOffset);
+              this._keepsSource(result, result.appSeqSource);
+              return this._addResult(result, ext);
             }
+            // Its source is one that the extension has chosen
             if (result instanceof CborAppSeqResult)
-              this._nodesWithSource.push(result);
+              this._nodesWithSource.push(nodeBehind(result));
             // Propagate ednSource so preserveByteString / appPrefix round-trips correctly.
             // instanceof narrows the type; getPrototypeOf excludes subclasses like CborIpExt.
             if (
@@ -294,12 +326,11 @@ export class CDNParser {
               });
             if (result instanceof CborFloat && result.ednSource === undefined) {
               result.ednSource = tok.raw + appStrEiRaw;
-              sourceSpans.set(result, {
-                start: tok.offset,
-                end: tok.endOffset,
-              });
+              setSourceSpan(result, tok.offset, tok.endOffset);
+              // What `float` returns always has the encoding of its literal
+              if (ext !== float) this._keepsSource(result, result.ednSource);
             }
-            return result;
+            return this._addResult(result, ext);
           } catch (e) {
             if (this.state.options.strict !== false) throw errorAt(e, tok);
             if (this.state.pendingWarnings.length === warnsBefore)
@@ -364,12 +395,12 @@ export class CDNParser {
         {
           const warnsBefore = this.state.pendingWarnings.length;
           try {
+            if (!isDefaultExtension(seqExt)) this._results?.expectChanges();
             const result = seqExt.parseAppSequence(
               tok.appPrefix!,
               items,
               this.state.extOnError(tok)
             );
-            if (!isDefaultExtension(seqExt)) this._customItems.push(result);
             if (seqEw !== undefined)
               this.state.applyEiToResult(result, seqEw, seqEiTok ?? tok);
             // Comments before the indicator are not part of the notation
@@ -381,8 +412,8 @@ export class CDNParser {
               // class/identity) rather than wrapping it; the node's own
               // _toCDN() decides whether to use it (see preserveAppPrefix).
               result.appSeqSource = rawSource;
-              sourceSpans.set(result, { start: tok.offset, end: bracketsEnd });
-              this._nodesWithSource.push(result);
+              setSourceSpan(result, tok.offset, bracketsEnd);
+              this._keepsSource(result, rawSource);
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
@@ -402,18 +433,19 @@ export class CDNParser {
             } else if (result instanceof CborFloat) {
               if (result.ednSource === undefined) {
                 result.ednSource = rawSource;
-                sourceSpans.set(result, {
-                  start: tok.offset,
-                  end: bracketsEnd,
-                });
+                setSourceSpan(result, tok.offset, bracketsEnd);
+                if (seqExt !== float) this._keepsSource(result, rawSource);
               }
             } else if (seqExt.preserveAppSeqSource) {
-              const wrapped = new CborAppSeqResult(result, rawSource);
-              sourceSpans.set(wrapped, { start: tok.offset, end: bracketsEnd });
-              this._nodesWithSource.push(wrapped);
+              const wrapped = new CborAppSeqResult(
+                this._addResult(result, seqExt),
+                rawSource
+              );
+              setSourceSpan(wrapped, tok.offset, bracketsEnd);
+              this._keepsSource(wrapped, rawSource);
               return wrapped;
             }
-            return result;
+            return this._addResult(result, seqExt);
           } catch (e) {
             if (this.state.options.strict !== false) throw errorAt(e, tok);
             if (this.state.pendingWarnings.length === warnsBefore)
@@ -541,11 +573,17 @@ export class CDNParser {
           const depth = this.state.isInArguments
             ? this.state.notationDepth
             : this.state.depth;
-          result = parseTagAt(ext, tagNum, content, options, depth);
-          const isCustom =
-            !isDefaultExtension(ext) ||
-            (ext === cbordata && content instanceof CborByteString);
-          if (result !== undefined && isCustom) this._customItems.push(result);
+          if (!isDefaultExtension(ext)) this._results?.expectChanges();
+          result = parseTagAt(
+            ext,
+            tagNum,
+            content,
+            options,
+            depth,
+            this._results
+          );
+          if (result && ext === cbordata && content instanceof CborByteString)
+            this._customItems.push(result);
         } catch (e) {
           reportViolations();
           // Invalid bytes in `24(h'...')`
@@ -580,11 +618,8 @@ export class CDNParser {
                 tok.offset,
                 this.t.lastEndOffset
               );
-              this._nodesWithSource.push(result);
-              sourceSpans.set(result, {
-                start: tok.offset,
-                end: this.t.lastEndOffset,
-              });
+              this._keepsSource(result, result.appSeqSource);
+              setSourceSpan(result, tok.offset, this.t.lastEndOffset);
               result.appSeqComments = relativeComments(
                 this.t.comments,
                 commentStartIndex,
@@ -617,7 +652,7 @@ export class CDNParser {
             result.warnings ??= [];
             result.warnings.push(...setupWarnings);
           }
-          return result;
+          return this._addResult(result, ext);
         }
       }
       const tagResult = new CborTag(tagNum, content, {
@@ -667,7 +702,10 @@ export class CDNParser {
     }
     // tok.raw keeps a leading '+' that tok.value drops (e.g. "+1.5" → value
     // "1.5", raw "+1.5"; likewise "+Infinity" → value "Infinity").
-    return new CborFloat(value, { precision, literalSource });
+    const node = new CborFloat(value, { precision, literalSource });
+    if (Number.isNaN(value) && !readsFloatLiterals(this.state.options))
+      node._avoidLiteral();
+    return node;
   }
 
   /**

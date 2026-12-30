@@ -19,7 +19,7 @@ import type { CborExtension } from './types';
 import type { CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
-import { CborFloat } from '../ast/CborFloat';
+import { CborFloat, precisionOf } from '../ast/CborFloat';
 import { CborTag } from '../ast/CborTag';
 import type { EncodingWidth } from '../cbor/encode';
 import { autoSelectFloatPrecision } from '../cbor/encode';
@@ -155,9 +155,15 @@ function epochFromNumber(item: CborItem): CborEpochDtExt | undefined {
     epoch = new CborEpochDtExtNint(item.value, item);
   // Stays a float, also if the value is a whole number: float64(1.0) must not
   // silently become uint(1)
-  else if (item instanceof CborFloat)
-    epoch = new CborEpochDtExtFloat(item.value, item);
-  else return undefined;
+  else if (item instanceof CborFloat) {
+    // Of `float'...'`, only the encoding has the payload of a NaN
+    const nanBits = item._nanBits();
+    epoch = new CborEpochDtExtFloat(
+      item.value,
+      nanBits ? { precision: precisionOf(nanBits), rawBits: nanBits } : item
+    );
+    if (item._avoidsLiteral) epoch._avoidLiteral();
+  } else return undefined;
   epoch.start = item.start;
   epoch.end = item.end;
   return epoch;
@@ -216,7 +222,10 @@ export const TAG_EPOCH = 1n;
 
 /** `dt'…'` or `DT'…'`, or `undefined` when no date-time stands for `epoch`. */
 function dtLiteral(prefix: string, epoch: CborEpochDtExt): string | undefined {
-  const text = epochToRfc3339(Number(epoch.value), epoch instanceof CborFloat);
+  const text =
+    epoch instanceof CborFloat
+      ? epochToRfc3339(epoch._encodedValue, true)
+      : epochToRfc3339(Number(epoch.value), false);
   return text === undefined ? undefined : `${prefix}'${text}'`;
 }
 
@@ -289,7 +298,7 @@ export class CborEpochDtExtFloat extends CborFloat {
           floatSuffix(
             this.value,
             this.precision,
-            autoSelectFloatPrecision(this.value),
+            autoSelectFloatPrecision(this._encodedValue),
             options?.encodingIndicators ?? 'auto'
           ),
         () => dtLiteral(PREFIX_DT, this)
@@ -323,6 +332,7 @@ export class CborTaggedEpochDtExt extends CborTag {
   ): string {
     // Said already, so without a copy of the options
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
+    const epoch = this.content as CborEpochDtExt;
     return (
       renderAppLiteral(
         this,
@@ -334,8 +344,15 @@ export class CborTaggedEpochDtExt extends CborTag {
           ),
         () => this._literal()
       ) ??
-      // Without `appPrefix: false` the content would switch to dt'…'
-      super._toCDN({ ...options, appPrefix: false }, depth, path)
+      // Without `appPrefix: false` the content would switch to dt'…'. A float
+      // that can't is left alone: it may be a NaN that needs float'…'.
+      super._toCDN(
+        epoch instanceof CborFloat && dtLiteral(PREFIX_DT, epoch) === undefined
+          ? options
+          : { ...options, appPrefix: false },
+        depth,
+        path
+      )
     );
   }
 

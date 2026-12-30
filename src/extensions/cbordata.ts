@@ -7,7 +7,8 @@
  *
  * If the byte string is not valid CBOR (or has trailing bytes), that is an
  * error, or with `strict: false` a warning. The content is then kept as a byte
- * string if some of the bytes would be lost otherwise.
+ * string if some of the bytes would be lost otherwise. So it is if CDN can't
+ * express a NaN in it, for lack of the `float` extension.
  */
 
 import type { CborExtension } from './types';
@@ -16,8 +17,9 @@ import type { DecodeWarning, FromCBOROptions } from '../types';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborTag } from '../ast/CborTag';
+import type { ExtensionResults } from '../ast/float-literals';
 import {
-  decodeCBOR,
+  decodeEmbedded,
   enterContainer,
   isDecodeError,
   isTooDeepError,
@@ -46,17 +48,19 @@ const cbordata: CborExtension = {
 
 /**
  * Call the `parseTag()` of an extension. `depth` is the number of containers
- * that `value` is in, including the tag. Only embedded CBOR needs to know.
+ * that `value` is in, including the tag, and `results` are those around it.
+ * Only embedded CBOR needs to know.
  */
 export function parseTagAt(
   ext: CborExtension,
   tag: bigint,
   value: CborItem,
   options: FromCBOROptions | undefined,
-  depth: number
+  depth: number,
+  results?: ExtensionResults
 ): CborItem | undefined {
   return ext === cbordata
-    ? parseTag(tag, value, options, depth)
+    ? parseTag(tag, value, options, depth, results)
     : ext.parseTag!(tag, value, options);
 }
 
@@ -64,7 +68,8 @@ function parseTag(
   tag: bigint,
   value: CborItem,
   options: FromCBOROptions | undefined,
-  depth: number
+  depth: number,
+  results?: ExtensionResults
 ): CborItem | undefined {
   if (tag !== TAG_CBOR_DATA) return undefined;
   if (!(value instanceof CborByteString)) return undefined;
@@ -97,18 +102,20 @@ function parseTag(
     onWarning,
   };
   try {
-    const decoded = decodeCBOR(
+    const { item, hasUnwritableNaN } = decodeEmbedded(
       value.value,
       innerOptions,
-      enterContainer(depth, options)
+      enterContainer(depth, options),
+      results
     );
-    if (reasons.length === 0)
-      return new CborTag(
-        TAG_CBOR_DATA,
-        new CborEmbeddedCBOR([decoded], {
-          encodingWidth: value.encodingWidth,
-        })
-      );
+    if (reasons.length === 0 && hasUnwritableNaN)
+      return new CborTag(TAG_CBOR_DATA, value);
+    if (reasons.length === 0) {
+      const { encodingWidth } = value;
+      const content = new CborEmbeddedCBOR([item], { encodingWidth });
+      results?.addRead(content);
+      return new CborTag(TAG_CBOR_DATA, content);
+    }
   } catch (e) {
     // In strict mode, propagate inner violations to the outer decode. What
     // another extension or `onWarning` throws is not a violation, and what is

@@ -19,7 +19,7 @@ import { CborAppSeqResult } from './CborAppSeqResult';
 import { CborIndefiniteByteString } from './CborIndefiniteByteString';
 import { CborIndefiniteTextString } from './CborIndefiniteTextString';
 import type { CborItem } from './CborItem';
-import { copyBytes, matchesAt, type BytesCopy } from './source-check';
+import { copyBytes, matchesAt, type BytesCopy, ownValue } from './source-check';
 import { bytesToHex } from '../utils/hex';
 import {
   hasPreservedComments,
@@ -983,7 +983,8 @@ export class CborEllipsis extends CborTag {
       this._showsCommentsInLiterals(options)
     )
       return undefined;
-    const original = this._original;
+    // Not `this._original`, for which a `Proxy` may not return another object
+    const original = ownValue(this, '_original') as CborEllipsis['_original'];
 
     type Segment =
       | {
