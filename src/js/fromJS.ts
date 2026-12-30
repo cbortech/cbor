@@ -4,6 +4,7 @@ import type { CborItem } from '../ast/CborItem';
 import type { CborExtension } from '../extensions/types';
 import {
   isDefaultExtension,
+  readsFloatLiterals,
   resolveBuiltinExtensions,
 } from '../extensions/builtins';
 import { CborUint } from '../ast/CborUint';
@@ -16,6 +17,10 @@ import { CborMap } from '../ast/CborMap';
 import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { CborTag } from '../ast/CborTag';
+import {
+  extensionResultsFor,
+  type ExtensionResults,
+} from '../ast/float-literals';
 import {
   isTooDeep,
   maxDepthOf,
@@ -69,6 +74,8 @@ interface ResolvedExtensions {
   fromJS: readonly CborExtension[];
   /** Extensions with a parseTag hook (user extensions first). */
   parseTag: readonly CborExtension[];
+  /** For what custom ones return, if `float'...'` can't be read. */
+  results?: ExtensionResults;
 }
 
 /** What is the same for all the values within the one that is converted. */
@@ -131,8 +138,10 @@ function resolveExtensions(
 ): ResolvedExtensions {
   const user = options?.extensions;
   const builtin = getBuiltinResolvedExts(options?.builtinExtensions);
-  if (!user?.length) return builtin;
+  const results = extensionResultsFor(options);
+  if (!user?.length) return results ? { ...builtin, results } : builtin;
   return {
+    results,
     fromJS: [
       ...user.filter((ext) => ext.fromJS !== undefined),
       ...builtin.fromJS,
@@ -174,13 +183,22 @@ function resolveExtensions(
  * `options.cddlValidationOptions.rule` when set — the same rule
  * `assertCddl()`'s own subsequent validation will actually check the
  * result against (see `cddl/eRefScope.ts`'s own module doc).
+ *
+ * `complete` can still replace nodes, for the tags that `schema` implies (see
+ * `FromJSOptions.implicitTags`). `makeTag` wraps `inner` in a tag exactly as
+ * converting a JS value carrying that tag would (`parseTag()` hooks first, so
+ * e.g. tag 1 becomes the `dt` extension's `DT'…'` node).
  */
 export function fromJS(
   value: unknown,
   options?: FromJSOptions,
-  schema?: CddlSchema
+  schema?: CddlSchema,
+  complete?: (
+    item: CborItem,
+    makeTag: (tag: bigint, inner: CborItem) => CborItem
+  ) => CborItem
 ): CborItem {
-  const maxDepth = maxDepthOf(options);
+  let isOmitted = false;
   if (options?.replacer) {
     const { replacer, ...rest } = options;
     const replaced = _applyReplacer(
@@ -191,12 +209,10 @@ export function fromJS(
       rest.builtinExtensions,
       rest.maxDepth
     );
-    if (replaced === CBOR_OMIT) return CborSimple.UNDEFINED;
-    return fromJS(
-      replaced,
-      Object.keys(rest).length > 0 ? (rest as FromJSOptions) : undefined,
-      schema
-    );
+    value = replaced;
+    isOmitted = replaced === CBOR_OMIT;
+    options =
+      Object.keys(rest).length > 0 ? (rest as FromJSOptions) : undefined;
   }
   const eRefScope: ActiveERefScope | undefined =
     options?.eRefKeys !== false && schema
@@ -207,27 +223,32 @@ export function fromJS(
     deepest: 0,
     hasCustomItems: false,
   };
-  const item = _fromJS(value, options, true, conversion, eRefScope, 0);
+  let item = isOmitted
+    ? CborSimple.UNDEFINED
+    : _fromJS(value, options, true, conversion, eRefScope, 0);
   if (
     mayBeTooDeep(conversion.deepest, conversion.hasCustomItems, options) &&
-    isTooDeep(item, maxDepth)
+    isTooDeep(item, maxDepthOf(options))
   )
     failTooDeep(options);
-  return item;
+  const { results } = conversion;
+  if (complete)
+    item = complete(item, (tag, inner) => {
+      const tagged = _tagged(tag, inner, options, conversion, 1);
+      results?.addRead(tagged);
+      return tagged;
+    });
+  return results?.finish(item) ?? item;
 }
 
-/**
- * Wrap `inner` in tag `tag` exactly as converting a JS value carrying that
- * tag would (`parseTag()` hooks first, so e.g. tag 1 becomes the `dt`
- * extension's `DT'…'` node) — used for tags a CDDL schema implies (see
- * `FromJSOptions.implicitTags`).
- */
-export function tagFromJS(
-  tag: bigint,
-  inner: CborItem,
-  options?: FromJSOptions
+/** To be called for the `result` that `ext` has returned. */
+function addResult(
+  result: CborItem,
+  ext: CborExtension,
+  { results }: ResolvedExtensions
 ): CborItem {
-  return _tagged(tag, inner, options, resolveExtensions(options), 1);
+  if (results && !isDefaultExtension(ext)) results.add(result);
+  return result;
 }
 
 function _tagged(
@@ -246,12 +267,13 @@ function _tagged(
   for (const ext of exts.parseTag) {
     let result: CborItem | undefined;
     try {
-      result = parseTagAt(ext, tag, inner, decodeOptions, depth);
+      if (!isDefaultExtension(ext)) exts.results?.expectChanges();
+      result = parseTagAt(ext, tag, inner, decodeOptions, depth, exts.results);
     } catch (e) {
       if (ext === cbordata && isTooDeepError(e)) failTooDeep(options);
       throw e;
     }
-    if (result !== undefined) return result;
+    if (result !== undefined) return addResult(result, ext, exts);
   }
   return new CborTag(tag, inner);
 }
@@ -308,6 +330,19 @@ function _fromJS(
   eRefScope: ActiveERefScope | undefined,
   depth: number
 ): CborItem {
+  const node = _convert(value, options, checkTag, exts, eRefScope, depth);
+  exts.results?.addRead(node);
+  return node;
+}
+
+function _convert(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  checkTag: boolean,
+  exts: Conversion,
+  eRefScope: ActiveERefScope | undefined,
+  depth: number
+): CborItem {
   if (depth > exts.deepest) exts.deepest = depth;
 
   // ── Extension fromJS hooks ───────────────────────────────────────────────────
@@ -315,7 +350,7 @@ function _fromJS(
     const result = ext.fromJS!(value, options ?? {});
     if (result === undefined) continue;
     exts.hasCustomItems ||= !isDefaultExtension(ext);
-    return result;
+    return addResult(result, ext, exts);
   }
 
   // ── CBOR tag annotation (Symbol key) ────────────────────────────────────────
@@ -368,7 +403,10 @@ function _fromJS(
       if (value >= 0) return new CborUint(BigInt(value));
       return new CborNint(BigInt(value));
     }
-    return new CborFloat(value);
+    const node = new CborFloat(value);
+    if (Number.isNaN(value) && !readsFloatLiterals(options))
+      node._avoidLiteral();
+    return node;
   }
 
   if (typeof value === 'string') return new CborTextString(value);

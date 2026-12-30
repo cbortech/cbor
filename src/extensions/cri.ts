@@ -765,9 +765,9 @@ export class CborTaggedCriExt extends CborTag {
       }
     );
     if (text !== undefined) {
-      // The preserved CRI'...' has no place for a width that was set later, if
-      // that went unnoticed: `isAsParsed()` doesn't tell `i` from none, and
-      // knows nothing about e.g. a `Proxy` of the node.
+      // The preserved CRI'...' has no place for a width that was set later.
+      // `isAsParsed()` can't tell for a node that wasn't parsed itself, such
+      // as a copy made with `Object.assign()`.
       if (this.ednSource === undefined && inner.encodingWidth !== undefined)
         return super._toCDN(options, depth, path);
       return text;

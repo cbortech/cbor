@@ -1,7 +1,7 @@
 import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
 import { CborItem, needsCdnItemDispatch } from './CborItem';
 import type { AnnotatedLine } from './CborItem';
-import { MT_ARRAY, MT_BYTES } from '../cbor/constants';
+import { MT_BYTES } from '../cbor/constants';
 import {
   writeHead,
   writeHeadTo,
@@ -48,12 +48,11 @@ export class CborEmbeddedCBOR extends CborItem {
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
-    if (writer.spans) {
-      // A byte that no CBOR item starts with, the width, and the items
-      writer.writeByte(0x1c);
-      writeHeadTo(writer, MT_BYTES, 0, this.encodingWidth);
-      writeHeadTo(writer, MT_ARRAY, this.items.length);
-      for (const item of this.items) item._encode(writer, options);
+    if (writer.comparison) {
+      const writeItems = () => {
+        for (const item of this.items) item._encode(writer, options);
+      };
+      writer.comparison.writeEmbedded(writer, writeItems, this.encodingWidth);
       return;
     }
     // The head needs the content's byte length, so the items are encoded

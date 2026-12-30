@@ -5,6 +5,7 @@ import {
 } from '../utils/float16';
 import type { FloatPrecision } from '../ast/CborFloat';
 import { AI_1BYTE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from './constants';
+import type { Comparison } from './comparison';
 
 // ─── Encoding width ───────────────────────────────────────────────────────────
 
@@ -51,27 +52,21 @@ function headSizeForWidth(ew: EncodingWidth): number {
  *
  * @internal
  */
-/** Where in a writer's output a node was written. */
-export interface ByteSpan {
-  start: number;
-  end: number;
-}
-
 export class CborWriter {
   private buf: Uint8Array;
   private len = 0;
 
-  /**
-   * When set, the output is only for comparing nodes, not CBOR to be used:
-   * `CborItem._encode()` fills in the span of each key in here, and nodes
-   * that would need a writer of their own (`<<...>>`) write something
-   * equivalent in place, so that this works for the nodes inside them too.
-   */
-  spans?: Map<object, ByteSpan | undefined>;
+  /** Set when the output is only for comparing nodes. */
+  comparison?: Comparison;
 
   /** The number of bytes written so far. */
   get length(): number {
     return this.len;
+  }
+
+  /** What was written so far, not a copy. */
+  get written(): { bytes: Uint8Array; length: number } {
+    return { bytes: this.buf, length: this.len };
   }
 
   constructor(initialCapacity = 256) {
@@ -162,8 +157,9 @@ export class CborWriter {
     value: string,
     encodingWidth?: EncodingWidth
   ): void {
-    if (!hasEncodeInto) {
-      // Environments without encodeInto: one temporary array, as before.
+    if (!hasEncodeInto || this.comparison) {
+      // Environments without encodeInto: one temporary array, as before. Also
+      // when comparing, as the head may not have the width that was given.
       const encoded = textEncoder.encode(value);
       writeHeadTo(this, mt, encoded.length, encodingWidth);
       this.writeBytes(encoded);
@@ -196,10 +192,25 @@ export class CborWriter {
     this.len += written;
   }
 
-  /** Copy of the bytes written so far. */
+  /** Copy of the bytes written so far. Not to be called twice to compare. */
   finish(): Uint8Array {
+    if (this.comparison?.hasHeads)
+      return this.comparison.finish(this.buf.subarray(0, this.len));
     return this.buf.slice(0, this.len);
   }
+}
+
+/**
+ * `writer.finish()`, but if possible without a copy, which would take most of
+ * the time to compare a small node: only the first `length` bytes count.
+ */
+export function finishToCompare(writer: CborWriter): {
+  bytes: Uint8Array;
+  length: number;
+} {
+  if (!writer.comparison?.hasHeads) return writer.written;
+  const bytes = writer.finish();
+  return { bytes, length: bytes.length };
 }
 
 // ─── Header encoding ──────────────────────────────────────────────────────────
@@ -255,17 +266,24 @@ export function writeHeadTo(
 
   const v = typeof value === 'number' ? BigInt(value) : value;
   if (encodingWidth !== undefined) {
+    w.comparison?.addWidth(w.length, encodingWidth);
     // Immediate encoding: value must fit in the lower 5 bits of the initial byte
     if (encodingWidth === 'i') {
       if (v > 23n)
-        throw new RangeError(
+        return writeMisfit(
+          w,
+          mt,
+          v,
           `value ${v} does not fit in immediate encoding _i (max 23)`
         );
       w.writeByte((mt << 5) | Number(v));
       return;
     }
     if (v > MAX_FOR_WIDTH[encodingWidth]) {
-      throw new RangeError(
+      return writeMisfit(
+        w,
+        mt,
+        v,
         `value ${v} does not fit in encodingWidth _${encodingWidth} (max ${MAX_FOR_WIDTH[encodingWidth]})`
       );
     }
@@ -292,6 +310,19 @@ export function writeHeadTo(
     w.writeByte((mt << 5) | AI_8BYTE);
     w.writeBigUint64(v);
   }
+}
+
+/** For a width that is too small: throws, or picks another one to compare. */
+function writeMisfit(
+  w: CborWriter,
+  mt: number,
+  value: bigint,
+  message: string
+): void {
+  const error = new RangeError(message);
+  if (!w.comparison) throw error;
+  w.comparison.failure ??= { error };
+  writeHeadTo(w, mt, value);
 }
 
 /**

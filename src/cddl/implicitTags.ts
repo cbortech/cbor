@@ -32,6 +32,7 @@ import { CborItem } from '../ast/CborItem';
 import { CborArray } from '../ast/CborArray';
 import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
+import { nodeBehind } from '../ast/without-float';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 
 /** Upper bound on `markImplicitTags()`'s candidate-narrowing rounds. */
@@ -187,7 +188,10 @@ function inferredTagsByItem(
  * already, and other subclasses convert to something of their own.
  */
 function isCandidate(item: CborItem): item is CborTag {
-  return item instanceof CborTag && item._toJS === CborTag.prototype._toJS;
+  return (
+    item instanceof CborTag &&
+    nodeBehind(item)._toJS === CborTag.prototype._toJS
+  );
 }
 
 function unwrapAppSeq(item: CborItem): CborItem {

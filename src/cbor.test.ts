@@ -2934,6 +2934,27 @@ describe('CBOR.fromCBOR → toCBOR byte-exact round-trip (RFC 8949 Appendix A)',
     expect(CBOR.fromCBOR(hex('f97ef0')).toHexDump()).toContain('F9 7E F0');
   });
 
+  test.each([
+    ['f97e00', 'NaN'],
+    ['fa7fc00000', 'NaN_2'],
+    ['fb7ff8000000000000', 'NaN_3'],
+    ['f97f82', "float'7f82'"],
+    ['f9fe00', "float'fe00'"],
+    ['fa7fc00001', "float'7fc00001'_2"],
+    ['fa7f800001', "float'7f800001'_2"],
+    ['fb7ff8000000000001', "float'7ff8000000000001'_3"],
+    ['fbfff8000000000000', "float'fff8000000000000'_3"],
+    ['d81843f97f82', "24(<<float'7f82'>>)"],
+  ])('0x%s is kept in CDN', (h, cdn) => {
+    const node = CBOR.fromCBOR(hex(h));
+    expect(node.toCDN()).toBe(cdn);
+    expect(toHex(CBOR.fromCDN(cdn).toCBOR())).toBe(h);
+    // Not when something else is asked for
+    const decimal = cdn.replace(/float'(....).*'/, 'NaN');
+    expect(node.toCDN({ appPrefix: false })).toBe(decimal);
+    expect(node.toCDN({ floatFormat: 'decimal' })).toBe(decimal);
+  });
+
   test('canonical NaN still encodes canonically from CDN', () => {
     expect(toHex(CBOR.fromCDN('NaN').toCBOR())).toBe('f97e00');
   });

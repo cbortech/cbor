@@ -20,6 +20,7 @@ import { CborNint } from '../../ast/CborNint';
 import { CborTag } from '../../ast/CborTag';
 import { CborTextString } from '../../ast/CborTextString';
 import { CborUint } from '../../ast/CborUint';
+import { nodeBehind } from '../../ast/without-float';
 import { autoSelectFloatPrecision } from '../../cbor/encode';
 import type { CborComment } from '../../types';
 import { textEncoder } from '../../utils/utf8';
@@ -32,10 +33,24 @@ import { Tokenizer, type EdnComment } from '../tokenizer';
  * part of the text than the node: `same<<float'3e00', 1.5>>` results in the
  * item with the source `float'3e00'`.
  */
-export const sourceSpans = new WeakMap<
-  CborItem,
-  { start: number; end: number }
->();
+const sourceSpans = new WeakMap<CborItem, SourceSpan>();
+
+interface SourceSpan {
+  start: number;
+  end: number;
+}
+
+export function setSourceSpan(
+  node: CborItem,
+  start: number,
+  end: number
+): void {
+  sourceSpans.set(nodeBehind(node), { start, end });
+}
+
+export function sourceSpanOf(node: CborItem): SourceSpan | undefined {
+  return sourceSpans.get(nodeBehind(node));
+}
 
 /**
  * `item`'s own literal-preservation features, combined with those of
@@ -205,7 +220,7 @@ export function collectContentEncodingEdits(
   const edits = collectOwnEncodingEdits(source, sourceStart, node);
   // `ip<<'192.0.2.1'_1>>`: as in `adjustAppSeqIndicator`, the indicator of the
   // item in there can be removed, but is not known to be added
-  const span = sourceSpans.get(node);
+  const span = sourceSpanOf(node);
   if (edits && span && node.appSeqInnerEnd !== undefined) {
     const end = span.start + node.appSeqInnerEnd;
     const indicator = source.slice(end - 2, end);

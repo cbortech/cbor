@@ -16,6 +16,7 @@ import {
 } from './CborItem';
 import type { AnnotatedLine } from './CborItem';
 import { CborTextString } from './CborTextString';
+import { onlyFloatOption } from './without-float';
 import { MT_MAP, AI_INDEFINITE, BREAK_CODE } from '../cbor/constants';
 import {
   writeHead,
@@ -112,7 +113,10 @@ export class CborMap extends CborItem {
           // Independent of `options`/depth — a stable label identifying
           // this entry's key for path purposes, same derivation `toJS()`'s
           // own object-mode key naming uses, not the entry's real render.
-          const key = k instanceof CborTextString ? k.value : k.toCDN();
+          const key =
+            k instanceof CborTextString
+              ? k.value
+              : k.toCDN(onlyFloatOption(options));
           r = [
             key,
             k._resolveCdnOptions(options, basePath, {
@@ -341,7 +345,7 @@ export class CborMap extends CborItem {
         const key =
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN());
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options)));
         const raw = convertValue(k, v, key, i, optNoReviver, !!reviver);
         setOwn(holder, key, raw);
       }
@@ -355,7 +359,7 @@ export class CborMap extends CborItem {
         lastIdx.set(
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN()),
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options))),
           i
         );
       }
@@ -364,7 +368,7 @@ export class CborMap extends CborItem {
         const key =
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN());
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options)));
         if (lastIdx.get(key) !== i) continue;
         const val = convertValue(k, v, key, i, options, false);
         const rv = reviver.call(holder, key, val);

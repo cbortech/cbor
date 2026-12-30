@@ -1079,10 +1079,10 @@ describe('CborFloat.toCDN()', () => {
   test('1.0 precision=double → _3 suffix', () => {
     expect(toCDN(new CborFloat(1.0, { precision: 'double' }))).toBe('1.0_3');
   });
-  test('100000.0 precision=half → _1 suffix (mismatches auto=single)', () => {
-    expect(toCDN(new CborFloat(100000.0, { precision: 'half' }))).toBe(
-      '100000.0_1'
-    );
+  test('100000.0 precision=half → Infinity, as it is encoded', () => {
+    const node = new CborFloat(100000.0, { precision: 'half' });
+    expect(toCDN(node)).toBe('Infinity');
+    expect(parseCDN('Infinity').toCBOR()).toEqual(node.toCBOR());
   });
   test('1.1 precision=double → no suffix (matches auto)', () => {
     expect(toCDN(new CborFloat(1.1, { precision: 'double' }))).toBe('1.1');

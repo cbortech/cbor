@@ -1416,6 +1416,11 @@ export interface ToCDNOptions {
    * to `'app-extension'`, keeps that round-trip. Explicitly requesting
    * `'decimal'` or `'hex'` opts out of it and reformats the value like any
    * other float, since that's the point of asking for a different format.
+   *
+   * Leaving it unset also writes a NaN whose payload or sign `NaN` can't
+   * express as `float'...'` (e.g. `float'7f82'`), unless `appPrefix` is
+   * `false`, or the options that the value was read with leave out the `float`
+   * extension. An explicit `'decimal'` or `'hex'` writes `NaN` for it.
    * @default 'decimal'
    */
   floatFormat?: 'decimal' | 'hex' | 'app-extension';

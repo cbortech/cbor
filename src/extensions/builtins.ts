@@ -41,6 +41,27 @@ export function isDefaultExtension(ext: CborExtension): boolean {
 }
 
 /**
+ * Whether `float'...'` is read as the bits of a float with these options. What
+ * another extension for that prefix makes of it is unknown.
+ */
+export function readsFloatLiterals(
+  options:
+    | {
+        extensions?: readonly CborExtension[];
+        builtinExtensions?: CborExtension[] | false;
+      }
+    | undefined
+): boolean {
+  // As in the parser, the last one for a prefix counts
+  for (const exts of [options?.extensions, options?.builtinExtensions])
+    for (let i = exts ? exts.length - 1 : -1; i >= 0; i--) {
+      const ext = (exts as readonly CborExtension[])[i]!;
+      if (ext.appStringPrefixes?.includes('float')) return ext === float;
+    }
+  return options?.builtinExtensions === undefined;
+}
+
+/**
  * Resolve the `builtinExtensions` option to the full list of built-in
  * extensions that should be active: the core extensions plus either the
  * default `BUILTIN_EXTENSIONS` set (`undefined`), a caller-supplied

@@ -6,20 +6,41 @@
  * has to fall back to one generated from the current contents.
  */
 
-import { CborWriter, type ByteSpan } from '../cbor/encode';
+import { Comparison, type ByteSpan } from '../cbor/comparison';
+import { CborWriter, finishToCompare } from '../cbor/encode';
 import type { CborItem } from './CborItem';
 
-/** What a node contained when it was parsed. */
-interface ParsedEncoding extends ByteSpan {
+/** The encoding of a node, as part of that of a whole item. */
+interface Encoding extends ByteSpan {
   /** Shared by all the nodes of one parsed item. */
   bytes: Uint8Array;
+  /** Shared too: `Comparison.marks`. */
+  marks: readonly number[];
 }
 
 /**
- * Not a property of the nodes: `bytes` has the contents of other nodes too,
- * which e.g. `JSON.stringify()` would then show for each of them.
+ * The key of the encoding that a node was parsed with, or of what
+ * `CborItem._encode()` writes instead to compare. `rememberEncodings()` hides
+ * it from e.g. `Object.keys()`.
+ *
+ * It is a property of the node, not in a `WeakMap`, so that it is also found
+ * through a `Proxy`. And it is read with `ownValue()`, as a `Proxy` may wrap
+ * what `node[key]` returns, or throw for that if the node was frozen.
  */
-const parsedEncodings = new WeakMap<CborItem, ParsedEncoding>();
+const PARSED_ENCODING = Symbol('parsedEncoding');
+
+/** What a node had that couldn't be encoded, not even to compare. */
+const NOT_ENCODED = 'not encoded';
+
+type ParsedEncoding = Encoding | typeof NOT_ENCODED;
+
+/** The same, for nodes of extensions that take no new properties. */
+const withoutProperty = new WeakMap<CborItem, ParsedEncoding>();
+
+/** The value of a property that an object has itself, whatever a `get` does. */
+export function ownValue(object: object, key: PropertyKey): unknown {
+  return Reflect.getOwnPropertyDescriptor(object, key)?.value;
+}
 
 /** A copy of the contents of a byte string. */
 export type BytesCopy = string | Uint8Array;
@@ -64,59 +85,121 @@ export function rememberEncodings(nodes: readonly CborItem[]): void {
   const writer = new CborWriter();
   const spans = new Map<object, ByteSpan | undefined>();
   for (const node of nodes) spans.set(node, undefined);
-  writer.spans = spans;
+  const { marks } = (writer.comparison = new Comparison(spans));
   for (let i = nodes.length - 1; i >= 0; i--) {
     if (spans.get(nodes[i]!) !== undefined) continue;
     try {
       nodes[i]!._encode(writer);
     } catch {
-      // Can't be encoded, so there is nothing to compare with later
+      // Not even to compare, which is remembered as well
     }
   }
   const bytes = writer.finish();
   for (const node of nodes) {
     const span = spans.get(node);
-    if (span) parsedEncodings.set(node, { bytes, ...span });
+    remember(node, span ? { bytes, marks, ...span } : NOT_ENCODED);
   }
+}
+
+function remember(node: CborItem, encoding: ParsedEncoding): void {
+  const isDefined = Reflect.defineProperty(node, PARSED_ENCODING, {
+    value: encoding,
+    writable: true, // the same node can be parsed again
+  });
+  if (!isDefined) withoutProperty.set(node, encoding);
 }
 
 /**
  * Whether `node` still has the encoding it was parsed with. The width of its
  * own head can be left out of that: some callers write it separately.
+ *
+ * Also `true` for one that wasn't parsed, such as a `CborAppSeqResult` that an
+ * extension made with a source of its own.
  */
 export function isAsParsed(node: CborItem, ignoreWidth = false): boolean {
-  const parsed = parsedEncodings.get(node);
-  if (parsed === undefined) return true;
-  const then = parsed.bytes.subarray(parsed.start, parsed.end);
-  let now: Uint8Array;
+  const then =
+    (ownValue(node, PARSED_ENCODING) as ParsedEncoding | undefined) ??
+    withoutProperty.get(node);
+  if (then === undefined) return true;
+  if (then === NOT_ENCODED) return encodingOf(node) === undefined;
+  const now = encodingOf(node, then.end - then.start + 9);
+  return now !== undefined && isSameEncoding(now, then, ignoreWidth);
+}
+
+function encodingOf(node: CborItem, size?: number): Encoding | undefined {
+  const writer = new CborWriter(size);
+  const { marks } = (writer.comparison = new Comparison());
   try {
-    const writer = new CborWriter(then.length + 9);
-    writer.spans = new Map();
     node._encode(writer);
-    now = writer.finish();
   } catch {
-    return false;
+    return undefined;
   }
-  if (now.length === then.length && matchesAt(now, then, 0)) return true;
-  if (!ignoreWidth) return false;
-  const a = readHead(now);
-  const b = readHead(then);
-  return (
-    a.meaning === b.meaning &&
-    now.length - a.length === then.length - b.length &&
-    matchesAt(now.subarray(a.length), then, b.length)
-  );
+  const { bytes, length } = finishToCompare(writer);
+  return { bytes, marks, start: 0, end: length };
+}
+
+function isSameEncoding(
+  now: Encoding,
+  then: Encoding,
+  ignoreWidth: boolean
+): boolean {
+  let [nowHead, thenHead] = [0, 0];
+  if (ignoreWidth) {
+    const a = readHead(now.bytes, now.start);
+    const b = readHead(then.bytes, then.start);
+    if (a.meaning !== b.meaning) return false;
+    [nowHead, thenHead] = [a.length, b.length];
+  }
+  const nowStart = now.start + nowHead;
+  const thenStart = then.start + thenHead;
+  const length = now.end - nowStart;
+  if (length !== then.end - thenStart) return false;
+  // Not with `subarray()`, which takes longer than comparing a few bytes
+  for (let i = 0; i < length; i++)
+    if (now.bytes[nowStart + i] !== then.bytes[thenStart + i]) return false;
+  return hasSameMarks(now, nowHead, then, thenHead);
+}
+
+/** Compares the marks after the first `nowHead` and `thenHead` bytes. */
+function hasSameMarks(
+  now: Encoding,
+  nowHead: number,
+  then: Encoding,
+  thenHead: number
+): boolean {
+  const [a, b] = [now.marks, then.marks];
+  let i = firstFrom(a, now.start + nowHead);
+  let j = firstFrom(b, then.start + thenHead);
+  // The offsets are compared from the end, as the heads can differ in length
+  for (; i < a.length && a[i]! < now.end; i++, j++)
+    if (j >= b.length || now.end - a[i]! !== then.end - b[j]!) return false;
+  return j >= b.length || b[j]! >= then.end;
+}
+
+/** The index of the first of the ascending `offsets` that is at least `min`. */
+function firstFrom(offsets: readonly number[], min: number): number {
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (offsets[middle]! < min) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 /** What a head means whatever its width, and how many bytes it takes. */
-function readHead(bytes: Uint8Array): { meaning: string; length: number } {
-  const major = bytes[0]! >> 5;
-  const info = bytes[0]! & 0x1f;
+function readHead(
+  bytes: Uint8Array,
+  start: number
+): { meaning: string; length: number } {
+  const major = bytes[start]! >> 5;
+  const info = bytes[start]! & 0x1f;
   // The width of a float is part of its value; 31 is an indefinite length
   if (major === 7 || info > 27) return { meaning: '', length: 0 };
   const length = info < 24 ? 1 : 1 + (1 << (info - 24));
   let argument = info < 24 ? BigInt(info) : 0n;
   for (let i = 1; i < length; i++)
-    argument = (argument << 8n) | BigInt(bytes[i]!);
+    argument = (argument << 8n) | BigInt(bytes[start + i]!);
   return { meaning: `${major}:${argument}`, length };
 }

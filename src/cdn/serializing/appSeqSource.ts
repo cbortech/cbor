@@ -14,6 +14,7 @@ import type {
   CborItem,
 } from '../../ast/CborItem';
 import { isAsParsed } from '../../ast/source-check';
+import { isReadableSource } from '../../ast/without-float';
 import type { CborComment, ToCDNOptions } from '../../types';
 import {
   convertCommentText,
@@ -60,6 +61,18 @@ function requestedCommentStyle(
     return options.preserveComments;
   const style = options?.comments;
   return style === 'strip' ? undefined : style;
+}
+
+/** Whether `source` still says what `node` is, and can be read back. */
+function isUsable(
+  source: string,
+  node: CborItem,
+  options: ToCDNOptions | undefined,
+  ignoreWidth = false
+): boolean {
+  return (
+    isReadableSource(options, node, source) && isAsParsed(node, ignoreWidth)
+  );
 }
 
 /** How a node should render under `preserveAppPrefix`. */
@@ -137,7 +150,9 @@ export function decideTaggedAppSeqRendering(
     appSeqSource !== undefined &&
     node.appSeqComments?.length
   )
-    return isAsParsed(node, true) ? 'adjusted' : 'structural';
+    return isUsable(appSeqSource, node, options, true)
+      ? 'adjusted'
+      : 'structural';
   if (!options?.preserveAppPrefix || appSeqSource === undefined)
     // There is no place for the comments of `N(...)` in `prefix'...'`
     return keepsComments && ednSource !== undefined && hasInnerComments(node)
@@ -158,7 +173,8 @@ export function decideTaggedAppSeqRendering(
       (sourceFeatures?.concatenation &&
         options?.preserveConcatenation === false);
     // The caller writes the node's own indicator, so that may have changed
-    return innerSourceOverridden || (node && !isAsParsed(node, true))
+    return innerSourceOverridden ||
+      (node && !isUsable(appSeqSource, node, options, true))
       ? 'normal'
       : 'adjusted';
   }
@@ -175,7 +191,7 @@ export function decideTaggedAppSeqRendering(
     (sourceFeatures?.concatenation && options?.preserveConcatenation === false);
   if (siblingOverridden) return 'structural';
   if (mode !== 'auto' && editsComplete === false) return 'structural';
-  if (node && !isAsParsed(node)) return 'structural';
+  if (node && !isUsable(appSeqSource, node, options)) return 'structural';
   return mode !== 'auto' || commentsNeedEditing ? 'source' : 'verbatim';
 }
 
