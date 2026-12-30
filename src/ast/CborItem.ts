@@ -26,6 +26,7 @@ import {
 } from '../cdn/serializing/comments';
 import { CborWriter } from '../cbor/encode';
 import { bytesToSpacedHexUpper } from '../utils/hex';
+import { OPTION_NAMES, ownOptions, withDefaults } from '../utils/options';
 
 /** @internal One line of an annotated hex dump. */
 export interface AnnotatedLine {
@@ -734,7 +735,8 @@ export abstract class CborItem {
 
   /** Serialize this node to CBOR binary. */
   toCBOR(options?: ToCBOROptions): Uint8Array {
-    const merged = this._defaults ? { ...this._defaults, ...options } : options;
+    // There are no options for this yet, so there is nothing to read
+    const merged = withDefaults(this._defaults, options);
     const writer = new CborWriter();
     this._encode(writer, merged);
     return writer.finish();
@@ -742,7 +744,11 @@ export abstract class CborItem {
 
   /** Serialize this node to a CDN text string. */
   toCDN(options?: ToCDNOptions): string {
-    let merged = this._defaults ? { ...this._defaults, ...options } : options;
+    let merged: ToCDNOptions | undefined = withDefaults(
+      this._defaults,
+      options,
+      OPTION_NAMES.toCDN
+    );
     if (merged) merged = resolveDeprecatedAppPrefixAliases(merged);
     if (merged?.preserveAll) merged = expandPreserveAll(merged);
     const eff = this._resolveCdnOptions(merged, EMPTY_PATH, {});
@@ -775,7 +781,7 @@ export abstract class CborItem {
    * children during conversion, so the walk is bottom-up.
    */
   toJS(options?: ToJSOptions): unknown {
-    const merged = this._defaults ? { ...this._defaults, ...options } : options;
+    const merged = withDefaults(this._defaults, options, OPTION_NAMES.toJS);
     const result = needsItemDispatch(merged)
       ? this._toJSChild(
           withDispatchCache(merged!),
@@ -804,9 +810,13 @@ export abstract class CborItem {
    * // FF        -- "break"
    */
   toHexDump(options?: ToHexDumpOptions): string {
-    let merged: (ToHexDumpOptions & ToCDNOptions) | undefined = this._defaults
-      ? { ...this._defaults, ...options }
-      : options;
+    let merged: (ToHexDumpOptions & ToCDNOptions) | undefined = withDefaults(
+      this._defaults,
+      ownOptions(options, OPTION_NAMES.toHexDump),
+      // The defaults also have those for the CDN in the comments
+      OPTION_NAMES.toHexDump,
+      OPTION_NAMES.toCDN
+    );
     if (merged) merged = resolveDeprecatedAppPrefixAliases(merged);
     const raw = merged?.indent ?? 3;
     const indentStr = typeof raw === 'string' ? raw : ' '.repeat(raw);
@@ -989,12 +999,15 @@ export abstract class CborItem {
     if (!needsCdnItemDispatch(options)) return options;
     const key =
       ctx.isMapKey || path.length === 0 ? undefined : path[path.length - 1];
-    const override = options!.itemOptions!(this, {
-      ...ctx,
-      key,
-      path,
-      options: toReadonlyCdnOptions(options!),
-    });
+    const override = ownOptions(
+      options!.itemOptions!(this, {
+        ...ctx,
+        key,
+        path,
+        options: toReadonlyCdnOptions(options!),
+      }),
+      OPTION_NAMES.toCDN
+    );
     if (!override) return options;
     const tracker = (
       options as ToCDNOptions & {
@@ -1118,12 +1131,15 @@ export abstract class CborItem {
       // mutating what it read. Computed fresh here (never cached) so it
       // always reflects exactly what's in effect for *this* call, not a
       // stale snapshot from an earlier resolution of the same occurrence.
-      override = options.itemOptions(this, {
-        ...ctx,
-        key,
-        path,
-        options: toReadonlyNodeOptions(options),
-      });
+      override = ownOptions(
+        options.itemOptions(this, {
+          ...ctx,
+          key,
+          path,
+          options: toReadonlyNodeOptions(options),
+        }),
+        OPTION_NAMES.toJSNode
+      );
       if (override) eff = { ...options, ...override };
     }
     if (eff?.extensions?.length) {

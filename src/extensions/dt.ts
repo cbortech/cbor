@@ -321,7 +321,7 @@ export class CborTaggedEpochDtExt extends CborTag {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    // As it is: a copy loses what a class instance inherits (getters, methods)
+    // Said already, so without a copy of the options
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
     return (
       renderAppLiteral(
