@@ -5,6 +5,8 @@ import { CdnSyntaxError } from './errors';
 import type { CborExtension, FromCDNOptions, ParseWarning } from '../types';
 import { toCDN } from './serializer';
 import { decodeCBOR } from '../cbor/decoder';
+import type { CborWriter } from '../cbor/encode';
+import { CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -16,6 +18,7 @@ import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
 import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
+import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborUnresolvedAppExt } from '../ast/CborUnresolvedAppExt';
 import { CborEllipsis } from '../ast/CborEllipsis';
@@ -3289,6 +3292,517 @@ describe('parseCDN — embedded CBOR sequence (§2.3.4)', () => {
     // Content is 2 bytes (01 02), canonical encoding width is _i (≤ 23)
     const n = parseCDN('<<1, 2>>') as CborEmbeddedCBOR;
     expect(n.toCDN({ encodingIndicators: 'always' })).toBe('<<1_i,2_i>>_i');
+  });
+
+  describe('a width that is too small for the content', () => {
+    const zeros = (length: number) => `h'${'00'.repeat(length)}'`;
+    const custom = (item: CborItem): CborExtension => ({
+      appStringPrefixes: ['own'],
+      parseAppString: () => item,
+    });
+    // How long the content is: right at the limit, and one byte more
+    test.each([
+      ['i', 23, (n: number) => zeros(n - 1)],
+      ['i', 23, (n: number) => Array(n).fill(1).join()],
+      ['i', 23, (n: number) => `"${'a'.repeat(n - 1)}"`],
+      ['i', 23, (n: number) => `"é${'a'.repeat(n - 3)}"`],
+      ['i', 23, (n: number) => `"a"_2, "${'a'.repeat(n - 7)}"`],
+      ['i', 23, (n: number) => `1.5, 1.1, 100000.0, ${zeros(n - 18)}`],
+      ['i', 23, (n: number) => `1000, 100000, ${zeros(n - 9)}`],
+      ['i', 23, (n: number) => `10000000000, ${zeros(n - 10)}`],
+      ['i', 23, (n: number) => `[_ 1, {2: 3}], ${zeros(n - 7)}`],
+      ['i', 23, (n: number) => `<<${zeros(n - 2)}>>`],
+      ['i', 23, (n: number) => `<<<<1>>_1>>, ${zeros(n - 6)}`],
+      ['i', 23, (n: number) => `(_ ${zeros(n - 3)})`],
+      ['i', 23, (n: number) => `1(${zeros(n - 2)})`],
+      ['0', 255, (n: number) => zeros(n - 2)],
+      ['0', 255, (n: number) => `<<${zeros(n - 4)}>>`],
+      ['0', 255, (n: number) => `${zeros(n - 4)}, <<1>>`],
+      ['1', 65535, (n: number) => zeros(n - 3)],
+      ['1', 65535, (n: number) => Array(n).fill(1).join()],
+    ])('_%s: %i bytes (%#)', (width, max, content) => {
+      const longest = `<<${content(max)}>>_${width}`;
+      const node = parseCDN(longest) as CborEmbeddedCBOR;
+      expect(node.encodingWidth).toBe(width === 'i' ? 'i' : Number(width));
+      expect((node.toJS() as Uint8Array).length).toBe(max);
+      expect(parseCDN(node.toCDN()).toCBOR()).toEqual(node.toCBOR());
+
+      const text = `<<${content(max + 1)}>>`;
+      const message = `content of more than ${max} bytes does not fit in encoding indicator _${width}`;
+      expect(() => parseCDN(`${text}_${width}`)).toThrow(message);
+      const onWarning = vi.fn();
+      const options = { strict: false, silent: true, onWarning };
+      const lax = parseCDN(`${text}_${width}`, options) as CborEmbeddedCBOR;
+      expect(onWarning).toHaveBeenCalledTimes(1);
+      expect(onWarning.mock.calls[0]![0]).toMatchObject({
+        message,
+        offset: text.length,
+      });
+      expect(lax.warnings).toHaveLength(1);
+      expect(lax.encodingWidth).toBeUndefined();
+      expect(lax.toCBOR()).toEqual(parseCDN(text).toCBOR());
+    });
+
+    test('is reported wherever it is', () => {
+      const embedded = `<<${zeros(23)}>>_i`;
+      for (const text of [
+        `[1, ${embedded}]`,
+        `24(${embedded})`,
+        `<<${embedded}, 1>>`,
+        `{1: ${embedded}}`,
+        `same<<${embedded}>>`,
+      ]) {
+        const onWarning = vi.fn();
+        const options = { extensions: [same], silent: true, onWarning };
+        expect(() => parseCDN(text, options)).toThrow(CdnSyntaxError);
+        const offset = text.indexOf('_i');
+        expect(onWarning.mock.calls[0]![0].offset).toBe(offset);
+      }
+    });
+
+    test('`_2` and `_3` always fit', () => {
+      const long = zeros(70000);
+      for (const [width, head] of [
+        [2, 5],
+        [3, 9],
+      ] as const)
+        expect(parseCDN(`<<${long}>>_${width}`).toCBOR().length).toBe(
+          70000 + 5 + head
+        );
+    });
+
+    test('with an item that has an encoding of its own', () => {
+      class Own extends CborUint {
+        constructor(private readonly size: number) {
+          super(0n);
+        }
+        override _toCBOR(): Uint8Array {
+          if (this.size < 0) throw new Error('not today');
+          return new Uint8Array(this.size);
+        }
+      }
+      const read = (size: number, width: string) =>
+        parseCDN(`<<own''>>_${width}`, { extensions: [custom(new Own(size))] });
+      expect(read(23, 'i').toCBOR()).toHaveLength(24);
+      expect(() => read(24, 'i')).toThrow('more than 23 bytes');
+      expect(() => read(256, '0')).toThrow('more than 255 bytes');
+      // That is an error of its own, when it is encoded
+      const node = read(-1, 'i') as CborEmbeddedCBOR;
+      expect(node.encodingWidth).toBe('i');
+      expect(() => node.toCBOR()).toThrow('not today');
+    });
+
+    test('for nested ones', () => {
+      const nest = (depth: number, width: string) =>
+        '<<'.repeat(depth) + zeros(10) + `>>_${width}`.repeat(depth);
+      // Each adds its head: one byte with `_i`, or two with `_0`
+      const fits = parseCDN(nest(13, 'i'));
+      expect((fits.toJS() as Uint8Array).length).toBe(23);
+      expect(() => parseCDN(nest(14, 'i'), { silent: true })).toThrow(
+        'more than 23 bytes'
+      );
+      expect((parseCDN(nest(123, '0')).toJS() as Uint8Array).length).toBe(255);
+      expect(() => parseCDN(nest(124, '0'), { silent: true })).toThrow(
+        'more than 255 bytes'
+      );
+      // With `strict: false`, all that are too long are reported
+      const onWarning = vi.fn();
+      const options = { strict: false, silent: true, onWarning };
+      const lax = parseCDN(nest(20, 'i'), options);
+      expect(onWarning).toHaveBeenCalledTimes(7);
+      expect(lax.toCBOR()).toHaveLength(11 + 13 + 2 * 7);
+      // One that is too long for `_i` can still fit in `_0`, or not
+      for (const [size, count] of [
+        [30, 1],
+        [252, 1],
+        [253, 2],
+      ] as const) {
+        onWarning.mockClear();
+        const text = `<<[<<${Array(size).fill(1).join()}>>_i]>>_0`;
+        const node = parseCDN(text, options) as CborEmbeddedCBOR;
+        expect(onWarning).toHaveBeenCalledTimes(count);
+        const { length } = node.toJS() as Uint8Array;
+        expect(length).toBe(size + 3);
+        expect(length > 255).toBe(count === 2);
+      }
+    });
+
+    test('for nested ones that an extension changes', () => {
+      const add = (content: CborItem) => {
+        const { items } = content as CborEmbeddedCBOR;
+        items.push(new CborByteString(new Uint8Array(20)));
+        return content;
+      };
+      const extensions: CborExtension[] = [
+        { tagNumbers: [100n], parseTag: (_tag, content) => add(content) },
+        {
+          appStringPrefixes: ['add'],
+          parseAppSequence: (_prefix, items) => add(items[0]!),
+        },
+      ];
+      // Or one that it got before
+      let before: CborItem;
+      const later: CborExtension = {
+        tagNumbers: [100n],
+        appStringPrefixes: ['add'],
+        parseTag: (_tag, content) => (before = content),
+        parseAppString: () => (add(before), new CborUint(0n)),
+      };
+      for (const [text, extension] of [
+        ['<<100(<<1>>_0)>>', extensions[0]!],
+        ['<<add<<<<1>>_0>>>>', extensions[1]!],
+        ["<<<<100(<<1>>)>>_0,add''>>", later],
+      ] as const) {
+        const options = { extensions: [extension], silent: true };
+        expect(() => parseCDN(`${text}_i`, options)).toThrow(
+          'more than 23 bytes'
+        );
+        const { length } = parseCDN(`${text}_0`, options).toJS() as Uint8Array;
+        expect(length).toBe(extension === later ? 26 : 24);
+      }
+    });
+
+    test('and its items get the options for encoding', () => {
+      const encode = vi.fn(() => Uint8Array.of(0));
+      const node = Object.assign(new CborUint(0n), { _toCBOR: encode });
+      const options = { marker: 1 } as object;
+      new CborEmbeddedCBOR([node]).toCBOR(options);
+      expect(encode).toHaveBeenCalledWith(expect.objectContaining(options));
+    });
+
+    describe('nested ones are only gone through once', () => {
+      const countIntegers = (text: string, options?: FromCDNOptions) => {
+        const spy = vi.spyOn(CborUint.prototype, '_encodeTo');
+        try {
+          parseCDN(text, { strict: false, silent: true, ...options });
+          return spy.mock.calls.length;
+        } finally {
+          spy.mockRestore();
+        }
+      };
+      const nest = (content: string, depth: number, width: string) =>
+        '<<'.repeat(depth) + content + `>>_${width}`.repeat(depth);
+      const ones = (length: number) => Array(length).fill(1).join();
+
+      test.each([
+        ['text', (n: number) => `"${'a'.repeat(n)}"`],
+        ['bytes', zeros],
+        ['many items', (n: number) => `[${'"",'.repeat(n)}]`],
+      ])('%s', (_name, long) => {
+        expect(countIntegers(nest(`1, ${long(24)}`, 500, 'i'))).toBe(1);
+        const content = `${ones(1000)}, ${long(65000)}`;
+        expect(countIntegers(nest(content, 50, '1'))).toBe(1000);
+        // Neither if it fits
+        const short = `${ones(1000)}, ${long(1000)}`;
+        expect(countIntegers(nest(short, 50, '1'))).toBe(1000);
+      });
+
+      test('with tags for embedded CBOR', () => {
+        const text = '24(<<'.repeat(50) + ones(1000) + '>>_1)'.repeat(50);
+        expect(countIntegers(text)).toBe(1000);
+        // Bytes are decoded, but no other extension is called for these
+        const bytes =
+          '<<'.repeat(50) + ones(1000) + ",24(h'00')>>_1".repeat(50);
+        expect(countIntegers(bytes)).toBe(1050);
+      });
+
+      test('for what an extension returns in many places', () => {
+        let calls = 0;
+        class Own extends CborUint {
+          override _toCBOR(): Uint8Array {
+            calls++;
+            return Uint8Array.of(0x19, 0x03, 0xe8);
+          }
+        }
+        const own = new Own(1000n);
+        const tag = new CborTag(1n, new CborUint(1n));
+        class Pair extends CborItem {
+          override _encodeTo(writer: CborWriter): void {
+            tag._encode(writer);
+            tag._encode(writer);
+          }
+          override _toCDN(): string {
+            return 'pair';
+          }
+          override _toJS(): unknown {
+            return undefined;
+          }
+        }
+        for (const item of [own, tag, new Pair()]) {
+          const node = new CborArray(Array<CborItem>(1000).fill(item));
+          const options = { extensions: [custom(node)] };
+          // The integer in the tag, or none
+          const count = countIntegers("<<own''>>_1", options);
+          expect(count).toBe(item === own ? 0 : 1);
+        }
+        expect(calls).toBe(1);
+      });
+
+      test('for strings with many chunks', () => {
+        const count = (
+          itemClass: typeof CborByteString | typeof CborTextString,
+          item: CborItem
+        ) => {
+          const node = new CborArray(Array<CborItem>(100).fill(item));
+          const encode = vi.spyOn(itemClass.prototype, '_encodeTo');
+          try {
+            parseCDN("<<own''>>_2", { extensions: [custom(node)] });
+            return encode.mock.calls.length;
+          } finally {
+            encode.mockRestore();
+          }
+        };
+        const list = Array.from({ length: 100 });
+        const bytes = list.map(() => new CborByteString(new Uint8Array()));
+        const text = list.map(() => new CborTextString(''));
+        const strings = [
+          count(CborByteString, new CborIndefiniteByteString(bytes)),
+          count(CborTextString, new CborIndefiniteTextString(text)),
+        ];
+        expect(strings).toEqual([100, 100]);
+      });
+
+      test('for long text', () => {
+        const long = new CborTextString('é'.repeat(100));
+        const node = new CborArray(Array<CborItem>(100).fill(long));
+        const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+        try {
+          parseCDN("<<own''>>_1", { extensions: [custom(node)] });
+          const isLong = ([text]: [string?]) => text === long.value;
+          expect(encode.mock.calls.filter(isLong)).toHaveLength(1);
+        } finally {
+          encode.mockRestore();
+        }
+      });
+
+      test('with another extension', () => {
+        const unused = custom(new CborUint(0n));
+        const text = nest(`${ones(1000)}, "${'a'.repeat(65000)}"`, 50, '1');
+        for (const [content, width] of [
+          [text, 1],
+          [nest(ones(1000), 50, '1'), 1],
+          [nest(ones(1000), 50, '2'), 2],
+        ] as const)
+          expect(
+            countIntegers(content, { extensions: [unused] }),
+            `_${width}`
+          ).toBe(1000);
+      });
+    });
+
+    test('and that an extension changes while it reads `24(...)`', () => {
+      const own = new CborEmbeddedCBOR([new CborUint(1n)]);
+      const extension: CborExtension = {
+        tagNumbers: [100n, 101n],
+        parseTag: (tag, content) => {
+          if (tag === 101n)
+            own.items.push(new CborByteString(new Uint8Array(20)));
+          else if (tag === 100n) own.items.push(content);
+          return tag === 100n ? own : undefined;
+        },
+      };
+      const options = { extensions: [extension], silent: true };
+      // The content of the first item gets longer with the second one
+      const text = "<<<<100(2)>>_0, 24(h'd86501')>>";
+      expect(() => parseCDN(`${text}_i`, options)).toThrow(
+        'more than 23 bytes'
+      );
+    });
+
+    test('with `_2`, if an extension returns that much', () => {
+      const chunk = new CborByteString(new Uint8Array(65533));
+      const read = (item: CborItem, options?: FromCDNOptions) =>
+        parseCDN("<<own''>>_2", { extensions: [custom(item)], ...options });
+      const max = 2 ** 32 - 1;
+      // `max` - 5 bytes for the array head, and 65536 for each chunk
+      const longest = new CborArray([
+        ...Array<CborItem>(65535).fill(chunk),
+        new CborByteString(new Uint8Array(max - 5 - 65535 * 65536 - 3)),
+      ]);
+      const fits = read(longest) as CborEmbeddedCBOR;
+      expect(fits.encodingWidth).toBe(2);
+      const message = `content of more than ${max} bytes does not fit in encoding indicator _2`;
+      const huge = new CborArray(Array<CborItem>(65536).fill(chunk));
+      const onWarning = vi.fn();
+      const options = { silent: true, onWarning };
+      expect(() => read(huge, options)).toThrow(message);
+      expect(() =>
+        parseCDN("<<own''>>_2", {
+          builtinExtensions: [custom(huge)],
+          silent: true,
+        })
+      ).toThrow(message);
+      const lax = read(huge, { ...options, strict: false }) as CborEmbeddedCBOR;
+      expect(lax.encodingWidth).toBeUndefined();
+      expect(onWarning).toHaveBeenCalledTimes(2);
+    });
+
+    test('with `_2`, if the options change while they are read', () => {
+      const chunk = new CborByteString(new Uint8Array(65533));
+      const huge = new CborArray(Array<CborItem>(65536).fill(chunk));
+      for (const name of ['extensions', 'builtinExtensions'] as const) {
+        let reads = 0;
+        const options: FromCDNOptions = {
+          silent: true,
+          get [name]() {
+            return ++reads === 1 ? [custom(huge)] : [];
+          },
+        };
+        expect(() => parseCDN("<<own''>>_2", options)).toThrow(
+          'does not fit in encoding indicator _2'
+        );
+      }
+    });
+
+    describe('and `24(...)` is read with the same extensions', () => {
+      // Its second result makes the first one longer
+      const makeExtension = () => {
+        const shared = new CborArray([]);
+        const parseTag = vi.fn((tag: bigint) => {
+          if (tag === 100n) return shared;
+          shared.items.push(new CborByteString(new Uint8Array(16)));
+          return new CborUint(1n);
+        });
+        return { tagNumbers: [100n, 101n], parseTag };
+      };
+      const text = "<<<<24(h'd86401')>>_0,24(h'd86501')>>_i";
+      const names = ['extensions', 'builtinExtensions'] as const;
+
+      test.each(names)('if `%s` is another one when read again', (name) => {
+        const extension = makeExtension();
+        for (const isFirst of [true, false]) {
+          let reads = 0;
+          const options: FromCDNOptions = {
+            silent: true,
+            get [name]() {
+              return (++reads === 1) === isFirst ? [extension] : [];
+            },
+          };
+          if (isFirst) {
+            expect(() => parseCDN(text, options)).toThrow('more than 23 bytes');
+            expect(extension.parseTag).toHaveBeenCalledTimes(2);
+          } else {
+            const node = parseCDN(text, options) as CborEmbeddedCBOR;
+            expect(node.encodingWidth).toBe('i');
+            expect(node.toCBOR()).toHaveLength(15);
+            expect(extension.parseTag).not.toHaveBeenCalled();
+          }
+          expect(reads).toBe(1);
+          extension.parseTag.mockClear();
+        }
+      });
+
+      test.each(names)('if `onWarning` adds one to `%s`', (name) => {
+        const extension = makeExtension();
+        const list: CborExtension[] = [];
+        const node = parseCDN(`[1 _i,${text}]`, {
+          strict: false,
+          [name]: list,
+          onWarning: () => list.push(extension),
+        }) as CborArray;
+        expect(list).toHaveLength(1);
+        expect(extension.parseTag).not.toHaveBeenCalled();
+        expect((node.items[1] as CborEmbeddedCBOR).encodingWidth).toBe('i');
+        expect(node.toCBOR()).toHaveLength(17);
+      });
+
+      test('and so is `NaN`, which may have to avoid `float`', () => {
+        const reads = { extensions: 0, builtinExtensions: 0 };
+        const options: FromCDNOptions = {
+          get extensions() {
+            reads.extensions++;
+            return [custom(new CborUint(0n))];
+          },
+          get builtinExtensions() {
+            return ++reads.builtinExtensions === 1 ? ([] as []) : undefined;
+          },
+        };
+        parseCDN("[NaN,own'',24(h'f97e00'),NaN]", options);
+        expect(reads).toEqual({ extensions: 1, builtinExtensions: 1 });
+      });
+    });
+
+    test('for nested ones that `onWarning` changes', () => {
+      const parse = (text: string, message: string) => {
+        const shared = new CborArray([]);
+        let isChanged = false;
+        const node = parseCDN(text, {
+          strict: false,
+          extensions: [custom(shared)],
+          onWarning: (warning) => {
+            if (isChanged || !warning.message.includes(message)) return;
+            isChanged = true;
+            shared.items.push(new CborByteString(new Uint8Array(20)));
+          },
+        }) as CborEmbeddedCBOR;
+        expect(isChanged).toBe(true);
+        expect(node.encodingWidth).toBeUndefined();
+        expect((node.toJS() as Uint8Array).length).toBeGreaterThan(23);
+        expect(node.toCBOR()[0]).toBe(0x58);
+      };
+      parse("<<<<own''>>_0,1 _i>>_i", 'whitespace');
+      parse("<<<<own''>>_0,'\\q'>>_i", 'escape');
+      parse("<<<<own''>>_0,b32'AA'>>_i", 'b32');
+      // What is reported for the width itself
+      parse("<<<<<<own''>>_0,'0123456789012345678901234'>>_i>>_i", 'more than');
+    });
+
+    test('with an item that is in several places', () => {
+      // Three times 6 bytes, after one for the array
+      const shared = new CborArray([new CborByteString(new Uint8Array(4))]);
+      const items = (length: number) => [
+        shared,
+        new CborByteString(new Uint8Array(length)),
+        shared,
+        shared,
+      ];
+      const read = (length: number) =>
+        parseCDN("<<own''>>_i", {
+          extensions: [custom(new CborArray(items(length)))],
+          silent: true,
+        });
+      expect((read(3).toJS() as Uint8Array).length).toBe(23);
+      expect(() => read(4)).toThrow('more than 23 bytes');
+    });
+
+    test('with an item that contains itself', () => {
+      const items: CborItem[] = [new CborByteString(new Uint8Array(100))];
+      const node = new CborArray(items);
+      items.push(node);
+      const encode = vi.spyOn(items[0] as CborByteString, '_encodeTo');
+      for (const width of ['i', '0', '1', '2']) {
+        encode.mockClear();
+        const options = { extensions: [custom(node)], silent: true };
+        expect(() => parseCDN(`<<own''>>_${width}`, options)).toThrow(
+          'does not fit'
+        );
+        expect(encode).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    test('is found without going through everything', () => {
+      // 2 ** 40 items, but only 41 nodes
+      for (const wrap of [
+        (item: CborItem) => new CborArray([item, item]),
+        (item: CborItem) => new CborEmbeddedCBOR([item, item]),
+        (item: CborItem) => new CborMap([[item, item]]),
+        (item: CborItem) =>
+          new CborAppSeqResult(
+            new CborTag(1n, new CborArray([item, item])),
+            ''
+          ),
+      ]) {
+        let node: CborItem = new CborUint(0n);
+        for (let i = 0; i < 40; i++) node = wrap(node);
+        for (const width of ['i', '0', '1', '2'])
+          expect(() =>
+            parseCDN(`<<own''>>_${width}`, {
+              extensions: [custom(node)],
+              silent: true,
+            })
+          ).toThrow('does not fit');
+      }
+    });
   });
 
   test('<<1, 2>>_1 toCDN always emits stored EI', () => {

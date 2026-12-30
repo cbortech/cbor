@@ -30,7 +30,8 @@ import {
 import { rememberEncodings } from '../../ast/source-check';
 import { nodeBehind } from '../../ast/without-float';
 import { isDecodeError } from '../../cbor/decoder';
-import type { EncodingWidth } from '../../cbor/encode';
+import { maxForEncodingWidth, type EncodingWidth } from '../../cbor/encode';
+import { isLongerThan } from '../../cbor/length';
 import { b32, h32 } from '../../extensions/b32';
 import {
   isDefaultExtension,
@@ -158,7 +159,7 @@ export class CDNParser {
     this.state.deepest = 0;
     this.state.isInArguments = false;
     this._customItems = [];
-    this._results = extensionResultsFor(this.state.options);
+    this._results = extensionResultsFor(this.state.extensionOptions);
     const node = this.parseValue();
     if (
       mayBeTooDeep(
@@ -177,6 +178,18 @@ export class CDNParser {
     node = nodeBehind(node);
     this._nodesWithSource.push(node);
     this._results?.keepSource(node, source);
+  }
+
+  /**
+   * To be called before `ext` is, which gets `content` if it is for a tag. Any
+   * but the default ones can change all items that it has got so far.
+   */
+  private _expectChanges(ext: CborExtension, content?: CborItem): void {
+    const isCustom = !isDefaultExtension(ext);
+    if (isCustom) this._results?.expectChanges();
+    // Others can be called for what is in `24(h'...')`
+    if (isCustom || (ext === cbordata && content instanceof CborByteString))
+      this.state.forgetLengths();
   }
 
   /** To be called for the `result` that `ext` has returned. */
@@ -280,6 +293,7 @@ export class CDNParser {
         {
           const warnsBefore = this.state.pendingWarnings.length;
           try {
+            this._expectChanges(ext);
             const result = ext.parseAppString(
               tok.appPrefix!,
               tok.value,
@@ -395,7 +409,7 @@ export class CDNParser {
         {
           const warnsBefore = this.state.pendingWarnings.length;
           try {
-            if (!isDefaultExtension(seqExt)) this._results?.expectChanges();
+            this._expectChanges(seqExt);
             const result = seqExt.parseAppSequence(
               tok.appPrefix!,
               items,
@@ -559,8 +573,7 @@ export class CDNParser {
         let result: CborItem | undefined;
         try {
           const options: FromCBOROptions = {
-            extensions: this.state.options.extensions,
-            builtinExtensions: this.state.options.builtinExtensions,
+            ...this.state.extensionOptions,
             strict: this.state.options.strict,
             silent: this.state.options.silent,
             // Whether the extension that it is an argument of takes it, and
@@ -573,7 +586,7 @@ export class CDNParser {
           const depth = this.state.isInArguments
             ? this.state.notationDepth
             : this.state.depth;
-          if (!isDefaultExtension(ext)) this._results?.expectChanges();
+          this._expectChanges(ext, content);
           result = parseTagAt(
             ext,
             tagNum,
@@ -703,7 +716,7 @@ export class CDNParser {
     // tok.raw keeps a leading '+' that tok.value drops (e.g. "+1.5" → value
     // "1.5", raw "+1.5"; likewise "+Infinity" → value "Infinity").
     const node = new CborFloat(value, { precision, literalSource });
-    if (Number.isNaN(value) && !readsFloatLiterals(this.state.options))
+    if (Number.isNaN(value) && !readsFloatLiterals(this.state.extensionOptions))
       node._avoidLiteral();
     return node;
   }
@@ -814,8 +827,33 @@ export class CDNParser {
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
       const eiTok = this.state.consumeSuffixIndicator();
       encodingWidth = this.state.resolveEncodingWidth(eiTok.value, eiTok);
+      if (
+        encodingWidth !== undefined &&
+        !this._fitsEmbedded(items, encodingWidth, eiTok)
+      )
+        encodingWidth = undefined;
     }
     return new CborEmbeddedCBOR(items, { encodingWidth });
+  }
+
+  /** `validateEncodingFit()` for the length of `<<...>>` with `items`. */
+  private _fitsEmbedded(
+    items: readonly CborItem[],
+    width: EncodingWidth,
+    eiTok: Token
+  ): boolean {
+    // No text is long enough for 4 GiB, but what an extension returns can be.
+    // More than `_3` allows can't be encoded at all.
+    if (width === 3 || (width === 2 && this.state.hasOnlyDefaultExtensions))
+      return true;
+    const max = Number(maxForEncodingWidth(width));
+    const known = (this.state.knownLengths ??= new WeakMap());
+    if (!isLongerThan(items, max, known)) return true;
+    this.state.warnOrFail(
+      `content of more than ${max} bytes does not fit in encoding indicator _${width}`,
+      eiTok
+    );
+    return false;
   }
 
   /** Parses what may follow the `[` or `{` that was consumed: `_`, `_1`, ... */

@@ -943,6 +943,7 @@ export abstract class CborItem {
   _encode(writer: CborWriter, options?: ToCBOROptions): void {
     if (writer.comparison)
       encodeToCompare(this, writer, writer.comparison, options);
+    else if (writer.countOnce) writer.countOnce(this, options);
     else if (this._toCBOR === CborItem.prototype._toCBOR)
       this._encodeTo(writer, options);
     else writer.writeBytes(this._toCBOR(options));

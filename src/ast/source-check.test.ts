@@ -721,7 +721,7 @@ describe('output after changing the contents of a parsed node', () => {
 
   describe('nodes that can not be encoded', () => {
     const options = { preserveAppPrefix: true };
-    const text = "52( [<<'abcdefghijklmnopqrstuvw'>>_i, 2] )";
+    const text = "52( [<<'abcdefghijklmnopqrstuvw'>>_1, 2] )";
     type Embedded = CborItem & {
       items: CborByteString[];
       encodingWidth?: 'i' | 0;
@@ -729,9 +729,16 @@ describe('output after changing the contents of a parsed node', () => {
     const embeddedOf = (node: CborItem) =>
       ((node as CborTag).content as CborArray).items[0] as Embedded;
 
-    // The parser doesn't check that the width of `<<...>>` is large enough
+    /** The parser only accepts a width that is large enough. */
+    const parseUnencodable = (source = text) => {
+      const node = parse(source);
+      embeddedOf(node).encodingWidth = 'i';
+      rememberEncodings([node]);
+      return node;
+    };
+
     test.each(Object.entries(WRAPS))('%s', (_name, wrap) => {
-      const node = parse(text);
+      const node = parseUnencodable();
       const embedded = embeddedOf(node);
       expect(() => node.toCBOR()).toThrow(RangeError);
       for (const current of [node, wrap(node)]) {
@@ -786,7 +793,7 @@ describe('output after changing the contents of a parsed node', () => {
     );
 
     test('others still throw while comparing', () => {
-      const other = wrapEverything(embeddedOf(parse(text)));
+      const other = wrapEverything(embeddedOf(parseUnencodable()));
       const errors: unknown[] = [];
       const catchError = (encode: () => unknown) => {
         try {
@@ -816,8 +823,8 @@ describe('output after changing the contents of a parsed node', () => {
     });
 
     test('told from another one of the same class', () => {
-      const node = parse(text);
-      const other = wrapEverything(parse(text.replace('a', 'b')));
+      const node = parseUnencodable();
+      const other = wrapEverything(parseUnencodable(text.replace('a', 'b')));
       const proxy = new Proxy(node, {
         get: (object, key, receiver): unknown => {
           const value: unknown = Reflect.get(object, key, receiver);
