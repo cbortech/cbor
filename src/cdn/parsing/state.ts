@@ -28,6 +28,7 @@ import { CdnSyntaxError } from '../errors';
 import { pushAll } from '../../utils/arrays';
 import type { Token, TokenType, Tokenizer } from '../tokenizer';
 import { MISSING_EXTENSION_HINTS } from './hints';
+import type { LiteralFeatures } from './notation';
 import { syntaxErrorAt, tokenPosition } from './positions';
 
 /** Tokens that no item starts with. */
@@ -82,8 +83,9 @@ export class ParserState {
   /** Whether it is within the arguments of an extension, `t1<<…>>`. */
   isInArguments = false;
 
-  /** The lengths of items, for as long as nobody could have changed one. */
+  /** What is known of items, for as long as nobody could have changed one. */
   knownLengths: KnownLengths | undefined;
+  literalFeatures: LiteralFeatures | undefined;
 
   /** Whether no other extension than the default ones can make an item. */
   readonly hasOnlyDefaultExtensions: boolean;
@@ -141,14 +143,16 @@ export class ParserState {
    * To be called whenever the caller's code is about to run, or that of an
    * extension: it can have any item that an extension has returned, or got.
    */
-  forgetLengths(): void {
-    if (!this.hasOnlyDefaultExtensions) this.knownLengths = undefined;
+  forgetItems(): void {
+    if (this.hasOnlyDefaultExtensions) return;
+    this.knownLengths = undefined;
+    this.literalFeatures = undefined;
   }
 
   /** Returns whether there is an `onWarning()`. */
   private _callOnWarning(warning: ParseWarning): boolean {
     if (!this.options.onWarning) return false;
-    this.forgetLengths();
+    this.forgetItems();
     this.options.onWarning(warning);
     return true;
   }
