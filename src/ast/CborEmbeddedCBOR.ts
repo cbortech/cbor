@@ -2,12 +2,7 @@ import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
 import { CborItem, needsCdnItemDispatch } from './CborItem';
 import type { AnnotatedLine } from './CborItem';
 import { MT_BYTES } from '../cbor/constants';
-import {
-  writeHead,
-  writeHeadTo,
-  CborWriter,
-  type EncodingWidth,
-} from '../cbor/encode';
+import { writeHead, CborWriter, type EncodingWidth } from '../cbor/encode';
 import {
   formatTrailingComments,
   hasPreservedComments,
@@ -48,18 +43,7 @@ export class CborEmbeddedCBOR extends CborItem {
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
-    if (writer.comparison) {
-      const writeItems = () => {
-        for (const item of this.items) item._encode(writer, options);
-      };
-      writer.comparison.writeEmbedded(writer, writeItems, this.encodingWidth);
-      return;
-    }
-    // The head needs the content's byte length, so the items are encoded
-    // into a separate buffer first.
-    const content = this._content(options);
-    writeHeadTo(writer, MT_BYTES, content.length, this.encodingWidth);
-    writer.writeBytes(content);
+    writer.writeEmbedded(this.items, this.encodingWidth, options);
   }
 
   override get _holdsComments(): boolean {

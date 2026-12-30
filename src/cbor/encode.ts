@@ -4,7 +4,9 @@ import {
   writeFloat16 as writeFloat16ToView,
 } from '../utils/float16';
 import type { FloatPrecision } from '../ast/CborFloat';
-import { AI_1BYTE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from './constants';
+import type { CborItem } from '../ast/CborItem';
+import type { ToCBOROptions } from '../types';
+import { AI_1BYTE, AI_2BYTE, AI_4BYTE, AI_8BYTE, MT_BYTES } from './constants';
 import type { Comparison } from './comparison';
 
 // ─── Encoding width ───────────────────────────────────────────────────────────
@@ -58,6 +60,12 @@ export class CborWriter {
 
   /** Set when the output is only for comparing nodes. */
   comparison?: Comparison;
+
+  /**
+   * To be called to write `item`, if this exists. It is for writers that don't
+   * need to go through the same item again.
+   */
+  countOnce?(item: CborItem, options?: ToCBOROptions): void;
 
   /** The number of bytes written so far. */
   get length(): number {
@@ -190,6 +198,28 @@ export class CborWriter {
     // RangeError before writing anything; this.len is untouched in that case.
     writeHeadTo(this, mt, written, encodingWidth);
     this.len += written;
+  }
+
+  /** Write a byte string with the encoding of `items`. */
+  writeEmbedded(
+    items: readonly CborItem[],
+    encodingWidth?: EncodingWidth,
+    options?: ToCBOROptions
+  ): void {
+    if (this.comparison) {
+      const writeItems = () => {
+        for (const item of items) item._encode(this, options);
+      };
+      this.comparison.writeEmbedded(this, writeItems, encodingWidth);
+      return;
+    }
+    // The head needs the content's byte length, so the items are encoded
+    // into a separate buffer first.
+    const inner = new CborWriter();
+    for (const item of items) item._encode(inner, options);
+    const content = inner.finish();
+    writeHeadTo(this, MT_BYTES, content.length, encodingWidth);
+    this.writeBytes(content);
   }
 
   /** Copy of the bytes written so far. Not to be called twice to compare. */

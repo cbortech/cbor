@@ -13,7 +13,11 @@ import {
   tooDeepMessage,
 } from '../../ast/nesting';
 import { maxForEncodingWidth, type EncodingWidth } from '../../cbor/encode';
-import { resolveBuiltinExtensions } from '../../extensions/builtins';
+import type { KnownLengths } from '../../cbor/length';
+import {
+  isDefaultExtension,
+  resolveBuiltinExtensions,
+} from '../../extensions/builtins';
 import type { CborExtension, FromCDNOptions, ParseWarning } from '../../types';
 import {
   float16BitsToFloat64,
@@ -40,11 +44,23 @@ const NOT_AN_ITEM: ReadonlySet<TokenType> = new Set<TokenType>([
   'EOF',
 ]);
 
+type ExtensionOptions = Pick<
+  FromCDNOptions,
+  'extensions' | 'builtinExtensions'
+>;
+
 /**
  * What all of the parser needs: the tokens, reporting what is wrong with them,
  * the limits for nesting, and encoding indicators.
  */
 export class ParserState {
+  /**
+   * The options for what else reads items, as in `24(h'...')`. They are copies,
+   * so that these are the extensions that `hasOnlyDefaultExtensions` is about,
+   * whatever happens to the arrays, or to the options.
+   */
+  readonly extensionOptions: ExtensionOptions;
+
   /** Lookup from app-prefix → extension (user extensions override built-ins). */
   readonly extByPrefix: Map<string, CborExtension>;
 
@@ -66,6 +82,12 @@ export class ParserState {
   /** Whether it is within the arguments of an extension, `t1<<…>>`. */
   isInArguments = false;
 
+  /** The lengths of items, for as long as nobody could have changed one. */
+  knownLengths: KnownLengths | undefined;
+
+  /** Whether no other extension than the default ones can make an item. */
+  readonly hasOnlyDefaultExtensions: boolean;
+
   /** Warnings accumulated during the current parseValue() call. */
   pendingWarnings: ParseWarning[] = [];
 
@@ -74,18 +96,29 @@ export class ParserState {
 
   constructor(
     readonly t: Tokenizer,
-    readonly options: FromCDNOptions
+    /** Without the extensions, which are only read once. */
+    readonly options: Omit<FromCDNOptions, keyof ExtensionOptions>
   ) {
     this.extByPrefix = new Map();
     this.extByTag = new Map();
     maxDepthOf(options);
     this.unresolvedExtension = options.unresolvedExtension ?? 'cpa999';
-    const builtins = resolveBuiltinExtensions(options.builtinExtensions);
-    for (const ext of [...builtins, ...(options.extensions ?? [])]) {
+    const { builtinExtensions: builtin, extensions: own } =
+      options as ExtensionOptions;
+    this.extensionOptions = {
+      builtinExtensions: builtin && [...builtin],
+      extensions: own && [...own],
+    };
+    const extensions = [
+      ...resolveBuiltinExtensions(this.extensionOptions.builtinExtensions),
+      ...(this.extensionOptions.extensions ?? []),
+    ];
+    for (const ext of extensions) {
       for (const prefix of ext.appStringPrefixes ?? [])
         this.extByPrefix.set(prefix, ext);
       for (const tag of ext.tagNumbers ?? []) this.extByTag.set(tag, ext);
     }
+    this.hasOnlyDefaultExtensions = extensions.every(isDefaultExtension);
     this.t.onEscapeWarning = (msg, offset, line, col, endOffset) => {
       const w: ParseWarning = {
         message: msg,
@@ -95,14 +128,29 @@ export class ParserState {
         endOffset,
       };
       this.pendingWarnings.push(w);
-      if (this.options.onWarning) this.options.onWarning(w);
-      else if (!this.options.silent)
+      if (!this._callOnWarning(w) && !this.options.silent)
         console.warn(
           `CDN strict violation at line ${line}, column ${col}: ${msg}`
         );
       if (this.options.strict !== false)
         throw new CdnSyntaxError(msg, { offset, line, column: col, endOffset });
     };
+  }
+
+  /**
+   * To be called whenever the caller's code is about to run, or that of an
+   * extension: it can have any item that an extension has returned, or got.
+   */
+  forgetLengths(): void {
+    if (!this.hasOnlyDefaultExtensions) this.knownLengths = undefined;
+  }
+
+  /** Returns whether there is an `onWarning()`. */
+  private _callOnWarning(warning: ParseWarning): boolean {
+    if (!this.options.onWarning) return false;
+    this.forgetLengths();
+    this.options.onWarning(warning);
+    return true;
   }
 
   moveWarningsTo(node: CborItem): void {
@@ -365,9 +413,8 @@ export class ParserState {
     if (hint === undefined || this.hintedPrefixes.has(prefix)) return;
     this.hintedPrefixes.add(prefix);
     const message = `app-string prefix '${prefix}' requires an extension that is not enabled; ${hint}`;
-    if (this.options.onWarning) {
-      this.options.onWarning({ message, ...tokenPosition(tok), hint: true });
-    } else if (!this.options.silent) {
+    const warning = { message, ...tokenPosition(tok), hint: true };
+    if (!this._callOnWarning(warning) && !this.options.silent) {
       console.warn(`CDN: ${message}`);
     }
   }
@@ -376,9 +423,7 @@ export class ParserState {
     const warning: ParseWarning = { message: msg };
     if (tok !== undefined) Object.assign(warning, tokenPosition(tok));
     this.pendingWarnings.push(warning);
-    if (this.options.onWarning) {
-      this.options.onWarning(warning);
-    } else if (!this.options.silent) {
+    if (!this._callOnWarning(warning) && !this.options.silent) {
       const loc = tok ? ` at line ${tok.line}, column ${tok.col}` : '';
       console.warn(`CDN strict violation${loc}: ${msg}`);
     }
