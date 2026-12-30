@@ -15,6 +15,7 @@ import { validateItem } from './validator';
 import type { ValidateOptions } from './validation/options';
 import { CborItem } from '../ast/CborItem';
 import { decodeCBOR } from '../cbor/decoder';
+import { OPTION_NAMES, ownOptions } from '../utils/options';
 import { parseCDN } from '../cdn/parser';
 import {
   CddlSemanticError,
@@ -97,7 +98,7 @@ export class CddlSchema {
    */
   format(options?: CddlFormatOptions): string {
     return formatCddl(this.ast, {
-      ...options,
+      ...ownOptions(options, OPTION_NAMES.cddlFormat),
       source: this.source,
       comments: this.comments,
     });

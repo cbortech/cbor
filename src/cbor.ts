@@ -45,6 +45,7 @@ import { Simple as _Simple } from './simple';
 import { CBOR_TAG, Tag as _Tag } from './tag';
 import { concatBytes } from './utils/bytes';
 import { commentEnd, commentMarkerAt } from './utils/comments';
+import { OPTION_NAMES, ownOptions, withDefaults } from './utils/options';
 
 /**
  * Cache for schemas compiled from CDDL source text passed as the `cddl`
@@ -124,7 +125,10 @@ function withItemDepth(
   options: CddlValidateOptions | undefined,
   readOptions: { maxDepth?: number } | undefined
 ): ItemValidateOptions {
-  return { ...options, maxItemDepth: readOptions?.maxDepth };
+  return {
+    ...ownOptions(options, OPTION_NAMES.cddlValidate),
+    maxItemDepth: readOptions?.maxDepth,
+  };
 }
 
 /**
@@ -227,21 +231,28 @@ export class CBOR {
     this.#defaults = defaults ?? {};
   }
 
-  #merge<T extends object>(perCall?: T): CBOROptions & T {
-    return { ...this.#defaults, ...(perCall ?? {}) } as CBOROptions & T;
+  /** The options for a call; `names` are those that the called method has. */
+  #merge<T extends object>(
+    perCall: T | undefined,
+    ...names: (readonly string[])[]
+  ): CBOROptions & T {
+    return withDefaults(this.#defaults, perCall, ...names) as CBOROptions & T;
   }
 
   fromCBOR(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions
   ): CborItem {
-    const node = CBOR.fromCBOR(input, this.#merge(options));
+    const node = CBOR.fromCBOR(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBOR)
+    );
     node._defaults = this.#defaults;
     return node;
   }
 
   fromCDN(text: string, options?: FromCDNOptions): CborItem {
-    const node = CBOR.fromCDN(text, this.#merge(options));
+    const node = CBOR.fromCDN(text, this.#merge(options, OPTION_NAMES.fromCDN));
     node._defaults = this.#defaults;
     return node;
   }
@@ -252,13 +263,16 @@ export class CBOR {
   }
 
   fromJS(value: unknown, options?: FromJSOptions): CborItem {
-    const node = CBOR.fromJS(value, this.#merge(options));
+    const node = CBOR.fromJS(value, this.#merge(options, OPTION_NAMES.fromJS));
     node._defaults = this.#defaults;
     return node;
   }
 
   fromHexDump(text: string, options?: FromHexDumpOptions): CborItem {
-    const node = CBOR.fromHexDump(text, this.#merge(options));
+    const node = CBOR.fromHexDump(
+      text,
+      this.#merge(options, OPTION_NAMES.fromHexDump)
+    );
     node._defaults = this.#defaults;
     return node;
   }
@@ -267,14 +281,20 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions
   ): Generator<CborItem> {
-    for (const item of CBOR.fromCBORSeq(input, this.#merge(options))) {
+    for (const item of CBOR.fromCBORSeq(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
   }
 
   *fromCDNSeq(text: string, options?: FromCDNSeqOptions): Generator<CborItem> {
-    for (const item of CBOR.fromCDNSeq(text, this.#merge(options))) {
+    for (const item of CBOR.fromCDNSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDNSeq)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
@@ -284,7 +304,10 @@ export class CBOR {
     text: string,
     options?: FromHexDumpOptions
   ): Generator<CborItem> {
-    for (const item of CBOR.fromHexDumpSeq(text, this.#merge(options))) {
+    for (const item of CBOR.fromHexDumpSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromHexDump)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
@@ -294,53 +317,74 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions & ToJSOptions
   ): unknown {
-    return CBOR.decode(input, this.#merge(options));
+    return CBOR.decode(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBOR, OPTION_NAMES.toJS)
+    );
   }
 
   *decodeSeq(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToJSOptions
   ): Generator<unknown> {
-    yield* CBOR.decodeSeq(input, this.#merge(options));
+    yield* CBOR.decodeSeq(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toJS)
+    );
   }
 
   *parseSeq(
     text: string,
     options?: FromCDNSeqOptions & ToJSOptions
   ): Generator<unknown> {
-    yield* CBOR.parseSeq(text, this.#merge(options));
+    yield* CBOR.parseSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDNSeq, OPTION_NAMES.toJS)
+    );
   }
 
   encode(value: unknown, options?: FromJSOptions & ToCBOROptions): Uint8Array {
-    return CBOR.encode(value, this.#merge(options));
+    return CBOR.encode(value, this.#merge(options, OPTION_NAMES.fromJS));
   }
 
   compile(
     text: string,
     options?: FromCDNSeqOptions & ToCBOROptions
   ): Uint8Array {
-    return CBOR.compile(text, this.#merge(options));
+    return CBOR.compile(text, this.#merge(options, OPTION_NAMES.fromCDNSeq));
   }
 
   decompile(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToCDNOptions
   ): string {
-    return CBOR.decompile(input, this.#merge(options));
+    return CBOR.decompile(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toCDN)
+    );
   }
 
   toHex(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToHexDumpOptions
   ): string {
-    return CBOR.toHex(input, this.#merge(options));
+    return CBOR.toHex(
+      input,
+      this.#merge(
+        ownOptions(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toHexDump),
+        OPTION_NAMES.fromCBORSeq,
+        OPTION_NAMES.toHexDump,
+        // For the CDN in the comments
+        OPTION_NAMES.toCDN
+      )
+    );
   }
 
   fromHex(
     text: string,
     options?: FromHexDumpOptions & ToCBOROptions
   ): Uint8Array {
-    return CBOR.fromHex(text, this.#merge(options));
+    return CBOR.fromHex(text, this.#merge(options, OPTION_NAMES.fromHexDump));
   }
 
   /**
@@ -351,7 +395,7 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike | string,
     options?: ValidateOptions
   ): ValidateResult {
-    return CBOR.validate(input, this.#merge(options));
+    return CBOR.validate(input, this.#merge(options, OPTION_NAMES.validate));
   }
 
   /** @deprecated Use `decompile()` instead. */
@@ -367,7 +411,11 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions & ToCDNOptions
   ): string {
-    const merged = this.#merge(options);
+    const merged = this.#merge(
+      options,
+      OPTION_NAMES.fromCBOR,
+      OPTION_NAMES.toCDN
+    );
     const node = CBOR.fromCBOR(input, merged);
     node._defaults = this.#defaults;
     return node.toCDN(merged);
@@ -386,7 +434,7 @@ export class CBOR {
     text: string,
     options?: FromCDNOptions & ToCBOROptions
   ): Uint8Array {
-    const merged = this.#merge(options);
+    const merged = this.#merge(options, OPTION_NAMES.fromCDN);
     return CBOR.fromCDN(text, merged).toCBOR(merged);
   }
 
@@ -403,10 +451,14 @@ export class CBOR {
       | (FromCDNOptions & ToJSOptions)
   ): unknown {
     if (typeof arg2 === 'function') {
-      const merged = this.#merge<ToJSOptions>({ reviver: arg2 });
+      const merged = this.#merge<ToJSOptions>(
+        { reviver: arg2 },
+        OPTION_NAMES.fromCDN,
+        OPTION_NAMES.toJS
+      );
       return CBOR.fromCDN(text, merged).toJS(merged);
     }
-    const merged = this.#merge(arg2);
+    const merged = this.#merge(arg2, OPTION_NAMES.fromCDN, OPTION_NAMES.toJS);
     return CBOR.fromCDN(text, merged).toJS(merged);
   }
 
@@ -435,9 +487,11 @@ export class CBOR {
       arg2 === null ||
       (arg2 === undefined && arg3 !== undefined)
     ) {
-      const opts: FromJSOptions & ToCDNOptions = {
-        ...(this.#defaults as FromJSOptions & ToCDNOptions),
-      };
+      const opts: FromJSOptions & ToCDNOptions = this.#merge(
+        undefined,
+        OPTION_NAMES.fromJS,
+        OPTION_NAMES.toCDN
+      );
       if (arg2 === null) {
         opts.replacer = undefined;
       } else if (typeof arg2 === 'function' || Array.isArray(arg2)) {
@@ -446,11 +500,17 @@ export class CBOR {
       if (arg3 !== undefined) opts.indent = resolveSpace(arg3);
       return CBOR.stringify(value, opts);
     }
-    return CBOR.stringify(value, this.#merge(arg2 ?? undefined));
+    return CBOR.stringify(
+      value,
+      this.#merge(arg2 ?? undefined, OPTION_NAMES.fromJS, OPTION_NAMES.toCDN)
+    );
   }
 
   format(text: string, options?: FromCDNOptions & ToCDNOptions): string {
-    return CBOR.format(text, this.#merge(options));
+    return CBOR.format(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDN, OPTION_NAMES.toCDN)
+    );
   }
 
   // ─── Factory methods ────────────────────────────────────────────────────────
@@ -465,9 +525,10 @@ export class CBOR {
 
   /** Parse a CDN text string into an AST node. */
   static fromCDN(text: string, options?: FromCDNOptions): CborItem {
-    const schema = resolveCddl(options?.cddl);
-    const item = parseCDN(text, withERefExtension(options, schema));
-    return assertCddl(item, schema, options?.cddlValidationOptions, options);
+    const own = ownOptions(options, OPTION_NAMES.fromCDN);
+    const schema = resolveCddl(own?.cddl);
+    const item = parseCDN(text, withERefExtension(own, schema));
+    return assertCddl(item, schema, own?.cddlValidationOptions, own);
   }
 
   /**
@@ -509,8 +570,9 @@ export class CBOR {
   ): Generator<CborItem> {
     // Check the options up front so that invalid ones (e.g. CDDL source text)
     // throw even when the sequence turns out to be empty.
-    maxDepthOf(options);
-    const cddlSchema = resolveCddl(options?.cddl);
+    const own = ownOptions(options, OPTION_NAMES.fromCBORSeq);
+    maxDepthOf(own);
+    const cddlSchema = resolveCddl(own?.cddl);
     const bytes =
       input instanceof ArrayBuffer ||
       (typeof SharedArrayBuffer !== 'undefined' &&
@@ -524,16 +586,11 @@ export class CBOR {
     let offset = 0;
     while (offset < bytes.byteLength) {
       const item = decodeCBOR(bytes, {
-        ...options,
+        ...own,
         offset,
         allowTrailing: true,
       });
-      yield assertCddl(
-        item,
-        cddlSchema,
-        options?.cddlValidationOptions,
-        options
-      );
+      yield assertCddl(item, cddlSchema, own?.cddlValidationOptions, own);
       offset = item.end!;
     }
   }
@@ -552,35 +609,26 @@ export class CBOR {
   ): Generator<CborItem> {
     // Resolve up front so invalid CDDL source text throws even when the
     // sequence turns out to be empty.
-    const cddlSchema = resolveCddl(options?.cddl);
+    const own = ownOptions(options, OPTION_NAMES.fromCDNSeq);
+    const cddlSchema = resolveCddl(own?.cddl);
     const items = parseCDNSeq(
       text,
-      withERefExtension(options, cddlSchema) ?? {},
-      (warning) => emitCDNSeqWarning(warning, options)
+      withERefExtension(own, cddlSchema) ?? {},
+      (warning) => emitCDNSeqWarning(warning, own)
     );
     for (const item of items)
-      yield assertCddl(
-        item,
-        cddlSchema,
-        options?.cddlValidationOptions,
-        options
-      );
+      yield assertCddl(item, cddlSchema, own?.cddlValidationOptions, own);
   }
 
   /** Convert a JavaScript value into an AST node. */
   static fromJS(value: unknown, options?: FromJSOptions): CborItem {
+    const own = ownOptions(options, OPTION_NAMES.fromJS);
     // Resolved up front (rather than via checkCddl(), which resolves after
     // conversion) so `options.eRefKeys` can be honored during conversion
     // itself — see `_fromJS()`'s own doc in `js/fromJS.ts`.
-    const schema = resolveCddl(options?.cddl);
-    const item = _fromJS(value, options, schema);
-    return assertCddl(
-      item,
-      schema,
-      options?.cddlValidationOptions,
-      options,
-      options ?? {}
-    );
+    const schema = resolveCddl(own?.cddl);
+    const item = _fromJS(value, own, schema);
+    return assertCddl(item, schema, own?.cddlValidationOptions, own, own ?? {});
   }
 
   /**
@@ -966,7 +1014,11 @@ export class CBOR {
       );
     }
     // Options form: also mirror JSON.stringify root-drop semantics.
-    const opts = arg2 as (FromJSOptions & ToCDNOptions) | undefined;
+    const opts = ownOptions(
+      arg2 as (FromJSOptions & ToCDNOptions) | undefined,
+      OPTION_NAMES.fromJS,
+      OPTION_NAMES.toCDN
+    );
     // Resolved up front (rather than via checkCddl(), which resolves after
     // conversion) so `opts.eRefKeys` can be honored during conversion
     // itself — mirrors `CBOR.fromJS()`; see `_fromJS()`'s own doc.

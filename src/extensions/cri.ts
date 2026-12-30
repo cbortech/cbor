@@ -742,7 +742,7 @@ export class CborTaggedCriExt extends CborTag {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    // As it is: a copy loses what a class instance inherits (getters, methods)
+    // Said already, so without a copy of the options
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
     const inner = this.content as CborArray;
     // Unless it is asked for a literal, the notation of the source is kept
