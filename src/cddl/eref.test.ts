@@ -869,6 +869,116 @@ describe('post-validation e-ref annotation', () => {
     expect(reEncoded.toCDN({ appPrefix: false })).toBe('{0:7,1:{-1:"hello"}}');
   });
 
+  // A number that is encoded as a float must not match an integer key
+  test.each([
+    [1e20, '100000000000000000000', undefined, `{1e20: {"x": 42}}`],
+    [-1e20, '-100000000000000000000', undefined, `{-1e20: {"x": 42}}`],
+    [-0, '0', undefined, `{-0.0: {"x": 42}}`],
+    [1, '1', 'float', `{1.0: {"x": 42.0}}`],
+    // For comparison: these are integers
+    [
+      2 ** 64 - 2048,
+      '18446744073709549568',
+      undefined,
+      `{18446744073709549568: {1: 42}}`,
+    ],
+    [
+      -(2 ** 64),
+      '-18446744073709551616',
+      undefined,
+      `{-18446744073709551616: {1: 42}}`,
+    ],
+    [
+      10n ** 20n,
+      '100000000000000000000',
+      undefined,
+      `{100000000000000000000: {1: 42}}`,
+    ],
+    [1n, '1', undefined, `{1: {1: 42}}`],
+  ] as const)(
+    'MapEntries key %s with the integer key %s in the schema (%s)',
+    (key, literal, encodeIntegerAs, expected) => {
+      const node = CBOR.fromJS(MapEntries.from([[key, { x: 42 }]]), {
+        cddl: `
+          root = {
+            ? ${literal}: { &(x: 1) => int },
+            * float => { x: int / float }
+          }
+        `,
+        encodeIntegerAs,
+      });
+      expect(node.toCBOR()).toEqual(CBOR.fromCDN(expected).toCBOR());
+    }
+  );
+
+  // What the key becomes counts, not the JS value that is given
+  test.each([
+    ['a number that stays an integer', 1, '1', '{1: {1: 42.0}}'],
+    ['a string that becomes an integer', 'one', '1', '{1: {1: 42.0}}'],
+    [
+      'a number that becomes a bignum',
+      5,
+      '18446744073709551616',
+      '{18446744073709551616: {1: 42.0}}',
+    ],
+    ['a bigint that becomes a float', 1n, '1.5', '{1.5: {"x": 42.0}}'],
+    ['a number that becomes a string', 7, '"b"', '{"b": {1: 42.0}}'],
+    [
+      'a number that becomes chunks',
+      7,
+      '(_ "b", "")',
+      '{(_ "b", ""): {1: 42.0}}',
+    ],
+    ['a string that becomes another one', 'a', '"b"', '{"b": {1: 42.0}}'],
+    ['a string that loses its scope', 'b', '"c"', '{"c": {"x": 42.0}}'],
+    ['a string that becomes a float', 'b', '1.5', '{1.5: {"x": 42.0}}'],
+  ] as const)(
+    'MapEntries key converted by an extension: %s',
+    (_, key, converted, expected) => {
+      const node = CBOR.fromJS(MapEntries.from([[key, { x: 42 }]]), {
+        encodeIntegerAs: 'float',
+        extensions: [
+          {
+            fromJS: (value) =>
+              value === key ? CBOR.fromCDN(converted) : undefined,
+          },
+        ],
+        cddl: `
+          root = {
+            ? 1: { &(x: 1) => float },
+            ? 18446744073709551616: { &(x: 1) => float },
+            ? b: { &(x: 1) => float },
+            ? c: any,
+            ? 1.5: any
+          }
+        `,
+      });
+      expect(node.toCBOR()).toEqual(CBOR.fromCDN(expected).toCBOR());
+    }
+  );
+
+  test('a MapEntries key is converted only once', () => {
+    let reads = 0;
+    let calls = 0;
+    const node = CBOR.fromJS(MapEntries.from([[1, { x: 'v' }]]), {
+      get encodeIntegerAs() {
+        reads++;
+        return reads === 1 ? ('int' as const) : ('float' as const);
+      },
+      extensions: [
+        {
+          fromJS(value) {
+            if (value === 1) calls++;
+            return undefined;
+          },
+        },
+      ],
+      cddl: 'root = { 1: { &(x: 1) => tstr } }',
+    });
+    expect(node.toCDN()).toBe(`{1:{e'x':"v"}}`);
+    expect([reads, calls]).toEqual([1, 1]);
+  });
+
   test('a decode -> toJS() -> fromJS() round trip stays byte-exact when a sibling alternative spells the same key a different way', () => {
     // The exact reported bug: `root`'s "raw" alternative has an unnamed
     // literal `1: any` entry at the very same wire position `root`'s

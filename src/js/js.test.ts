@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest';
+import { CBOR } from '../index';
 import { fromJS } from './fromJS';
 import { toJS } from './toJS';
 import { CborUint } from '../ast/CborUint';
@@ -16,6 +17,7 @@ import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
 import { Simple } from '../simple';
+import { bytesToHex } from '../utils/hex';
 
 // ─── fromJS ───────────────────────────────────────────────────────────────────
 
@@ -102,6 +104,37 @@ describe("fromJS — number (integerAs default='int')", () => {
   test('Infinity → CborFloat(Infinity)', () => {
     const node = fromJS(Infinity);
     expect(node).toBeInstanceOf(CborFloat);
+  });
+
+  // The largest and smallest numbers that fit, and the ones next to them
+  test.each([
+    [2 ** 64 - 2048, '1bfffffffffffff800'],
+    [2 ** 64, 'fa5f800000'],
+    [-(2 ** 64), '3bffffffffffffffff'],
+    [-(2 ** 64) - 4096, 'fbc3f0000000000001'],
+    [1e20, 'fb4415af1d78b58c40'],
+    [1e30, 'fb46293e5939a08cea'],
+    [-1e30, 'fbc6293e5939a08cea'],
+    [Number.MAX_VALUE, 'fb7fefffffffffffff'],
+  ])('%d → %s', (value, hex) => {
+    const bytes = CBOR.encode(value);
+    expect(bytesToHex(bytes)).toBe(hex);
+    expect(Number(CBOR.decode(bytes))).toBe(value);
+    expect(CBOR.fromCDN(CBOR.stringify(value)!).toCBOR()).toEqual(bytes);
+    expect(CBOR.encode({ a: [value] })).toEqual(
+      CBOR.fromCDN(`{"a": [${CBOR.stringify(value)}]}`).toCBOR()
+    );
+  });
+
+  test('a map with a large float as a key can be written as JSON', () => {
+    const js = CBOR.fromCDN('{1e30: 2, {-1e20: 1}: [3]}').toJS();
+    expect(js).toBeInstanceOf(MapEntries);
+    expect(JSON.stringify(js)).toBe(
+      '{"1e+30":2,"{-100000000000000000000.0:1}":[3]}'
+    );
+    expect(CBOR.encode(js)).toEqual(
+      CBOR.fromCDN('{1e30: 2, {-1e20: 1}: [3]}').toCBOR()
+    );
   });
 });
 
