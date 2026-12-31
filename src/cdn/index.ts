@@ -16,7 +16,7 @@
 
 import { Tokenizer, type Token, type EdnComment } from './tokenizer';
 import { CdnSyntaxError } from './errors';
-import { positionAt } from '../utils/lines';
+import { readTokens, readTokensLenient } from '../utils/tokenize';
 
 export type { Token, TokenType, EdnComment } from './tokenizer';
 export { CdnSyntaxError } from './errors';
@@ -52,14 +52,7 @@ export interface TokenizeLenientResult extends TokenizeResult {
  * Tokenize CDN text. Throws {@link CdnSyntaxError} on invalid input.
  */
 export function tokenize(text: string): TokenizeResult {
-  const tokenizer = new Tokenizer(text);
-  const tokens: Token[] = [];
-  for (;;) {
-    const tok = tokenizer.consume();
-    if (tok.type === 'EOF') break;
-    tokens.push(tok);
-  }
-  return { tokens, comments: tokenizer.comments };
+  return readTokens(new Tokenizer(text));
 }
 
 /**
@@ -69,33 +62,5 @@ export function tokenize(text: string): TokenizeResult {
  * the failure is reported in `error`.
  */
 export function tokenizeLenient(text: string): TokenizeLenientResult {
-  const tokenizer = new Tokenizer(text);
-  const tokens: Token[] = [];
-  try {
-    for (;;) {
-      const tok = tokenizer.consume();
-      if (tok.type === 'EOF') break;
-      tokens.push(tok);
-    }
-    return { tokens, comments: tokenizer.comments };
-  } catch (e) {
-    const error =
-      e instanceof CdnSyntaxError
-        ? e
-        : new CdnSyntaxError(e instanceof Error ? e.message : String(e));
-    const start = tokenizer.lastEndOffset;
-    if (start < text.length) {
-      const { line, column: col } = positionAt(text, start);
-      tokens.push({
-        type: 'ERROR',
-        value: text.slice(start),
-        raw: text.slice(start),
-        line,
-        col,
-        offset: start,
-        endOffset: text.length,
-      });
-    }
-    return { tokens, comments: tokenizer.comments, error };
-  }
+  return readTokensLenient(new Tokenizer(text), text, CdnSyntaxError);
 }

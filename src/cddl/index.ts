@@ -11,6 +11,7 @@
 import { CddlTokenizer, type CddlComment, type CddlToken } from './tokenizer';
 import { CddlSyntaxError } from './errors';
 import { compile, CddlSchema, type CompileOptions } from './schema';
+import { readTokens, readTokensLenient } from '../utils/tokenize';
 
 export type { CddlToken, CddlTokenType, CddlComment } from './tokenizer';
 export {
@@ -94,14 +95,7 @@ export interface TokenizeLenientResult extends TokenizeResult {
  * Tokenize CDDL text. Throws {@link CddlSyntaxError} on invalid input.
  */
 export function tokenize(text: string): TokenizeResult {
-  const tokenizer = new CddlTokenizer(text);
-  const tokens: CddlToken[] = [];
-  for (;;) {
-    const tok = tokenizer.consume();
-    if (tok.type === 'EOF') break;
-    tokens.push(tok);
-  }
-  return { tokens, comments: tokenizer.comments };
+  return readTokens(new CddlTokenizer(text));
 }
 
 /**
@@ -111,42 +105,5 @@ export function tokenize(text: string): TokenizeResult {
  * the failure is reported in `error`.
  */
 export function tokenizeLenient(text: string): TokenizeLenientResult {
-  const tokenizer = new CddlTokenizer(text);
-  const tokens: CddlToken[] = [];
-  try {
-    for (;;) {
-      const tok = tokenizer.consume();
-      if (tok.type === 'EOF') break;
-      tokens.push(tok);
-    }
-    return { tokens, comments: tokenizer.comments };
-  } catch (e) {
-    const error =
-      e instanceof CddlSyntaxError
-        ? e
-        : new CddlSyntaxError(e instanceof Error ? e.message : String(e));
-    const start = tokenizer.lastEndOffset;
-    if (start < text.length) {
-      let line = 1;
-      let col = 1;
-      for (let i = 0; i < start; i++) {
-        if (text[i] === '\n') {
-          line++;
-          col = 1;
-        } else {
-          col++;
-        }
-      }
-      tokens.push({
-        type: 'ERROR',
-        value: text.slice(start),
-        raw: text.slice(start),
-        line,
-        col,
-        offset: start,
-        endOffset: text.length,
-      });
-    }
-    return { tokens, comments: tokenizer.comments, error };
-  }
+  return readTokensLenient(new CddlTokenizer(text), text, CddlSyntaxError);
 }
