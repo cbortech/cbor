@@ -11,6 +11,7 @@ import { positionAt } from '../utils/lines';
 import { CddlSyntaxError } from './errors';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
+import { textEncoder } from '../utils/utf8';
 
 export type CddlTokenType =
   | 'ID'
@@ -84,10 +85,6 @@ export interface CddlComment {
   line: number;
   col: number;
 }
-
-// Shared codec instance — constructing TextEncoder per token is measurably
-// expensive in hot parsing paths (same pattern as cdn/parser.ts).
-const textEncoder = new TextEncoder();
 
 const isDigit = (c: string): boolean => c >= '0' && c <= '9';
 const isHexDigit = (c: string): boolean =>

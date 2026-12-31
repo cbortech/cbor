@@ -33,9 +33,7 @@ import { isMultiWordText } from '../cdn/serializing/multiWord';
 import { pushAll } from '../utils/arrays';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
-import { utf8Lenient } from '../utils/utf8';
-
-const textEncoder = new TextEncoder();
+import { textEncoder, utf8Lenient } from '../utils/utf8';
 let didWarnCborEdnTextStringFormat = false;
 
 /** CBOR Major Type 3 — definite-length UTF-8 text string. */

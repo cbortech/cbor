@@ -13,7 +13,7 @@ import { CborUint } from '../ast/CborUint';
 import { CborFloat } from '../ast/CborFloat';
 import { decodeCBOR, isDecodeError, isTooDeepError } from '../cbor/decoder';
 import { tooDeepMessage } from '../ast/nesting';
-import { utf8Strict } from '../utils/utf8';
+import { textEncoder, utf8Strict } from '../utils/utf8';
 import { textValue, byteValue, intValueOf, describeInt } from './equal';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
 
@@ -52,8 +52,6 @@ export type ControlHandler = (
   path: Path,
   node: CddlNodeBase
 ) => boolean;
-
-const textEncoder = new TextEncoder();
 
 /** Synthesize a literal value for computed operators (.plus, .cat). */
 const synthValue = (
