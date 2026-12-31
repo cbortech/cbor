@@ -8,7 +8,6 @@ import {
   formatCdnText,
   hexDumpToCdnText,
   type Conversion,
-  type DecodedCdn,
 } from './convert';
 import { createEditor, selectRange, setEditorText } from './editor/editor';
 import { cdnHighlight } from './editor/cdn-highlight';
@@ -69,17 +68,22 @@ let conversion: Conversion = { ok: true, empty: true };
 // Warning message originating from hex/file CBOR input (not the CDN parse).
 // Shown in the status bar when there are no CDN-conversion warnings.
 let hexParseWarning: string | null = null;
-// Set to true while setEditorText is called programmatically from hex input so
-// that onDocChanged does not prematurely clear hexParseWarning.
-let _programmaticEdit = false;
 // Set to true while renderBytesPane() syncs hexEditEditor's document from
-// `bytes` (i.e. the Edit tab isn't focused, so nothing the user typed is
-// being echoed back). Without this, that sync — a real CodeMirror doc
+// `bytes` (i.e. nothing the user typed there is kept, see keepsHexEditText(), so
+// nothing is being echoed back). Without this, that sync — a real CodeMirror doc
 // change, unlike assigning a plain <textarea>.value — would itself trigger
 // hexEditEditor's onDocChanged, reconvert the very bytes it was just set
 // from, and overwrite the main CDN editor: a feedback loop with no
 // informational value (see hexEditEditor's onDocChanged below).
 let _programmaticHexEdit = false;
+// Whether the CDN text was converted from bytes: from the Edit tab, a file, or
+// hex pasted onto the hex view. Any other text, e.g. typed or an example, has
+// comments and spellings that the bytes don't, so it must never be converted
+// from them.
+let cdnIsFromBytes = false;
+// Whether the Edit tab has hex as typed there, which may be newer than the CDN
+// text or invalid, rather than the bytes of the CDN.
+let hexIsTyped = false;
 
 const hexView = new HexView(hexviewEl, {
   onSelectBytes(byteStart) {
@@ -94,6 +98,19 @@ function showsHexView(): boolean {
   return mode === 'annotated' || mode === 'plain';
 }
 
+/**
+ * Whether the text of the Edit tab must be left as it is: while hex is being
+ * typed, before it is converted, or if it can't be. Focus alone isn't enough,
+ * as the text could be older than the CDN: dropping a file doesn't move the
+ * focus.
+ */
+function keepsHexEditText(): boolean {
+  return (
+    hexIsTyped &&
+    (hexEditEditor.hasFocus || convertHexEditText.pending() || !conversion.ok)
+  );
+}
+
 function warningSummary(messages: readonly string[]): string | null {
   if (messages.length === 0) return null;
   return `${messages.length} warning${messages.length === 1 ? '' : 's'} — ${messages[0]!}`;
@@ -105,7 +122,11 @@ function clearBytesPane(hint: string): void {
   exportBtnEl.title = 'Save as a .cbor file';
   hexView.renderEmpty(hint);
   jsViewEl.textContent = '';
-  if (!hexEditEditor.hasFocus) syncHexEditText('');
+  if (!keepsHexEditText()) {
+    syncHexEditText('');
+    // The CDN may not be empty, so it must not be converted from this
+    cdnIsFromBytes = false;
+  }
   hexEditEditor.dispatch({ effects: setHexEditModel.of(null) });
 }
 
@@ -157,7 +178,7 @@ function renderBytesPane(): void {
     } catch (e) {
       jsViewEl.textContent = errorMessage(e);
     }
-  } else if (mode === 'edit' && !hexEditEditor.hasFocus) {
+  } else if (mode === 'edit' && !keepsHexEditText()) {
     syncHexEditText(bytesToHexString(bytes));
   }
 }
@@ -183,9 +204,11 @@ function update(text: string): void {
 
 const debouncedUpdate = debounce(update, 200);
 
-/** Show why input other than the CDN text, e.g. a file, can't be converted. */
-function showConversionError(error: unknown): void {
+/** Show why hex or a file can't be converted. The CDN text stays as it is. */
+function showConversionError(error: unknown, isFromEditTab: boolean): void {
   debouncedUpdate.cancel();
+  convertHexEditText.cancel();
+  if (!isFromEditTab) hexIsTyped = false;
   conversion = { ok: false, error };
   renderBytesPane();
 }
@@ -209,7 +232,12 @@ const editor = createEditor(
   initialText,
   {
     onDocChanged(text) {
-      if (!_programmaticEdit) hexParseWarning = null;
+      // Typed text, unless setCdnText() says otherwise right after this. It is
+      // newer than any hex still waiting to be converted.
+      hexParseWarning = null;
+      cdnIsFromBytes = false;
+      hexIsTyped = false;
+      convertHexEditText.cancel();
       if (text.trim() === '') resetExamples();
       debouncedUpdate(text);
     },
@@ -224,21 +252,37 @@ const editor = createEditor(
   [cdnHighlight, createCdnLinter(activeCddlSchema)]
 );
 
-/** Set editor text from an external hex/file source, preserving hexParseWarning. */
-function applyDecoded({ cdn, warnings }: DecodedCdn): void {
-  hexParseWarning = warningSummary(warnings);
-  _programmaticEdit = true;
-  setEditorText(editor, cdn);
-  _programmaticEdit = false;
+/**
+ * Replace the CDN text by an example, a file, or what bytes were converted to
+ * (`decoded`), and show it now rather than after the debounce. All that is still
+ * waiting is older, and dropped. None of this can be left to `onDocChanged`:
+ * replacing an empty text by an empty one doesn't fire it.
+ */
+function setCdnText(
+  text: string,
+  decoded?: { warnings: string[]; isFromEditTab: boolean }
+): void {
+  const keepsTypedHex = hexIsTyped && decoded?.isFromEditTab === true;
+  setEditorText(editor, text);
+  debouncedUpdate.cancel();
+  convertHexEditText.cancel();
+  hexParseWarning = warningSummary(decoded?.warnings ?? []);
+  cdnIsFromBytes = decoded !== undefined;
+  hexIsTyped = keepsTypedHex;
+  // Not `text`: the editor normalizes line endings, which offsets depend on
+  update(editor.state.doc.toString());
 }
 
-function convertHexDump(text: string): void {
+function convertHexDump(text: string, isFromEditTab: boolean): void {
   try {
-    applyDecoded(
-      hexDumpToCdnText(text, readFormatOptions(), activeCddlSchema())
+    const { cdn, warnings } = hexDumpToCdnText(
+      text,
+      readFormatOptions(),
+      activeCddlSchema()
     );
+    setCdnText(cdn, { warnings, isFromEditTab });
   } catch (e) {
-    showConversionError(e);
+    showConversionError(e, isFromEditTab);
   }
 }
 
@@ -293,14 +337,10 @@ initPaneDivider(el('cddl-divider'), cddlPaneEl, cdnPane);
 // Editable hex dump, colored and hover-hinted the same way as the read-only
 // Hex tab once it parses (see hex-edit-highlight.ts) — the coloring model
 // is kept fresh independently, in renderBytesPane().
-function runHexEditConversion(text: string): void {
-  if (text.trim() === '') {
-    setEditorText(editor, '');
-    return;
-  }
-  convertHexDump(text);
-}
-const convertHexEditText = debounce(runHexEditConversion, 300);
+const convertHexEditText = debounce(
+  (text: string) => convertHexDump(text, true),
+  300
+);
 
 const hexEditEditor = createEditor(
   bytesEditHostEl,
@@ -313,6 +353,9 @@ const hexEditEditor = createEditor(
       // _programmaticHexEdit's own comment for why this guard exists at
       // all (a plain <textarea> wouldn't have needed it).
       if (_programmaticHexEdit) return;
+      hexIsTyped = true;
+      // An update for older CDN text would replace the hex
+      debouncedUpdate.cancel();
       convertHexEditText(text);
     },
   },
@@ -327,6 +370,7 @@ const hexEditEditor = createEditor(
 /** Set hexEditEditor's document without triggering its own onDocChanged
  * reconversion — see _programmaticHexEdit. */
 function syncHexEditText(text: string): void {
+  hexIsTyped = false;
   _programmaticHexEdit = true;
   setEditorText(hexEditEditor, text);
   _programmaticHexEdit = false;
@@ -337,18 +381,30 @@ hexviewEl.addEventListener('paste', (e) => {
   const text = e.clipboardData?.getData('text/plain');
   if (!text) return;
   e.preventDefault();
-  convertHexDump(text);
+  convertHexDump(text, false);
 });
 
 /**
- * Convert and lint the CDN again although it hasn't changed, but what it
+ * Convert and lint again although no text has changed, but what the conversion
  * depends on has: the enabled extensions, or the active schema that resolves
- * `e'...'`. `forceLinting()` alone is a no-op unless a lint run is already
- * pending — dispatch `refreshCdnLint` first so it actually has one to run
- * immediately — see `cdn-lint.ts`'s doc.
+ * `e'...'` — otherwise the editor's own squiggle for an unresolved `e'name'`
+ * would go stale the moment the schema that resolves it becomes active (or
+ * inactive).
+ *
+ * With the Edit tab open, its hex is converted rather than the CDN, as names
+ * and app-strings in the CDN depend on these, too. Only if the hex was typed or
+ * the CDN comes from bytes: any other text would lose its comments and
+ * spellings. In another tab, the text of the Edit tab may be older than the CDN
+ * (see renderBytesPane()).
+ *
+ * `forceLinting()` alone is a no-op unless a lint run is already pending —
+ * dispatch `refreshCdnLint` first so it actually has one to run immediately —
+ * see `cdn-lint.ts`'s doc.
  */
-function refreshCdnPane(): void {
-  update(editor.state.doc.toString());
+function refreshConversion(): void {
+  if (mode === 'edit' && (hexIsTyped || cdnIsFromBytes))
+    convertHexDump(hexEditEditor.state.doc.toString(), true);
+  else update(editor.state.doc.toString());
   editor.dispatch({ effects: refreshCdnLint.of(null) });
   forceLinting(editor);
 }
@@ -357,7 +413,7 @@ function refreshCdnPane(): void {
 
 initTheme();
 initFormatPopover();
-initExtensionsPopover(refreshCdnPane);
+initExtensionsPopover(refreshConversion);
 resetExamples = initExamples((example) => {
   // An example is a CDN/CDDL pair: load both. The schema compiles right
   // away, but validation only runs while the CDDL pane is open. Convert
@@ -395,9 +451,7 @@ resetExamples = initExamples((example) => {
     // it alone. Not persisted to `?cddl=` either — see Example.showsCddl.
     cddlPane?.setOpen(true);
   }
-  setEditorText(editor, example.cdn);
-  debouncedUpdate.cancel();
-  update(example.cdn);
+  setCdnText(example.cdn);
 });
 initModeTabs((next) => {
   mode = next;
@@ -407,48 +461,6 @@ initModeTabs((next) => {
 });
 
 // ── CDDL pane ────────────────────────────────────────────────────────────────
-
-// The CDN pane's own conversion *and* its linter (see `createCdnLinter()`
-// above) both consult `cddlPane.isOpen()`/`getSchema()` to register
-// `e'...'`; refresh both whenever either could have changed, even though
-// the CDN text itself didn't — otherwise the editor's own squiggle for an
-// unresolved `e'name'` would go stale the moment the schema that resolves
-// it becomes active (or inactive).
-function refreshForSchemaChange(): void {
-  // Captured *before* update() below: while the Edit tab is active and
-  // unfocused, renderBytesPane() (called from inside update()) syncs
-  // hexEditEditor's own text from the *new* conversion's bytes — e.g. the
-  // cpa999 fallback bytes a schema that just went away leaves behind, not
-  // what the reader actually typed. Reading hexEditEditor's text only
-  // *after* update() would already be reading that overwritten value,
-  // silently replacing the reader's real input with it. So this is read
-  // first, and used (not re-read) below regardless of what update() did
-  // to the editor in between.
-  const preservedHexText =
-    mode === 'edit' ? hexEditEditor.state.doc.toString() : null;
-  refreshCdnPane();
-  // The Edit tab's own hex → CDN conversion (hexDumpToCdnText, driven by
-  // hexEditEditor's text, not the CDN editor's) has the same `e'...'`
-  // annotation dependency but isn't reached by anything above — refresh
-  // it too, immediately rather than through its usual debounce. Only
-  // while it's the active tab: hexEditEditor's text is otherwise stale
-  // (renderBytesPane() only keeps it in sync with `bytes` while it *is*
-  // the active tab — see its own `mode === 'edit'` branch), so reconverting
-  // it here regardless of `mode` could stomp the CDN editor with a
-  // reconversion of hex the reader isn't even looking at anymore.
-  if (preservedHexText !== null) {
-    // Undo whatever update() above just did to hexEditEditor's own text
-    // (see preservedHexText's own comment) before reconverting it — the
-    // reader's real input, not a stale reflection of the old schema's
-    // conversion result, is what the new schema state must be applied to.
-    // Empty is a legitimate value of that input too (runHexEditConversion
-    // has its own branch for it, clearing the CDN editor to match) — not
-    // exempted here, or a reader who'd just cleared the field right
-    // before toggling would see it silently repopulated instead.
-    syncHexEditText(preservedHexText);
-    runHexEditConversion(preservedHexText);
-  }
-}
 
 cddlPane = initCddlPane({
   cdnEditor: editor,
@@ -466,13 +478,13 @@ cddlPane = initCddlPane({
   // the examples selection stale, same as importing CDN or CBOR.
   onImported: () => resetExamples(),
   onToggle: writeCddlOpenParam,
-  onSchemaChanged: refreshForSchemaChange,
+  onSchemaChanged: refreshConversion,
 });
 // Opening the pane on load (`initiallyOpen`, e.g. a shared e'...' link)
 // already fired onSchemaChanged from inside initCddlPane() — before
 // `cddlPane` was assigned, so activeCddlSchema() still saw no schema and the
 // conversion and lint ran without e'...'. Rerun them now that it's set.
-if (cddlPane.isOpen()) refreshForSchemaChange();
+if (cddlPane.isOpen()) refreshConversion();
 
 el('format-btn').addEventListener('click', () => {
   const text = editor.state.doc.toString();
@@ -512,7 +524,7 @@ function importCdnFile(file: File): void {
     .text()
     .then((text) => {
       resetExamples();
-      setEditorText(editor, text);
+      setCdnText(text);
     })
     .catch((e: unknown) => {
       setStatus('error', errorMessage(e));
@@ -536,15 +548,15 @@ function importCborFile(file: File): void {
   file
     .arrayBuffer()
     .then((buf) => {
-      const decoded = cborToCdnText(
+      const { cdn, warnings } = cborToCdnText(
         new Uint8Array(buf),
         readFormatOptions(),
         activeCddlSchema()
       );
       resetExamples();
-      applyDecoded(decoded);
+      setCdnText(cdn, { warnings, isFromEditTab: false });
     })
-    .catch(showConversionError);
+    .catch((e: unknown) => showConversionError(e, false));
 }
 
 initFileImport(
@@ -590,4 +602,4 @@ el('copy-install').addEventListener('click', (e) => {
 });
 
 // Initial render.
-update(initialText);
+update(editor.state.doc.toString());

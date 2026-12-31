@@ -202,10 +202,20 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
     opts.onSchemaChanged();
   }
 
+  const debouncedApplySchema = debounce(applySchema, 200);
+
+  /** Replace the text, and apply it now rather than after the debounce. */
+  function loadSchema(text: string): void {
+    setEditorText(editor, text);
+    debouncedApplySchema.cancel();
+    // Not `text`: the editor normalizes line endings, which offsets depend on
+    applySchema(editor.state.doc.toString());
+  }
+
   const editor = createEditor(
     el('cddl-editor'),
     opts.initialCddl,
-    { onDocChanged: debounce(applySchema, 200) },
+    { onDocChanged: debouncedApplySchema },
     [cddlHighlight, cddlLinter]
   );
 
@@ -274,10 +284,7 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
       .text()
       .then((text) => {
         opts.onImported();
-        setEditorText(editor, text);
-        // Now rather than waiting for the editor debounce so the status
-        // line reflects the imported schema immediately.
-        applySchema(text);
+        loadSchema(text);
       })
       .catch((e: unknown) => {
         setStatus('error', errorMessage(e));
@@ -305,13 +312,9 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
     isOpen: () => !paneEl.hidden,
     getText: () => editor.state.doc.toString(),
     getSchema: () => schema,
-    setText: (text) => {
-      setEditorText(editor, text);
-      // Now rather than waiting for the editor's debounce, so a conversion
-      // update racing in from the CDN side validates against the new
-      // schema, not the previous one.
-      applySchema(text);
-    },
+    // Applied now, so a conversion update racing in from the CDN side
+    // validates against the new schema, not the previous one.
+    setText: loadSchema,
     setOpen,
     revalidate,
   };
