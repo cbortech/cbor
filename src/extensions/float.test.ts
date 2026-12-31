@@ -25,6 +25,7 @@ import type { CborExtension } from './types';
 import { CborFloat, type FloatPrecision } from '../ast/CborFloat';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { CborArray } from '../ast/CborArray';
+import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborItem } from '../ast/CborItem';
 import { CborMap } from '../ast/CborMap';
@@ -287,6 +288,27 @@ describe('float — narrowing conversions', () => {
     expect((v as CborFloat).precision).toBe('half');
   });
 
+  test.each([
+    ["float'7f800001'_1", 'f97e01'],
+    ["float'ffa02000'_1", 'f9ff01'],
+    ["float'7ff1c0c0f8ffffff'_1", 'f97e71'],
+    ["float'7ff2013c00800082'_1", 'f97e81'],
+    ["float'fff0000000000001'_2", 'faffc00000'],
+    ["float'7ff1c0c0f8ffffff'_2", 'fa7fce0607'],
+  ])('%s is always the same quiet NaN', (text, cbor) => {
+    // Again and again, as an engine may optimize the code at some point
+    const node = parseCDN(text, { extensions: [float] });
+    for (let i = 0; i < 2000; i++) {
+      const parsed = parseCDN(text, { extensions: [float] });
+      if (hex(parsed.toCBOR()) !== cbor) expect.fail(`${i}: ${text}`);
+    }
+    const sequence = text.replace("'", "<<h'").replace("'_", "'>>_");
+    const other = parseCDN(sequence, { extensions: [float] });
+    for (let i = 0; i < 2000; i++)
+      if (hex(other.toCBOR()) !== cbor) expect.fail(`${i}: ${sequence}`);
+    expect(hex(node.toCBOR())).toBe(cbor);
+  });
+
   test("float'40490fdb'_1 warns (π as float32 is lossy as float16)", () => {
     // π ≈ 3.14159265 cannot be exactly represented as float16
     expect(() =>
@@ -323,6 +345,162 @@ describe("float — sequence form float<<h'...'>>", () => {
   test("float<<h'7fc00000'>> → FA 7FC00000 (float32 quiet NaN)", () => {
     const v = parseCDN("float<<h'7fc00000'>>", { extensions: [float] });
     expect(hex(v.toCBOR())).toBe('fa7fc00000');
+  });
+
+  describe('with an encoding indicator', () => {
+    const extensions = [same];
+
+    test.each([
+      ['3c00', '_1', 'f93c00'],
+      ['3c00', '_2', 'fa3f800000'],
+      ['3c00', '_3', 'fb3ff0000000000000'],
+      ['3fc00000', '_1', 'f93e00'],
+      ['3fc00000', '_3', 'fb3ff8000000000000'],
+      ['3ff8000000000000', '_1', 'f93e00'],
+      ['3ff8000000000000', '_2', 'fa3fc00000'],
+      ['8000', '_2', 'fa80000000'],
+      ['7c00', '_3', 'fb7ff0000000000000'],
+      ['7f82', '_2', 'fa7ff04000'],
+      ['fc01', '_3', 'fbfff0040000000000'],
+    ])('%s with %s is encoded like float', (bits, indicator, cbor) => {
+      const sequence = `float<<h'${bits}'>>${indicator}`;
+      const string = `float'${bits}'${indicator}`;
+      for (const text of [
+        sequence,
+        string,
+        `same<<float'${bits}'>>${indicator}`,
+        `same<<${sequence}>>`,
+        `same<<same<<float'${bits}'>>>>${indicator}`,
+      ]) {
+        const node = CBOR.fromCDN(text, { extensions });
+        expect(hex(node.toCBOR())).toBe(cbor);
+        const cdn = node.toCDN();
+        expect(hex(CBOR.fromCDN(cdn, { extensions }).toCBOR())).toBe(cbor);
+        expect(
+          hex(CBOR.fromCDN(node.toCDN({ appPrefix: false })).toCBOR()).length
+        ).toBe(cbor.length);
+      }
+      expect(CBOR.fromCDN(sequence).toCDN()).toBe(sequence);
+      expect(CBOR.fromCDN(`[24(<<${sequence}>>)]`).toCBOR()).toEqual(
+        CBOR.fromCDN(`[24(<<${string}>>)]`).toCBOR()
+      );
+    });
+
+    test.each([
+      ["same<<float'3c00'>>_2", "same<<float'3c00'>>_2"],
+      ["same<<float'3c00'>>_1", "float'3c00'"], // Nothing is changed by it
+      ["same<<float'3c00'>>", "float'3c00'"],
+      ['same<<same<<1.5>>>>_3', 'same<<same<<1.5>>>>_3'],
+      ['same<<same<<1.5>>_2>>', 'same<<1.5>>_2'],
+    ])('%s is written as %s', (text, expected) => {
+      const node = CBOR.fromCDN(text, { extensions });
+      expect(node.toCDN()).toBe(expected);
+      expect(node.toCDN({ preserveAll: true })).toBe(expected);
+    });
+
+    test.each([
+      ['7f800001', '_1', '_2', 'fa7fc02000'],
+      ['7f800001', '_1', '_3', 'fb7ff8040000000000'],
+      ['7ff0000020000000', '_2', '_3', 'fb7ff8000020000000'],
+      ['7ff0000000000001', '_1', '_2', 'fa7fc02000'],
+      ['7f82', '_3', '_1', 'f97f82'],
+      ['7c01', '_2', '_1', 'f97e01'],
+      ['3f800001', '_1', '_3', 'fb3ff0000000000000'], // Not exact
+      // The payload is lost, also for tag 1, which looks at the value as well
+      ['7fc00100', '_1', '_2', 'fa7fc00000'],
+      ['ffc00100', '_1', '_3', 'fbfff8000000000000'],
+      ['7ff8000100000000', '_1', '_2', 'fa7fc00000'],
+      ['7ff8000000000001', '_2', '_3', 'fb7ff8000000000000'],
+    ])('%s with %s and then %s', (bits, first, second, cbor) => {
+      const options = { extensions, strict: false, onWarning: () => {} };
+      const [string, sequence, outer] = [
+        `float'${bits}'${first}`,
+        `float<<h'${bits}'>>${first}`,
+        `same<<float'${bits}'>>${first}`,
+      ];
+      for (const inner of [
+        string,
+        sequence,
+        outer,
+        `${string}, ${sequence}`,
+        `${sequence}, ${string}`,
+      ]) {
+        const node = CBOR.fromCDN(`same<<${inner}>>${second}`, options);
+        expect(hex(node.toCBOR())).toBe(cbor);
+        expect(node.toJS()).toBe(CBOR.fromCDN(string, options).toJS());
+        const tagged = CBOR.fromCDN(`1(same<<${inner}>>${second})`, options);
+        expect(hex(tagged.toCBOR())).toBe('c1' + cbor);
+      }
+    });
+
+    test('applies to what an extension has made of the literal', () => {
+      const narrow: CborExtension = {
+        appStringPrefixes: ['narrow'],
+        parseAppSequence: (_prefix, [item]) => {
+          (item as CborFloat).precision = 'half';
+          return item!;
+        },
+      };
+      const node = CBOR.fromCDN("narrow<<float'7f800001'>>_2", {
+        extensions: [narrow],
+      });
+      expect(hex(node.toCBOR())).toBe('fa7fc02000');
+    });
+
+    test('is not undone by a later change of the width and back', () => {
+      const node = CBOR.fromCDN("float<<h'7f800001'>>_1") as CborFloat;
+      node.precision = 'single';
+      expect(hex(node.toCBOR())).toBe('fa7fc02000');
+      node.precision = 'half';
+      expect(hex(node.toCBOR())).toBe('f97e01');
+      expect(node.toCDN()).toBe("float<<h'7f800001'>>_1");
+    });
+
+    test('is rounded if the value does not fit and strict is false', () => {
+      const text = "float<<h'3f800001'>>_1";
+      expect(() => CBOR.fromCDN(text)).toThrow(/cannot be exactly/);
+      const onWarning = vi.fn();
+      const node = CBOR.fromCDN(text, { strict: false, onWarning });
+      expect(onWarning).toHaveBeenCalledTimes(1);
+      expect(hex(node.toCBOR())).toBe('f93c00');
+    });
+
+    test('that no float can have is ignored if strict is false', () => {
+      const text = "float<<h'3c00'>>_0";
+      expect(() => CBOR.fromCDN(text)).toThrow(/not valid for a float/);
+      const node = CBOR.fromCDN(text, { strict: false, onWarning: () => {} });
+      expect(hex(node.toCBOR())).toBe('f93c00');
+    });
+
+    // Not `Buffer` itself, which browsers don't have
+    class SharedBytes extends Uint8Array {
+      override slice(start?: number, end?: number): Uint8Array<ArrayBuffer> {
+        return this.subarray(start, end) as Uint8Array<ArrayBuffer>;
+      }
+    }
+
+    test.each([
+      ['Uint8Array', Uint8Array],
+      ['one like a Buffer, whose slice() shares its memory', SharedBytes],
+    ])('a later change of the bytes has no effect: %s', (_name, Bytes) => {
+      for (const [bits, indicator, cbor] of [
+        [[0x7f, 0x82], '', 'f97f82'],
+        [[0x7f, 0x82], '_2', 'fa7ff04000'],
+        [[0x7f, 0x80, 0, 1], '', 'fa7f800001'],
+        [[0x3e, 0], '', 'f93e00'],
+      ] as const) {
+        const bytes = new Bytes(bits);
+        const capture: CborExtension = {
+          appStringPrefixes: ['bits'],
+          parseAppString: () => new CborByteString(bytes),
+        };
+        const node = CBOR.fromCDN(`float<<bits''>>${indicator}`, {
+          extensions: [capture],
+        });
+        bytes.fill(0);
+        expect(hex(node.toCBOR())).toBe(cbor);
+      }
+    });
   });
 });
 
@@ -2537,15 +2715,80 @@ describe('float — changed after parsing', () => {
     });
   });
 
-  test("the width of float'...', which its encoding doesn't follow", () => {
-    for (const text of ["float'7e01'", "float'3e00'"]) {
+  test.each([
+    ["float'3e00'", 'fb3ff8000000000000', '1.5_3'],
+    ["float'3e00'_1", 'fb3ff8000000000000', '1.5_3'],
+    ["float<<h'3e00'>>", 'fb3ff8000000000000', '1.5_3'],
+    ["float'7e01'", 'fb7ff8040000000000', "float'7ff8040000000000'_3"],
+    ["float'fc01'", 'fbfff0040000000000', "float'fff0040000000000'_3"],
+    ["float'7f800001'", 'fb7ff0000020000000', "float'7ff0000020000000'_3"],
+  ])('the width of %s', (text, cbor, cdn) => {
+    const node = CBOR.fromCDN(text) as CborFloat;
+    const { precision } = node;
+    node.precision = 'double';
+    expect(hex(node.toCBOR())).toBe(cbor);
+    expect(node.toCDN()).toBe(cdn);
+    expect(node.toCDN(all)).toBe(cdn);
+    expect(hex(CBOR.fromCDN(node.toCDN()).toCBOR())).toBe(cbor);
+    // And back again
+    node.precision = precision;
+    expect(node.toCDN()).toBe(text);
+    expect(node.toCBOR()).toEqual(CBOR.fromCDN(text).toCBOR());
+  });
+
+  test("the width of float'...' is removed", () => {
+    const node = CBOR.fromCDN("float'3e00'") as CborFloat;
+    node.precision = undefined;
+    expect(hex(node.toCBOR())).toBe('f93e00');
+    expect(node.toCDN()).toBe("float'3e00'"); // It means the same
+    const wide = CBOR.fromCDN("float'3fc00000'") as CborFloat;
+    wide.precision = undefined;
+    expect(hex(wide.toCBOR())).toBe('f93e00');
+    expect(wide.toCDN()).toBe('1.5');
+  });
+
+  test.each([
+    ["float'7f82'", 'f97f82', 'fb7ffe080000000000'],
+    ["float'7f800001'", 'fa7f800001', 'fb7ff0000020000000'],
+    ["float'7ff0000000000001'", 'fb7ff0000000000001', 'fb7ff0000000000001'],
+  ])(
+    '%s behind a `Proxy` that wraps all objects, or inherited',
+    (text, cbor, wide) => {
+      const wrapping: ProxyHandler<CborFloat> = {
+        get(target, key, receiver) {
+          const value: unknown = Reflect.get(target, key, receiver);
+          return value && typeof value === 'object'
+            ? new Proxy(value, {})
+            : value;
+        },
+      };
       const node = CBOR.fromCDN(text) as CborFloat;
-      node.precision = 'double';
-      expect(hex(node.toCBOR())).toBe('f9' + text.slice(6, -1));
-      expect(node.toCDN()).toBe(text);
-      expect(node.toCDN(always)).toBe(text + '_1');
-      expect(node.toCDN(never)).toBe(text);
+      const { precision } = node;
+      const inherit = (from: CborFloat) => Object.create(from) as CborFloat;
+      const wrap = (inner: CborFloat) => new Proxy(inner, wrapping);
+      for (const make of [
+        wrap,
+        inherit,
+        () => wrap(inherit(node)),
+        () => inherit(wrap(node)),
+        () => wrap(inherit(wrap(inherit(node)))),
+      ]) {
+        const other = make(node);
+        expect(hex(other.toCBOR())).toBe(cbor);
+        expect(other.toCDN()).toBe(text);
+        expect(other.toCDN({ floatFormat: 'app-extension' })).toBe(text);
+        other.precision = 'double';
+        expect(hex(other.toCBOR())).toBe(wide);
+        node.precision = precision;
+      }
     }
+  );
+
+  test("the read-only value of float'...', if it is changed anyway", () => {
+    const node = CBOR.fromCDN("float'3e00'") as CborFloat;
+    Reflect.set(node, 'value', 2);
+    expect(hex(node.toCBOR())).toBe('f94000');
+    expect(node.toCDN()).toBe('2.0');
   });
 
   test('a width that is removed', () => {

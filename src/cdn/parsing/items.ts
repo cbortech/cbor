@@ -80,6 +80,10 @@ import {
  */
 const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/;
 
+function hasFloatSource(item: CborItem): item is CborFloat {
+  return item instanceof CborFloat && item.ednSource !== undefined;
+}
+
 function hasBlankLineBetween(
   text: string,
   start: number,
@@ -183,6 +187,33 @@ export class CDNParser {
     node = nodeBehind(node);
     this._nodesWithSource.push(node);
     this._results?.keepSource(node, source);
+  }
+
+  /** For a float that `ext` has returned. */
+  private _setFloatSource(
+    result: CborFloat,
+    source: string,
+    ext: CborExtension
+  ): void {
+    result.ednSource = source;
+    result._sourceWasSet();
+    // What `float` returns can tell by itself whether it was changed
+    if (ext !== float) this._keepsSource(result, source);
+  }
+
+  /**
+   * Apply the indicator after an app-string or app-sequence to its `result`.
+   * Returns whether that is a float with a source that it still agrees with,
+   * such as the inner one in `same<<float'3c00'>>`, but not with a `_2` after it.
+   */
+  private _applyIndicator(
+    result: CborItem,
+    width: EncodingWidth,
+    tok: Token
+  ): boolean {
+    const before = result instanceof CborFloat ? result.precision : undefined;
+    this.state.applyEiToResult(result, width, tok);
+    return hasFloatSource(result) && result.precision === before;
   }
 
   /**
@@ -313,8 +344,10 @@ export class CDNParser {
             );
             // Generic EI post-processing: apply encoding indicator when the
             // extension didn't handle it itself (e.g. dt'...'_2).
-            if (appStrEw !== undefined)
-              this.state.applyEiToResult(result, appStrEw, tok);
+            const hasSource =
+              appStrEw === undefined
+                ? hasFloatSource(result)
+                : this._applyIndicator(result, appStrEw, tok);
             if (ext.preserveAppSeqSource === 'optional') {
               // Same rationale as the APP_SEQUENCE case below: tack the
               // source onto the same result node so preserveAppPrefix can
@@ -349,11 +382,9 @@ export class CDNParser {
                 ednCommentSyntax:
                   ext === b32 || ext === h32 ? 'in-string' : undefined,
               });
-            if (result instanceof CborFloat && result.ednSource === undefined) {
-              result.ednSource = tok.raw + appStrEiRaw;
+            if (result instanceof CborFloat && !hasSource) {
               setSourceSpan(result, tok.offset, tok.endOffset);
-              // What `float` returns always has the encoding of its literal
-              if (ext !== float) this._keepsSource(result, result.ednSource);
+              this._setFloatSource(result, tok.raw + appStrEiRaw, ext);
             }
             return this._addResult(result, ext);
           } catch (e) {
@@ -426,8 +457,10 @@ export class CDNParser {
               items,
               this.state.extOnError(tok)
             );
-            if (seqEw !== undefined)
-              this.state.applyEiToResult(result, seqEw, seqEiTok ?? tok);
+            const hasSource =
+              seqEw === undefined
+                ? hasFloatSource(result)
+                : this._applyIndicator(result, seqEw, seqEiTok ?? tok);
             // Comments before the indicator are not part of the notation
             const rawSource =
               this.t.source.slice(tok.offset, bracketsEnd) +
@@ -456,10 +489,9 @@ export class CDNParser {
                 result.appSeqSourceFeatures = this._featuresOf(items[0]);
               }
             } else if (result instanceof CborFloat) {
-              if (result.ednSource === undefined) {
-                result.ednSource = rawSource;
+              if (!hasSource) {
                 setSourceSpan(result, tok.offset, bracketsEnd);
-                if (seqExt !== float) this._keepsSource(result, rawSource);
+                this._setFloatSource(result, rawSource, seqExt);
               }
             } else if (seqExt.preserveAppSeqSource) {
               const wrapped = new CborAppSeqResult(

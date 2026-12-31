@@ -291,7 +291,7 @@ export class ParserState {
               tok
             );
         }
-        result.precision = targetPrec;
+        result._applyWidth(targetPrec);
       }
     } else if (result instanceof CborUint) {
       if (result.encodingWidth === undefined) {

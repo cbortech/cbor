@@ -47,7 +47,8 @@ const INDICATED: Record<string, FloatPrecision | undefined> = {
   _3: 'double',
 };
 
-const FLOAT_BYTES = { half: 2, single: 4, double: 8 } as const;
+/** @internal */
+export const FLOAT_BYTES = { half: 2, single: 4, double: 8 } as const;
 
 /** Whether a value that needs `needed` is rounded with `precision`. */
 function isNarrower(
@@ -203,8 +204,8 @@ export class CborFloat extends CborItem {
     return precision === 'single' ? Math.fround(value) : value;
   }
 
-  /** The payload bytes that `_encodeTo()` writes for a NaN. */
-  private _encodedNaN(): Uint8Array {
+  /** @internal The payload bytes that `_encodeTo()` writes for a NaN. */
+  protected _encodedNaN(): Uint8Array {
     const { rawBits, precision = 'half' } = this;
     return rawBits?.length === FLOAT_BYTES[precision]
       ? rawBits
@@ -222,7 +223,7 @@ export class CborFloat extends CborItem {
       this._encodeTo === CborFloat.prototype._encodeTo
     )
       return this._encodedNaN(); // `toCBOR()` would take much longer
-    // Maybe an encoding of its own, like that of `float'...'`
+    // Maybe an encoding of its own
     let bytes: Uint8Array;
     try {
       bytes = this.toCBOR();
@@ -245,6 +246,19 @@ export class CborFloat extends CborItem {
     return bits && !isDefaultNaN(bits) ? bits : undefined;
   }
 
+  /** @internal For an encoding indicator that comes after this in the input. */
+  _applyWidth(precision: FloatPrecision): void {
+    this.precision = precision;
+  }
+
+  /** @internal To be called when `ednSource` was set from the input. */
+  _sourceWasSet(): void {}
+
+  /** @internal Whether `ednSource` still says what this is encoded as. */
+  protected _isSourceCurrent(): boolean {
+    return isAsParsed(this);
+  }
+
   /** `ednSource` if `_toCDN()` is to use it. */
   private _usableSource(options: ToCDNOptions | undefined): string | undefined {
     return options?.appPrefix !== false &&
@@ -253,7 +267,7 @@ export class CborFloat extends CborItem {
       this.ednSource !== undefined &&
       (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
       isReadableSource(options, this, this.ednSource) &&
-      isAsParsed(this)
+      this._isSourceCurrent()
       ? this.ednSource
       : undefined;
   }
