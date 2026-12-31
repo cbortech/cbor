@@ -310,207 +310,10 @@ export class CDNParser {
         return this.parseIndefGroup();
       case 'LT_LT':
         return this.parseEmbeddedCBOR();
-      case 'APP_STRING': {
-        this.t.consume();
-        // Consume optional encoding indicator (e.g. float'fe00'_2).
-        let appStrEw: EncodingWidth | undefined;
-        let appStrEiRaw = '';
-        if (this.t.peek().type === 'ENCODING_INDICATOR') {
-          const eiTok = this.state.consumeSuffixIndicator();
-          appStrEw = this.state.resolveEncodingWidth(eiTok.value, eiTok);
-          appStrEiRaw = eiTok.raw;
-        }
-        const ext = this.state.extByPrefix.get(tok.appPrefix!);
-        if (!ext?.parseAppString) {
-          if (!ext) this.state.hintMissingExtension(tok.appPrefix!, tok);
-          if (this.state.unresolvedExtension === 'cpa999')
-            return new CborUnresolvedAppExt(tok.appPrefix!, [
-              new CborTextString(tok.value),
-            ]);
-          this.state.fail(
-            `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
-            tok
-          );
-        }
-        {
-          const warnsBefore = this.state.pendingWarnings.length;
-          try {
-            this._expectChanges(ext);
-            const result = ext.parseAppString(
-              tok.appPrefix!,
-              tok.value,
-              this.state.extOnError(tok),
-              appStrEw !== undefined ? { encodingWidth: appStrEw } : undefined
-            );
-            // Generic EI post-processing: apply encoding indicator when the
-            // extension didn't handle it itself (e.g. dt'...'_2).
-            const hasSource =
-              appStrEw === undefined
-                ? hasFloatSource(result)
-                : this._applyIndicator(result, appStrEw, tok);
-            if (ext.preserveAppSeqSource === 'optional') {
-              // Same rationale as the APP_SEQUENCE case below: tack the
-              // source onto the same result node so preserveAppPrefix can
-              // round-trip prefix`...` (and non-canonical prefix'...')
-              // spellings without changing the node's class/identity.
-              result.appSeqSource = tok.raw + appStrEiRaw;
-              setSourceSpan(result, tok.offset, tok.endOffset);
-              this._keepsSource(result, result.appSeqSource);
-              return this._addResult(result, ext);
-            }
-            // Its source is one that the extension has chosen
-            if (result instanceof CborAppSeqResult)
-              this._nodesWithSource.push(nodeBehind(result));
-            // Propagate ednSource so preserveByteString / appPrefix round-trips correctly.
-            // instanceof narrows the type; getPrototypeOf excludes subclasses like CborIpExt.
-            if (
-              result instanceof CborByteString &&
-              Object.getPrototypeOf(result) === CborByteString.prototype &&
-              result.ednSource === undefined
-            )
-              return new CborByteString(result.value, {
-                ednEncoding: result.ednEncoding,
-                encodingWidth: result.encodingWidth,
-                ednSource: tok.raw + appStrEiRaw,
-                // A prefix name alone can't say which comment syntax (if
-                // any) this content actually uses: a user extension may be
-                // registered under the same prefix as a built-in (`ext`
-                // here is whichever one actually resolved — see the
-                // registration order in the constructor). Only strip
-                // comments from preserveByteString's spelling when `ext` is
-                // provably the specific built-in b32/h32 object.
-                ednCommentSyntax:
-                  ext === b32 || ext === h32 ? 'in-string' : undefined,
-              });
-            if (result instanceof CborFloat && !hasSource) {
-              setSourceSpan(result, tok.offset, tok.endOffset);
-              this._setFloatSource(result, tok.raw + appStrEiRaw, ext);
-            }
-            return this._addResult(result, ext);
-          } catch (e) {
-            if (this.state.options.strict !== false) throw errorAt(e, tok);
-            if (this.state.pendingWarnings.length === warnsBefore)
-              this.state.warn(e instanceof Error ? e.message : String(e), tok);
-            return new CborUnresolvedAppExt(tok.appPrefix!, [
-              new CborTextString(tok.value),
-            ]);
-          }
-        }
-      }
-      case 'APP_SEQUENCE': {
-        const commentStartIndex = this.t.comments.length;
-        // Without an extension for it, or if that fails with `strict: false`,
-        // it becomes `999([prefix, [...]])`
-        if (this.state.extByPrefix.has(tok.appPrefix!)) {
-          this.state.enterNotation(tok, 3);
-          this.state.isInArguments = true;
-        } else this.state.enter(tok, 3);
-        this.t.consume();
-        const items: CborItem[] = [];
-        while (this.t.peek().type !== 'GT_GT') {
-          if (this.t.peek().type === 'EOF') {
-            this.t.throwHeldError();
-            this.state.fail(`unterminated ${tok.appPrefix!}<<...>>`, tok);
-          }
-          if (items.length > 0) {
-            if (this.t.peek().type === 'COMMA') {
-              this.t.consume();
-              if (this.t.peek().type === 'GT_GT') break; // trailing comma
-            } else if (this.t.peek().offset === this.t.lastEndOffset) {
-              this.state.warnOrFail(
-                '<<...>> items must be separated by "," or whitespace',
-                this.t.peek()
-              );
-            }
-          }
-          items.push(this.parseValue());
-        }
-        this.state.expect('GT_GT');
-        const bracketsEnd = this.t.lastEndOffset;
-        let seqEw: EncodingWidth | undefined;
-        let seqEiTok: Token | undefined;
-        if (this.t.peek().type === 'ENCODING_INDICATOR') {
-          seqEiTok = this.state.consumeSuffixIndicator();
-          seqEw = this.state.resolveEncodingWidth(seqEiTok.value, seqEiTok);
-        }
-        const seqExt = this.state.extByPrefix.get(tok.appPrefix!);
-        if (!seqExt) {
-          this.state.hintMissingExtension(tok.appPrefix!, tok);
-          if (this.state.unresolvedExtension === 'cpa999')
-            return new CborUnresolvedAppExt(tok.appPrefix!, items);
-          this.state.fail(
-            `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
-            tok
-          );
-        }
-        if (!seqExt.parseAppSequence)
-          this.state.fail(
-            `app-string extension ${JSON.stringify(tok.appPrefix)} does not support <<...>> form`,
-            tok
-          );
-        {
-          const warnsBefore = this.state.pendingWarnings.length;
-          try {
-            this._expectChanges(seqExt);
-            const result = seqExt.parseAppSequence(
-              tok.appPrefix!,
-              items,
-              this.state.extOnError(tok)
-            );
-            const hasSource =
-              seqEw === undefined
-                ? hasFloatSource(result)
-                : this._applyIndicator(result, seqEw, seqEiTok ?? tok);
-            // Comments before the indicator are not part of the notation
-            const rawSource =
-              this.t.source.slice(tok.offset, bracketsEnd) +
-              (seqEiTok?.raw ?? '');
-            if (seqExt.preserveAppSeqSource === 'optional') {
-              // Tack the source onto the same result node (preserving its
-              // class/identity) rather than wrapping it; the node's own
-              // _toCDN() decides whether to use it (see preserveAppPrefix).
-              result.appSeqSource = rawSource;
-              setSourceSpan(result, tok.offset, bracketsEnd);
-              this._keepsSource(result, rawSource);
-              this._comments.setOn(
-                result,
-                commentStartIndex,
-                tok.offset,
-                bracketsEnd
-              );
-              // Exact split point for adjustAppSeqIndicator to strip the
-              // sole inner item's own indicator by position rather than by
-              // pattern-matching text near '>>' (which whitespace, a
-              // trailing comma, or a comment between the item and '>>'
-              // would defeat).
-              if (items.length === 1) {
-                if (items[0].end !== undefined)
-                  result.appSeqInnerEnd = items[0].end - tok.offset;
-                result.appSeqSourceFeatures = this._featuresOf(items[0]);
-              }
-            } else if (result instanceof CborFloat) {
-              if (!hasSource) {
-                setSourceSpan(result, tok.offset, bracketsEnd);
-                this._setFloatSource(result, rawSource, seqExt);
-              }
-            } else if (seqExt.preserveAppSeqSource) {
-              const wrapped = new CborAppSeqResult(
-                this._addResult(result, seqExt),
-                rawSource
-              );
-              setSourceSpan(wrapped, tok.offset, bracketsEnd);
-              this._keepsSource(wrapped, rawSource);
-              return wrapped;
-            }
-            return this._addResult(result, seqExt);
-          } catch (e) {
-            if (this.state.options.strict !== false) throw errorAt(e, tok);
-            if (this.state.pendingWarnings.length === warnsBefore)
-              this.state.warn(e instanceof Error ? e.message : String(e), tok);
-            return new CborUnresolvedAppExt(tok.appPrefix!, items);
-          }
-        }
-      }
+      case 'APP_STRING':
+        return this._parseAppString(tok);
+      case 'APP_SEQUENCE':
+        return this._parseAppSequence(tok);
       case 'ELLIPSIS': {
         this.t.consume();
         if (this.t.peek().type !== 'PLUS') return new CborEllipsis();
@@ -522,6 +325,206 @@ export class CDNParser {
       }
       default:
         this.state.fail(`unexpected token: ${JSON.stringify(tok.value)}`, tok);
+    }
+  }
+
+  /** Parses `prefix'...'`; `tok` is the next token. */
+  private _parseAppString(tok: Token): CborItem {
+    this.t.consume();
+    // Consume optional encoding indicator (e.g. float'fe00'_2).
+    let appStrEw: EncodingWidth | undefined;
+    let appStrEiRaw = '';
+    if (this.t.peek().type === 'ENCODING_INDICATOR') {
+      const eiTok = this.state.consumeSuffixIndicator();
+      appStrEw = this.state.resolveEncodingWidth(eiTok.value, eiTok);
+      appStrEiRaw = eiTok.raw;
+    }
+    const ext = this.state.extByPrefix.get(tok.appPrefix!);
+    if (!ext?.parseAppString) {
+      if (!ext) this.state.hintMissingExtension(tok.appPrefix!, tok);
+      if (this.state.unresolvedExtension === 'cpa999')
+        return new CborUnresolvedAppExt(tok.appPrefix!, [
+          new CborTextString(tok.value),
+        ]);
+      this.state.fail(
+        `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
+        tok
+      );
+    }
+    const warnsBefore = this.state.pendingWarnings.length;
+    try {
+      this._expectChanges(ext);
+      const result = ext.parseAppString(
+        tok.appPrefix!,
+        tok.value,
+        this.state.extOnError(tok),
+        appStrEw !== undefined ? { encodingWidth: appStrEw } : undefined
+      );
+      // Generic EI post-processing: apply encoding indicator when the
+      // extension didn't handle it itself (e.g. dt'...'_2).
+      const hasSource =
+        appStrEw === undefined
+          ? hasFloatSource(result)
+          : this._applyIndicator(result, appStrEw, tok);
+      if (ext.preserveAppSeqSource === 'optional') {
+        // Same rationale as in _parseAppSequence(): tack the
+        // source onto the same result node so preserveAppPrefix can
+        // round-trip prefix`...` (and non-canonical prefix'...')
+        // spellings without changing the node's class/identity.
+        result.appSeqSource = tok.raw + appStrEiRaw;
+        setSourceSpan(result, tok.offset, tok.endOffset);
+        this._keepsSource(result, result.appSeqSource);
+        return this._addResult(result, ext);
+      }
+      // Its source is one that the extension has chosen
+      if (result instanceof CborAppSeqResult)
+        this._nodesWithSource.push(nodeBehind(result));
+      // Propagate ednSource so preserveByteString / appPrefix round-trips correctly.
+      // instanceof narrows the type; getPrototypeOf excludes subclasses like CborIpExt.
+      if (
+        result instanceof CborByteString &&
+        Object.getPrototypeOf(result) === CborByteString.prototype &&
+        result.ednSource === undefined
+      )
+        return new CborByteString(result.value, {
+          ednEncoding: result.ednEncoding,
+          encodingWidth: result.encodingWidth,
+          ednSource: tok.raw + appStrEiRaw,
+          // A prefix name alone can't say which comment syntax (if
+          // any) this content actually uses: a user extension may be
+          // registered under the same prefix as a built-in (`ext`
+          // here is whichever one actually resolved — see the
+          // registration order in the constructor). Only strip
+          // comments from preserveByteString's spelling when `ext` is
+          // provably the specific built-in b32/h32 object.
+          ednCommentSyntax:
+            ext === b32 || ext === h32 ? 'in-string' : undefined,
+        });
+      if (result instanceof CborFloat && !hasSource) {
+        setSourceSpan(result, tok.offset, tok.endOffset);
+        this._setFloatSource(result, tok.raw + appStrEiRaw, ext);
+      }
+      return this._addResult(result, ext);
+    } catch (e) {
+      if (this.state.options.strict !== false) throw errorAt(e, tok);
+      if (this.state.pendingWarnings.length === warnsBefore)
+        this.state.warn(e instanceof Error ? e.message : String(e), tok);
+      return new CborUnresolvedAppExt(tok.appPrefix!, [
+        new CborTextString(tok.value),
+      ]);
+    }
+  }
+
+  /** Parses `prefix<<...>>`; `tok` is the next token. */
+  private _parseAppSequence(tok: Token): CborItem {
+    const commentStartIndex = this.t.comments.length;
+    // Without an extension for it, or if that fails with `strict: false`,
+    // it becomes `999([prefix, [...]])`
+    if (this.state.extByPrefix.has(tok.appPrefix!)) {
+      this.state.enterNotation(tok, 3);
+      this.state.isInArguments = true;
+    } else this.state.enter(tok, 3);
+    this.t.consume();
+    const items: CborItem[] = [];
+    while (this.t.peek().type !== 'GT_GT') {
+      if (this.t.peek().type === 'EOF') {
+        this.t.throwHeldError();
+        this.state.fail(`unterminated ${tok.appPrefix!}<<...>>`, tok);
+      }
+      if (items.length > 0) {
+        if (this.t.peek().type === 'COMMA') {
+          this.t.consume();
+          if (this.t.peek().type === 'GT_GT') break; // trailing comma
+        } else if (this.t.peek().offset === this.t.lastEndOffset) {
+          this.state.warnOrFail(
+            '<<...>> items must be separated by "," or whitespace',
+            this.t.peek()
+          );
+        }
+      }
+      items.push(this.parseValue());
+    }
+    this.state.expect('GT_GT');
+    const bracketsEnd = this.t.lastEndOffset;
+    let seqEw: EncodingWidth | undefined;
+    let seqEiTok: Token | undefined;
+    if (this.t.peek().type === 'ENCODING_INDICATOR') {
+      seqEiTok = this.state.consumeSuffixIndicator();
+      seqEw = this.state.resolveEncodingWidth(seqEiTok.value, seqEiTok);
+    }
+    const seqExt = this.state.extByPrefix.get(tok.appPrefix!);
+    if (!seqExt) {
+      this.state.hintMissingExtension(tok.appPrefix!, tok);
+      if (this.state.unresolvedExtension === 'cpa999')
+        return new CborUnresolvedAppExt(tok.appPrefix!, items);
+      this.state.fail(
+        `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
+        tok
+      );
+    }
+    if (!seqExt.parseAppSequence)
+      this.state.fail(
+        `app-string extension ${JSON.stringify(tok.appPrefix)} does not support <<...>> form`,
+        tok
+      );
+    const warnsBefore = this.state.pendingWarnings.length;
+    try {
+      this._expectChanges(seqExt);
+      const result = seqExt.parseAppSequence(
+        tok.appPrefix!,
+        items,
+        this.state.extOnError(tok)
+      );
+      const hasSource =
+        seqEw === undefined
+          ? hasFloatSource(result)
+          : this._applyIndicator(result, seqEw, seqEiTok ?? tok);
+      // Comments before the indicator are not part of the notation
+      const rawSource =
+        this.t.source.slice(tok.offset, bracketsEnd) + (seqEiTok?.raw ?? '');
+      if (seqExt.preserveAppSeqSource === 'optional') {
+        // Tack the source onto the same result node (preserving its
+        // class/identity) rather than wrapping it; the node's own
+        // _toCDN() decides whether to use it (see preserveAppPrefix).
+        result.appSeqSource = rawSource;
+        setSourceSpan(result, tok.offset, bracketsEnd);
+        this._keepsSource(result, rawSource);
+        this._comments.setOn(
+          result,
+          commentStartIndex,
+          tok.offset,
+          bracketsEnd
+        );
+        // Exact split point for adjustAppSeqIndicator to strip the
+        // sole inner item's own indicator by position rather than by
+        // pattern-matching text near '>>' (which whitespace, a
+        // trailing comma, or a comment between the item and '>>'
+        // would defeat).
+        if (items.length === 1) {
+          if (items[0].end !== undefined)
+            result.appSeqInnerEnd = items[0].end - tok.offset;
+          result.appSeqSourceFeatures = this._featuresOf(items[0]);
+        }
+      } else if (result instanceof CborFloat) {
+        if (!hasSource) {
+          setSourceSpan(result, tok.offset, bracketsEnd);
+          this._setFloatSource(result, rawSource, seqExt);
+        }
+      } else if (seqExt.preserveAppSeqSource) {
+        const wrapped = new CborAppSeqResult(
+          this._addResult(result, seqExt),
+          rawSource
+        );
+        setSourceSpan(wrapped, tok.offset, bracketsEnd);
+        this._keepsSource(wrapped, rawSource);
+        return wrapped;
+      }
+      return this._addResult(result, seqExt);
+    } catch (e) {
+      if (this.state.options.strict !== false) throw errorAt(e, tok);
+      if (this.state.pendingWarnings.length === warnsBefore)
+        this.state.warn(e instanceof Error ? e.message : String(e), tok);
+      return new CborUnresolvedAppExt(tok.appPrefix!, items);
     }
   }
 

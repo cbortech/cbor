@@ -172,8 +172,11 @@ const TWO_TO_64 = 2 ** 64;
  *   ArrayBuffer / SharedArrayBuffer            → CborByteString
  *   ArrayBufferView (TypedArray, DataView, …)  → CborByteString (Uint8Array respects uint8ArrayAs)
  *   Array                        → CborArray (recursive)
- *   Map                          → CborMap (keys also converted recursively)
- *   plain object                 → CborMap (string keys → CborTextString)
+ *   MapEntries                   → CborMap (keys also converted recursively)
+ *   other object                 → CborMap (string keys → CborTextString)
+ *
+ * There is no special case for a native `Map`: like any other object, it is
+ * converted by its own enumerable properties, of which it normally has none.
  */
 /**
  * `schema` is an already-resolved (compiled, and — for string `cddl` —

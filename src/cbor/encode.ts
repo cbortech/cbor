@@ -3,6 +3,7 @@ import {
   float16BitsToFloat64,
   writeFloat16 as writeFloat16ToView,
 } from '../utils/float16';
+import { textEncoder } from '../utils/utf8';
 import type { FloatPrecision } from '../ast/CborFloat';
 import type { CborItem } from '../ast/CborItem';
 import type { ToCBOROptions } from '../types';
@@ -27,8 +28,6 @@ export type EncodingWidth = 'i' | 0 | 1 | 2 | 3;
 const SCRATCH = new DataView(new ArrayBuffer(8));
 const SCRATCH_BYTES = new Uint8Array(SCRATCH.buffer);
 
-/** Shared encoder — constructing TextEncoder per string is needlessly slow. */
-const textEncoder = new TextEncoder();
 const hasEncodeInto = typeof textEncoder.encodeInto === 'function';
 
 /** CBOR head size in bytes for an auto-width argument `n`. */

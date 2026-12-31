@@ -31,9 +31,7 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { escapeAppString } from '../cdn/serializing/literals';
-import { utf8Lenient, utf8Strict } from '../utils/utf8';
-
-const textEncoder = new TextEncoder();
+import { textEncoder, utf8Lenient, utf8Strict } from '../utils/utf8';
 
 function buildIndefinite(
   prefix: string,

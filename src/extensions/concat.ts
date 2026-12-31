@@ -30,9 +30,7 @@ import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { CborArray } from '../ast/CborArray';
 import { concatBytes } from '../utils/bytes';
-import { utf8Lenient, utf8Strict } from '../utils/utf8';
-
-const textEncoder = new TextEncoder();
+import { textEncoder, utf8Lenient, utf8Strict } from '../utils/utf8';
 
 /** Marker for an elision within the flattened argument list. */
 const ELLIPSIS = Symbol('ellipsis');
