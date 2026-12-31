@@ -324,6 +324,20 @@ describe('tokenizeLenient', () => {
     expect(tail.endOffset).toBe(17);
   });
 
+  test('gives the line and column at which the ERROR token starts', () => {
+    const { tokens, comments } = tokenizeLenient('; note\na = 1\r\n  b !x');
+    expect(tokens.at(-1)).toEqual({
+      type: 'ERROR',
+      value: ' !x',
+      raw: ' !x',
+      line: 3,
+      col: 4,
+      offset: 17,
+      endOffset: 20,
+    });
+    expect(comments).toMatchObject([{ text: ' note' }]);
+  });
+
   test('never throws and matches tokenize on valid input', () => {
     const text = 'person = { name: tstr }';
     expect(tokenizeLenient(text).tokens).toEqual(tokenize(text).tokens);

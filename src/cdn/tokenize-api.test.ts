@@ -155,6 +155,25 @@ describe('tokenizeLenient', () => {
     expect(comments[0]).toMatchObject({ kind: 'line', text: '# note' });
   });
 
+  test('gives the line and column at which the ERROR token starts', () => {
+    const { tokens } = tokenizeLenient('# note\n[1,\r\n  2 @]');
+    expect(tokens.at(-1)).toEqual({
+      type: 'ERROR',
+      value: ' @]',
+      raw: ' @]',
+      line: 3,
+      col: 4,
+      offset: 15,
+      endOffset: 18,
+    });
+  });
+
+  test('covers an unclosed comment with the ERROR token', () => {
+    const { tokens, error } = tokenizeLenient('1 /* open');
+    expect(tokens.map((t) => t.raw)).toEqual(['1', ' /* open']);
+    expect(error).toBeInstanceOf(CdnSyntaxError);
+  });
+
   test('never throws and emits no ERROR token for empty input', () => {
     const { tokens, error } = tokenizeLenient('');
     expect(tokens).toEqual([]);
