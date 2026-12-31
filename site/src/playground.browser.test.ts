@@ -276,6 +276,50 @@ describe('playground', () => {
       byId<HTMLInputElement>('opt-blank-lines').checked = true; // restore
     });
 
+    test('Format keeps the comments of text without any items', async () => {
+      const raw = '  # a\n\n\n// b\n/ c /';
+      await uploadTo(
+        'cdn-import-input',
+        new File([raw], 'comments.cdn', { type: 'text/plain' })
+      );
+      await vi.waitFor(() => expect(cmText('editor')).toBe(raw));
+      byId('format-btn').click();
+      expect(cmText('editor')).toBe('# a\n\n// b\n/ c /');
+
+      // A record separator is blank space, but not for the tokenizer
+      const separated = '\x1e# a\n\x1e# b';
+      await uploadTo(
+        'cdn-import-input',
+        new File([separated], 'separated.cdn', { type: 'text/plain' })
+      );
+      await vi.waitFor(() => expect(cmText('editor')).not.toContain('/ c /'));
+      byId('format-btn').click();
+      expect(cmText('editor')).toBe('# a\n# b');
+      await uploadTo(
+        'cdn-import-input',
+        new File([raw], 'comments.cdn', { type: 'text/plain' })
+      );
+      await vi.waitFor(() => expect(cmText('editor')).toBe(raw));
+
+      // In another style
+      const preserve = byId<HTMLInputElement>('opt-comments');
+      const style = byId<HTMLSelectElement>('opt-comments-style');
+      const wasStyle = style.value;
+      preserve.checked = false;
+      style.value = 'cdn-style';
+      byId('format-btn').click();
+      expect(cmText('editor')).toBe('# a\n\n# b\n/ c /');
+
+      // Compact output has no comments, but the text isn't cleared
+      byId<HTMLSelectElement>('opt-indent').value = '';
+      byId('format-btn').click();
+      expect(cmText('editor')).toBe('# a\n\n# b\n/ c /');
+
+      preserve.checked = true; // restore
+      style.value = wasStyle;
+      byId<HTMLSelectElement>('opt-indent').value = '2';
+    });
+
     test('Compact indent ignores Keep blank lines between CBOR Sequence items', async () => {
       const raw = '{ "line": 1 }\n\n{ "line": 2 }';
       await uploadTo(

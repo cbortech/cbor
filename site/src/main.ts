@@ -531,7 +531,9 @@ el('format-btn').addEventListener('click', () => {
       ...readFormatOptions(),
       ...getEnabledExtensions(),
     };
-    setEditorText(editor, formatCdnText(text, opts, schema));
+    const formatted = formatCdnText(text, opts, schema);
+    // Only comments, which these options leave out: nothing would remain
+    if (formatted !== '') setEditorText(editor, formatted);
   } catch {
     // Invalid CDN, or CDN that doesn't validate against an open CDDL
     // schema: the lint squiggle (or the CDDL pane's own status) already

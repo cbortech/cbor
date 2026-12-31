@@ -16,6 +16,7 @@ import {
   type ToCDNOptions,
 } from '@cbortech/cbor';
 import type { CborItem } from '@cbortech/cbor/ast';
+import { tokenizeLenient } from '@cbortech/cbor/cdn';
 import type { CddlSchema } from '@cbortech/cbor/cddl';
 import { buildRangeMap, type NodeRange } from './mapping/lockstep';
 import { buildRows, type HexRow } from './hexview/build-rows';
@@ -202,6 +203,38 @@ function hasPrettyIndent(indent: ToCDNOptions['indent']): boolean {
 }
 
 /**
+ * Format CDN text without any items. Its comments belong to no item, so each of
+ * them is written before a placeholder instead, which is then removed.
+ */
+function formatComments(
+  text: string,
+  options: ToCDNOptions,
+  preserveBlankLines: boolean
+): string {
+  const placeholder = 'null';
+  let cdn = '';
+  let prevEnd: number | null = null;
+  // Blank space in a sequence, but not for the tokenizer
+  const scanned = text.replaceAll('\x1e', ' ');
+  for (const { start, end } of tokenizeLenient(scanned).comments) {
+    const comment = CBOR.fromCDN(`${text.slice(start, end)}\n${placeholder}`, {
+      preserveComments: true,
+    })
+      .toCDN(options)
+      .slice(0, -placeholder.length)
+      .trimEnd();
+    if (comment === '') continue; // Not to be written with these options
+    if (prevEnd !== null) {
+      const between = scanned.slice(prevEnd, start);
+      cdn += preserveBlankLines && BLANK_LINE_RE.test(between) ? '\n\n' : '\n';
+    }
+    cdn += comment;
+    prevEnd = end;
+  }
+  return cdn;
+}
+
+/**
  * Reformat CDN text (a single item or a CBOR Sequence per draft-ietf-cbor-edn-literals
  * §2). Each item is re-serialized independently; when `preserveBlankLines` is
  * set *and* pretty-printing is active, a blank line between two items in the
@@ -253,6 +286,8 @@ export function formatCdnText(
     }
     items.push(item);
   }
+  if (items.length === 0)
+    return formatComments(text, options, preserveBlankLines);
   let cdn = '';
   let prevEnd: number | null = null;
   for (const item of items) {
