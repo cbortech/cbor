@@ -852,7 +852,8 @@ export interface FromJSOptions {
 
   /**
    * How to encode integer-valued JS `number`s.
-   * - `'int'`: encode as CborUint / CborNint
+   * - `'int'`: encode as CborUint / CborNint, or as CborFloat if the value is
+   *   outside the range of these, −2^64 … 2^64−1 (e.g. `1e30`)
    * - `'float'`: always encode as CborFloat
    * @default 'int'
    */

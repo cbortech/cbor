@@ -41,6 +41,7 @@ import {
   resolvesGloballyTo,
   type ERefPosition,
 } from '../cddl/eRefScope';
+import { intValueOf, textValue } from '../cddl/equal';
 import type { CddlSchema } from '../cddl/schema';
 import { setOwn } from '../utils/set-own';
 
@@ -153,6 +154,9 @@ function resolveExtensions(
   };
 }
 
+/** Numbers from here on, and below its negative, don't fit major type 0 / 1. */
+const TWO_TO_64 = 2 ** 64;
+
 /**
  * Convert a plain JavaScript value to a CborItem AST node.
  *
@@ -160,7 +164,8 @@ function resolveExtensions(
  *   object with [Tag.symbol] symbol       → CborTag (wraps the inner value)
  *   null / undefined / boolean  → CborSimple
  *   bigint                       → CborUint / CborNint / CborBigUint / CborBigNint
- *   number                       → CborFloat, or CborUint/CborNint if integerAs='int' (default)
+ *   number                       → CborFloat, or CborUint/CborNint if it is an
+ *                                  integer that fits and encodeIntegerAs='int' (default)
  *   string                       → CborTextString
  *   Number / Boolean / String / BigInt object → unwrapped primitive (recurse)
  *   Tag.Null / Tag.Undefined              → CborSimple.NULL / UNDEFINED
@@ -398,7 +403,9 @@ function _convert(
     if (
       integerAs === 'int' &&
       Number.isInteger(value) &&
-      !Object.is(value, -0)
+      !Object.is(value, -0) &&
+      value < TWO_TO_64 &&
+      value >= -TWO_TO_64
     ) {
       if (value >= 0) return new CborUint(BigInt(value));
       return new CborNint(BigInt(value));
@@ -462,18 +469,16 @@ function _convert(
     // it (`&(data: 1) => …`) or it's a bare literal key (`1: …`), matched
     // the same way `annotateERefKeys()` matches a decoded integer key — so
     // a map `toJS()` produced as MapEntries (see `annotateERefKeys()`'s own
-    // doc) still lets that nested content convert back correctly.
+    // doc) still lets that nested content convert back correctly. Both are
+    // taken from the converted key: options and extensions decide what
+    // becomes of a JS value.
     const inner = enterContainer(depth, options);
     return new CborMap(
       [...value].map(([k, v]): [CborItem, CborItem] => {
-        const isStringKey = typeof k === 'string';
-        const name = isStringKey
-          ? k
-          : typeof k === 'bigint'
-            ? k
-            : typeof k === 'number' && Number.isInteger(k)
-              ? BigInt(k)
-              : undefined;
+        const keyItem = _fromJS(k, options, true, exts, undefined, inner);
+        const hasScope = eRefScope && v !== null && typeof v === 'object';
+        const integer = hasScope ? intValueOf(keyItem) : undefined;
+        const name = integer ?? (hasScope ? textValue(keyItem) : undefined);
         // A string key is preserved verbatim (see the doc above) — never
         // converted to an integer the way a plain-object property is — so
         // nested descent from it must use the same strict,
@@ -481,13 +486,10 @@ function _convert(
         // conversion does (see `nestActiveScope()`'s own doc), not the
         // relaxed one a genuinely already-integer key safely gets.
         const nestedScope =
-          eRefScope && name !== undefined && v !== null && typeof v === 'object'
-            ? nestActiveScope(eRefScope, name, !isStringKey)
+          hasScope && name !== undefined
+            ? nestActiveScope(eRefScope, name, integer !== undefined)
             : undefined;
-        return [
-          _fromJS(k, options, true, exts, undefined, inner),
-          _fromJS(v, options, true, exts, nestedScope, inner),
-        ];
+        return [keyItem, _fromJS(v, options, true, exts, nestedScope, inner)];
       })
     );
   }
