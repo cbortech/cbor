@@ -301,7 +301,7 @@ export function formatCdnText(
 }
 
 /** CDN text for bytes of any origin, and the warnings from decoding them. */
-export interface DecodedCdn {
+interface DecodedCdn {
   cdn: string;
   warnings: string[];
 }

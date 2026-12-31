@@ -1,5 +1,7 @@
 export type Debounced<A extends unknown[]> = ((...args: A) => void) & {
   cancel: () => void;
+  /** Whether a call is still waiting. */
+  pending: () => boolean;
 };
 
 export function debounce<A extends unknown[]>(
@@ -9,12 +11,16 @@ export function debounce<A extends unknown[]>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const d = (...args: A): void => {
     clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
+    timer = setTimeout(() => {
+      timer = undefined;
+      fn(...args);
+    }, ms);
   };
   d.cancel = (): void => {
     clearTimeout(timer);
     timer = undefined;
   };
+  d.pending = (): boolean => timer !== undefined;
   return d;
 }
 

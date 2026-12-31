@@ -17,7 +17,7 @@ import { clampTo, errorDiagnostic } from './diagnostics';
  * Dispatch `{ effects: refreshCdnLint.of(null) }` on the CDN editor to make
  * its linter re-run even though the document itself hasn't changed — e.g.
  * whenever the CDDL schema `createCdnLinter()`'s `getCddlSchema` reads
- * becomes active or inactive (see `main.ts`'s `refreshCdnPane()`).
+ * becomes active or inactive (see `main.ts`'s `refreshConversion()`).
  *
  * This exists because CodeMirror's own `forceLinting()` is *not* a general
  * "re-lint right now" API despite its name: internally it's a no-op unless

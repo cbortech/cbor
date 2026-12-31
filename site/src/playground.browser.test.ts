@@ -678,9 +678,6 @@ describe('playground', () => {
     });
 
     test('Pasting a hex dump onto the hex view converts it, or shows why not', async () => {
-      // What an earlier test typed into the Edit tab is still converted up to
-      // 300 ms later, which would replace the pasted content.
-      await new Promise((resolve) => setTimeout(resolve, 350));
       byId<HTMLSelectElement>('opt-indent').value = '';
       const paste = (text: string): void => {
         const clipboardData = new DataTransfer();
@@ -755,6 +752,240 @@ describe('playground', () => {
           '02 hex-span mt0 role-head',
         ])
       );
+      byId('tab-annotated').click();
+    });
+
+    describe('with the Edit tab open, the CDN keeps its comments and spellings', () => {
+      const cdn = '# note\n[0x01, 2]';
+      const cdnEditor = (): Element =>
+        document.querySelector('#editor .cm-content')!;
+      /** Longer than all debounces in a row: hex 300 ms, CDN and CDDL 200 ms. */
+      const settle = (): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, 600));
+
+      beforeEach(() => byId('tab-edit').click());
+
+      afterEach(async () => {
+        await settle();
+        if (byId('cddl-toggle-btn').getAttribute('aria-pressed') === 'true')
+          byId('cddl-toggle-btn').click();
+        byId('tab-annotated').click();
+      });
+
+      test('when an example is selected', async () => {
+        const example = EXAMPLES[1]!;
+        expect(example.cdn).toContain('#');
+        byId<HTMLSelectElement>('examples').value = example.name;
+        byId('examples').dispatchEvent(new Event('change'));
+        await settle();
+        expect(cmText('editor')).toBe(example.cdn);
+      });
+
+      test('when the schema is opened, edited, replaced and closed', async () => {
+        await page.elementLocator(cdnEditor()).fill(cdn);
+        await settle();
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe(cdn);
+        await page
+          .elementLocator(document.querySelector('#cddl-editor .cm-content')!)
+          .fill('a = any');
+        await settle();
+        expect(cmText('editor')).toBe(cdn);
+        dispatchDrop(byId('cddl-editor'), new File(['b = any'], 'b.cddl'));
+        await vi.waitFor(() => expect(cmText('cddl-editor')).toBe('b = any'));
+        await settle();
+        expect(cmText('editor')).toBe(cdn);
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe(cdn);
+        expect(cmText('bytes-edit-host')).toBe('82 01 02');
+      });
+
+      test('when it cannot be parsed yet', async () => {
+        await page.elementLocator(cdnEditor()).fill('[1, # note');
+        await settle();
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe('[1, # note');
+      });
+
+      test.each([
+        ['typed', () => page.elementLocator(cdnEditor()).fill(cdn)],
+        [
+          'loaded',
+          () => dispatchDrop(byId('editor'), new File([cdn], 'a.cdn')),
+        ],
+      ])('when it is %s while typed hex still waits', async (_, change) => {
+        await page.elementLocator(hexEditContent()).fill('83 01 02 03');
+        await change();
+        await settle();
+        expect(cmText('editor')).toBe(cdn);
+        expect(cmText('bytes-edit-host')).toBe('82 01 02');
+      });
+
+      const dropCbor = (...bytes: number[]): void =>
+        dispatchDrop(
+          byId('bytes-edit-wrap'),
+          new File([new Uint8Array(bytes)], 'a.cbor')
+        );
+      const blur = (): void =>
+        (document.activeElement as HTMLElement | null)?.blur();
+
+      test('when a file cannot be decoded while typed hex still waits', async () => {
+        await page.elementLocator(cdnEditor()).fill(cdn);
+        await settle();
+        await page.elementLocator(hexEditContent()).fill('83 01 02 03');
+        dropCbor(0x82, 1);
+        await settle();
+        expect(byId('bytes-status').textContent).toContain('unexpected end');
+        expect(cmText('editor')).toBe(cdn);
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe(cdn);
+        expect(cmText('bytes-edit-host')).toBe('82 01 02');
+      });
+
+      test('when a file cannot be decoded after another one was', async () => {
+        dropCbor(1);
+        await vi.waitFor(() => expect(cmText('editor')).toBe('1'));
+        dropCbor(0x82, 1);
+        await vi.waitFor(() =>
+          expect(byId('bytes-status').textContent).toContain('unexpected end')
+        );
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe('1');
+        expect(cmText('bytes-edit-host')).toBe('01');
+      });
+
+      test.each([
+        ['.cdn', () => dispatchDrop(byId('editor'), new File([''], 'a.cdn'))],
+        ['.cbor', () => dropCbor()],
+      ])(
+        'when an empty %s file replaces an empty text while typed hex waits',
+        async (_, load) => {
+          await page.elementLocator(cdnEditor()).fill('');
+          await settle();
+          await page.elementLocator(hexEditContent()).fill('03');
+          load();
+          await settle();
+          expect(cmText('editor')).toBe('');
+          expect(cmText('bytes-edit-host')).toBe('');
+        }
+      );
+
+      test('when invalid hex is typed before an earlier change is shown', async () => {
+        const typeInvalid = async (): Promise<void> => {
+          await page.elementLocator(hexEditContent()).fill('zz');
+          blur();
+          await settle();
+          expect(byId('bytes-status').textContent).toContain('Invalid hex');
+          expect(cmText('bytes-edit-host')).toBe('zz');
+        };
+        // The change comes from hex itself, or from the CDN editor
+        await page.elementLocator(hexEditContent()).fill('01');
+        await vi.waitFor(() => expect(cmText('editor')).toBe('1'));
+        await typeInvalid();
+        expect(cmText('editor')).toBe('1');
+        await page.elementLocator(cdnEditor()).fill(cdn);
+        await typeInvalid();
+        byId('cddl-toggle-btn').click();
+        byId('ext-dt').click();
+        byId('ext-dt').click();
+        expect(cmText('bytes-edit-host')).toBe('zz');
+        expect(cmText('editor')).toBe(cdn);
+      });
+
+      test('and typed hex still waiting survives a look at another tab', async () => {
+        dropCbor(1);
+        await vi.waitFor(() => expect(cmText('bytes-edit-host')).toBe('01'));
+        await page.elementLocator(hexEditContent()).fill('02');
+        byId('tab-js').focus();
+        byId('tab-js').click();
+        byId('tab-edit').click();
+        expect(cmText('bytes-edit-host')).toBe('02');
+        byId('cddl-toggle-btn').click();
+        expect(cmText('editor')).toBe('2');
+        await settle();
+        expect(cmText('editor')).toBe('2');
+        expect(cmText('bytes-edit-host')).toBe('02');
+      });
+
+      test('and an error is gone once the hex is cleared', async () => {
+        await page.elementLocator(cdnEditor()).fill('');
+        await settle();
+        await page.elementLocator(hexEditContent()).fill('zz');
+        await settle();
+        expect(byId('bytes-status').hidden).toBe(false);
+        await page.elementLocator(hexEditContent()).fill('');
+        await settle();
+        expect(byId('bytes-status').hidden).toBe(true);
+      });
+
+      test('when the hex is invalid, which stays as it was typed', async () => {
+        await page.elementLocator(cdnEditor()).fill(cdn);
+        await settle();
+        await page.elementLocator(hexEditContent()).fill('83 01 zz');
+        await vi.waitFor(() =>
+          expect(byId('bytes-status').textContent).toContain('Invalid hex')
+        );
+        blur();
+        for (let i = 0; i < 2; i++) {
+          byId('cddl-toggle-btn').click();
+          expect(cmText('bytes-edit-host')).toBe('83 01 zz');
+          expect(cmText('editor')).toBe(cdn);
+        }
+        // Another tab shows the bytes of the CDN again, which end the typing
+        byId('tab-js').click();
+        byId('cddl-toggle-btn').click();
+        byId('tab-edit').click();
+        byId('cddl-toggle-btn').click();
+        expect(cmText('bytes-edit-host')).toBe('82 01 02');
+        expect(cmText('editor')).toBe(cdn);
+      });
+    });
+
+    test('offsets are right in files with CRLF or CR line endings', async () => {
+      dispatchDrop(
+        byId('editor'),
+        new File(['# note\r\n[123,456]'], 'crlf.cdn')
+      );
+      await vi.waitFor(() =>
+        expect(cmText('editor')).toBe('# note\n[123,456]')
+      );
+      byId('hexview').querySelectorAll<HTMLElement>('.hex-bytes')[1]!.click();
+      expect(getSelection()!.toString()).toBe('123');
+
+      byId('cddl-toggle-btn').click();
+      dispatchDrop(
+        byId('cddl-editor'),
+        new File(['; test\r\na = int'], 'crlf.cddl')
+      );
+      await vi.waitFor(() =>
+        expect(cmText('cddl-editor')).toBe('; test\na = int')
+      );
+      expect(
+        byId('cddl-editor').querySelector('.validation-error')!.textContent
+      ).toBe('int');
+      byId('cddl-toggle-btn').click();
+
+      dispatchDrop(byId('editor'), new File(['# note\r1'], 'cr.cdn'));
+      await vi.waitFor(() => expect(cmText('editor')).toBe('# note\n1'));
+      expect(byId('byte-count').textContent).toBe('· 1 byte');
+    });
+
+    test('Edit mode shows the bytes of a file dropped onto it while it has the focus', async () => {
+      byId<HTMLSelectElement>('opt-indent').value = '';
+      byId('tab-edit').click();
+      await page.elementLocator(hexEditContent()).fill('82 01 02');
+      await vi.waitFor(() => expect(cmText('editor')).toBe('[1,2]'));
+      dispatchDrop(
+        byId('bytes-edit-wrap'),
+        new File([new Uint8Array([0x83, 1, 2, 3])], 'a.cbor')
+      );
+      await vi.waitFor(() => expect(cmText('editor')).toBe('[1,2,3]'));
+      expect(cmText('bytes-edit-host')).toBe('83 01 02 03');
+      // Converts the bytes again under the new schema state
+      byId('cddl-toggle-btn').click();
+      expect(cmText('editor')).toBe('[1,2,3]');
+      byId('cddl-toggle-btn').click();
+      expect(cmText('editor')).toBe('[1,2,3]');
       byId('tab-annotated').click();
     });
 
@@ -1157,8 +1388,8 @@ describe('playground', () => {
       expect(cmText('bytes-edit-host')).toBe(hex);
       // Explicitly blurred (not just "some other element gets clicked
       // next") — the corruption this test guards against only happens
-      // while hexEditEditor.hasFocus is false (see renderBytesPane()'s own
-      // `mode === 'edit' && !hexEditEditor.hasFocus` guard), and a plain
+      // while hexEditEditor.hasFocus is false (see main.ts's own
+      // keepsHexEditText()), and a plain
       // DOM .click() below isn't guaranteed to shift focus as reliably as
       // a real user click would.
       (document.activeElement as HTMLElement | null)?.blur();
