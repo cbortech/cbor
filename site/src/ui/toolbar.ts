@@ -10,6 +10,7 @@ import type {
 } from '@cbortech/cbor';
 import { EXAMPLES, type Example } from '../examples';
 import { EXTENSION_ENTRIES } from '../extensions';
+import { el } from './dom';
 
 export type BytesMode = 'annotated' | 'plain' | 'js' | 'edit';
 
@@ -36,7 +37,7 @@ export function initTheme(): void {
     stored ??
     (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
   document.documentElement.dataset.theme = theme;
-  document.getElementById('theme-toggle')!.addEventListener('click', () => {
+  el('theme-toggle').addEventListener('click', () => {
     const next =
       document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
@@ -65,43 +66,8 @@ export async function copyWithFeedback(
   }
 }
 
-/** Accept files dropped onto `target`, with a visual drop-zone cue. */
-export function initFileDrop(
-  target: HTMLElement,
-  onFile: (file: File) => void
-): void {
-  const hasFiles = (event: DragEvent): boolean =>
-    Array.from(event.dataTransfer?.types ?? []).includes('Files');
-
-  target.addEventListener('dragover', (event) => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-    target.classList.add('is-file-dragover');
-  });
-  target.addEventListener('dragleave', (event) => {
-    const next = event.relatedTarget;
-    if (!(next instanceof Node) || !target.contains(next)) {
-      target.classList.remove('is-file-dragover');
-    }
-  });
-  target.addEventListener(
-    'drop',
-    (event) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      target.classList.remove('is-file-dragover');
-      const file = event.dataTransfer?.files[0];
-      if (!file) return;
-      onFile(file);
-    },
-    true
-  );
-}
-
 export function initExamples(onSelect: (example: Example) => void): () => void {
-  const select = document.getElementById('examples') as HTMLSelectElement;
+  const select = el<HTMLSelectElement>('examples');
   for (const example of EXAMPLES) {
     const option = document.createElement('option');
     option.value = example.name;
@@ -119,8 +85,8 @@ export function initExamples(onSelect: (example: Example) => void): () => void {
 
 /** Wire a toolbar icon button to show/hide its popover, closing on outside click. */
 export function wirePopoverToggle(buttonId: string, popoverId: string): void {
-  const button = document.getElementById(buttonId)!;
-  const popover = document.getElementById(popoverId)!;
+  const button = el(buttonId);
+  const popover = el(popoverId);
   button.addEventListener('click', (e) => {
     e.stopPropagation();
     const open = popover.hidden;
@@ -187,12 +153,8 @@ const NOTATION_PRESERVE_PAIRS = [
  * onto the "Preserve everything" master checkbox (checked / unchecked /
  * indeterminate). */
 function syncPreserveAllCheckbox(): void {
-  const master = document.getElementById(
-    'opt-preserve-all'
-  ) as HTMLInputElement;
-  const boxes = PRESERVE_OPTION_IDS.map(
-    (id) => document.getElementById(id) as HTMLInputElement
-  );
+  const master = el<HTMLInputElement>('opt-preserve-all');
+  const boxes = PRESERVE_OPTION_IDS.map((id) => el<HTMLInputElement>(id));
   const checkedCount = boxes.filter((box) => box.checked).length;
   master.checked = checkedCount === boxes.length;
   master.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
@@ -213,8 +175,7 @@ function syncPreserveAllCheckbox(): void {
  * on .opt-hint — so the check works before the hover transition has run.
  */
 export function wireHintFlip(popoverId: string): void {
-  const popover = document.getElementById(popoverId);
-  if (!popover) return;
+  const popover = el(popoverId);
   for (const hint of popover.querySelectorAll<HTMLElement>('.opt-hint')) {
     const label = hint.closest('label')!;
     label.addEventListener('mouseenter', () => {
@@ -230,32 +191,25 @@ export function wireHintFlip(popoverId: string): void {
 export function initFormatPopover(): void {
   wirePopoverToggle('format-opts-btn', 'format-popover');
   wireHintFlip('format-popover');
-  const indentSelect = document.getElementById(
-    'opt-indent'
-  ) as HTMLSelectElement;
+  const indentSelect = el<HTMLSelectElement>('opt-indent');
   const syncLayoutOptions = () => {
     const compact = indentSelect.value === '';
     for (const id of LAYOUT_OPTION_IDS) {
-      (document.getElementById(id) as HTMLInputElement).disabled = compact;
+      el<HTMLInputElement>(id).disabled = compact;
     }
   };
   indentSelect.addEventListener('change', syncLayoutOptions);
   syncLayoutOptions();
 
-  const preserveAll = document.getElementById(
-    'opt-preserve-all'
-  ) as HTMLInputElement;
+  const preserveAll = el<HTMLInputElement>('opt-preserve-all');
   preserveAll.addEventListener('change', () => {
     for (const id of PRESERVE_OPTION_IDS) {
-      (document.getElementById(id) as HTMLInputElement).checked =
-        preserveAll.checked;
+      el<HTMLInputElement>(id).checked = preserveAll.checked;
     }
     preserveAll.indeterminate = false;
   });
   for (const id of PRESERVE_OPTION_IDS) {
-    document
-      .getElementById(id)!
-      .addEventListener('change', syncPreserveAllCheckbox);
+    el(id).addEventListener('change', syncPreserveAllCheckbox);
   }
   syncPreserveAllCheckbox();
 
@@ -263,8 +217,8 @@ export function initFormatPopover(): void {
   // drop the preserve option that would otherwise make the choice a no-op.
   // One-way only: switching back never re-checks it.
   for (const [selectId, preserveId] of NOTATION_PRESERVE_PAIRS) {
-    document.getElementById(selectId)!.addEventListener('change', () => {
-      const box = document.getElementById(preserveId) as HTMLInputElement;
+    el(selectId).addEventListener('change', () => {
+      const box = el<HTMLInputElement>(preserveId);
       if (!box.checked) return;
       box.checked = false;
       syncPreserveAllCheckbox();
@@ -273,8 +227,8 @@ export function initFormatPopover(): void {
 }
 
 export function readFormatOptions(): FromCDNOptions & ToCDNOptions {
-  const sel = (id: string) =>
-    (document.getElementById(id) as HTMLSelectElement).value;
+  const sel = (id: string) => el<HTMLSelectElement>(id).value;
+  const checked = (id: string) => el<HTMLInputElement>(id).checked;
   const indentRaw = sel('opt-indent');
   const options: FromCDNOptions & ToCDNOptions = {
     commas: sel('opt-commas') as ToCDNOptions['commas'],
@@ -289,39 +243,19 @@ export function readFormatOptions(): FromCDNOptions & ToCDNOptions {
   if (encInd !== 'auto') options.encodingIndicators = encInd;
   const commentsStyle = sel('opt-comments-style') as ToCDNOptions['comments'];
   if (commentsStyle !== 'strip') options.comments = commentsStyle;
-  if (
-    (document.getElementById('opt-split-newline') as HTMLInputElement).checked
-  )
-    options.splitNewline = true;
-  if ((document.getElementById('opt-split-cdn') as HTMLInputElement).checked)
-    options.splitCdn = true;
-  if ((document.getElementById('opt-inline-leaf') as HTMLInputElement).checked)
-    options.inlineLeafContainers = true;
-  if ((document.getElementById('opt-comments') as HTMLInputElement).checked)
-    options.preserveComments = true;
-  if ((document.getElementById('opt-blank-lines') as HTMLInputElement).checked)
-    options.preserveBlankLines = true;
-  if ((document.getElementById('opt-concat') as HTMLInputElement).checked)
-    options.preserveConcatenation = true;
-  if ((document.getElementById('opt-byte-string') as HTMLInputElement).checked)
-    options.preserveByteString = true;
-  if ((document.getElementById('opt-raw-string') as HTMLInputElement).checked)
-    options.preserveRawString = true;
-  if (
-    (document.getElementById('opt-number-format') as HTMLInputElement).checked
-  )
-    options.preserveNumberFormat = true;
-  if ((document.getElementById('opt-app-sequence') as HTMLInputElement).checked)
-    options.preserveAppPrefix = true;
-  if (!(document.getElementById('opt-app-strings') as HTMLInputElement).checked)
-    options.appPrefix = false;
-  if ((document.getElementById('opt-concat-t1b1') as HTMLInputElement).checked)
-    options.modernConcat = true;
-  if (
-    (document.getElementById('opt-stream-ilbs-ilts') as HTMLInputElement)
-      .checked
-  )
-    options.modernStreamSyntax = true;
+  if (checked('opt-split-newline')) options.splitNewline = true;
+  if (checked('opt-split-cdn')) options.splitCdn = true;
+  if (checked('opt-inline-leaf')) options.inlineLeafContainers = true;
+  if (checked('opt-comments')) options.preserveComments = true;
+  if (checked('opt-blank-lines')) options.preserveBlankLines = true;
+  if (checked('opt-concat')) options.preserveConcatenation = true;
+  if (checked('opt-byte-string')) options.preserveByteString = true;
+  if (checked('opt-raw-string')) options.preserveRawString = true;
+  if (checked('opt-number-format')) options.preserveNumberFormat = true;
+  if (checked('opt-app-sequence')) options.preserveAppPrefix = true;
+  if (!checked('opt-app-strings')) options.appPrefix = false;
+  if (checked('opt-concat-t1b1')) options.modernConcat = true;
+  if (checked('opt-stream-ilbs-ilts')) options.modernStreamSyntax = true;
   return options;
 }
 
@@ -351,8 +285,8 @@ function saveDisabledExtKeys(disabled: Set<string>): void {
  */
 export function initExtensionsPopover(onChange: () => void): void {
   wirePopoverToggle('ext-opts-btn', 'ext-popover');
-  const builtinGroup = document.getElementById('ext-popover-builtin')!;
-  const extraGroup = document.getElementById('ext-popover-extra')!;
+  const builtinGroup = el('ext-popover-builtin');
+  const extraGroup = el('ext-popover-extra');
   const disabled = loadDisabledExtKeys();
 
   for (const entry of EXTENSION_ENTRIES) {

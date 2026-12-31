@@ -3,24 +3,13 @@
  * Handles the library's representations: bigints, boxed tagged values,
  * Simple instances, MapEntries, Uint8Array, Set, and Map.
  *
- * `tokenizeJS` walks the value once into a flat list of `JSChunk`s — plain
- * structural text (brackets, commas, indentation) plus classed value text —
- * and both `inspectJS` (plain string) and `appendJSChunks` (DOM spans) are
- * thin projections of that same list, so the two can never drift apart.
- * Chunk classes reuse the CDN editor's own token classes (`.cdn-num`,
- * `.cdn-str`, ...), so a decoded value is colored the same way here as its
- * CDN spelling would be.
+ * Values reuse the CDN editor's own token classes (`.cdn-num`, `.cdn-str`,
+ * ...), so a decoded value is colored the same way here as its CDN spelling
+ * would be.
  */
 import { MapEntries, Simple, Tag } from '@cbortech/cbor';
 
 const IND = '  ';
-
-export interface JSChunk {
-  text: string;
-  /** One of the shared `.cdn-*` token classes, or undefined for plain
-   * structural text (brackets, commas, colons, indentation). */
-  cls?: string;
-}
 
 type Emit = (text: string, cls?: string) => void;
 
@@ -154,33 +143,19 @@ function emitInner(value: unknown, depth: number, emit: Emit): void {
   emit(`\n${close}}`);
 }
 
-/** Walk `value` into a flat list of plain/classed text chunks. */
-export function tokenizeJS(value: unknown): JSChunk[] {
-  const chunks: JSChunk[] = [];
-  emitValue(value, 0, (text, cls) => chunks.push({ text, cls }));
-  return chunks;
-}
-
-/** Plain-text rendering — every chunk's text, concatenated. */
-export function inspectJS(value: unknown): string {
-  return tokenizeJS(value)
-    .map((c) => c.text)
-    .join('');
-}
-
-/** Append `chunks` to `container` as text nodes and `.cdn-*`-classed spans. */
-export function appendJSChunks(
-  container: HTMLElement,
-  chunks: JSChunk[]
-): void {
-  for (const { text, cls } of chunks) {
+/**
+ * Append `value` to `container`: plain structural text (brackets, commas,
+ * colons, indentation) as text nodes, the rest as `.cdn-*`-classed spans.
+ */
+export function appendJS(container: HTMLElement, value: unknown): void {
+  emitValue(value, 0, (text, cls) => {
     if (!cls) {
       container.appendChild(document.createTextNode(text));
-      continue;
+      return;
     }
     const span = document.createElement('span');
     span.className = cls;
     span.textContent = text;
     container.appendChild(span);
-  }
+  });
 }

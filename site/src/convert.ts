@@ -11,6 +11,8 @@ import {
   createERefExtension,
   annotateERefKeys,
   CddlMismatchError,
+  type CborExtension,
+  type FromCBOROptions,
   type FromCDNOptions,
   type ParseWarning,
   type ToCDNOptions,
@@ -21,6 +23,20 @@ import type { CddlSchema } from '@cbortech/cbor/cddl';
 import { buildRangeMap, type NodeRange } from './mapping/lockstep';
 import { buildRows, type HexRow } from './hexview/build-rows';
 import { getEnabledExtensions, isERefEnabled } from './ui/toolbar';
+
+/**
+ * `extensions`, with `e'...'` in front if a schema is given and its checkbox
+ * in the Extensions popover is checked (`isERefEnabled()`): `e'name'` then
+ * resolves to whatever integer the schema names it.
+ */
+export function withERef(
+  extensions: CborExtension[],
+  cddlSchema: CddlSchema | null | undefined
+): CborExtension[] {
+  return cddlSchema && isERefEnabled()
+    ? [createERefExtension(cddlSchema), ...extensions]
+    : extensions;
+}
 
 /**
  * `e'...'` annotation for input that was decoded/parsed *without* the
@@ -37,7 +53,7 @@ import { getEnabledExtensions, isERefEnabled } from './ui/toolbar';
  * itself was decoded/parsed with, so embedded content expanded to `<<…>>`
  * (see `annotateERefKeys()`) decodes with the same ones.
  */
-export function annotateIfValid(
+function annotateIfValid(
   item: CborItem,
   cddlSchema: CddlSchema | null | undefined,
   decodeOptions: ReturnType<typeof getEnabledExtensions>
@@ -51,19 +67,13 @@ export interface ConversionOk {
   ok: true;
   empty: false;
   bytes: Uint8Array;
-  /** First (or only) CDN AST item — kept for backward compatibility. */
-  cdnAst: CborItem;
-  /** All CDN AST items (length === seqLength), with source char offsets. */
+  /** The CDN AST items (one for a single-item input), with source char offsets. */
   cdnAsts: CborItem[];
-  /** First (or only) binary AST item — kept for backward compatibility. */
-  binAst: CborItem;
-  /** All binary AST items (length === seqLength). */
+  /** The binary AST items, decoded from `bytes`. */
   binAsts: CborItem[];
   rows: HexRow[];
   ranges: NodeRange[];
   warnings: ParseWarning[];
-  /** Number of sequence items (1 for a single-item input). */
-  seqLength: number;
 }
 
 export interface ConversionEmpty {
@@ -92,10 +102,8 @@ function pushAll<T>(target: T[], source: readonly T[]): void {
 
 /**
  * `cddlSchema`, when given, registers the `e'...'` external-reference
- * app-extension (draft-ietf-cbor-edn-e-ref) — so `e'name'` resolves to
- * whatever integer the schema names it — for CDN parsing only, and only
- * while the `e'...'` checkbox in the Extensions popover is also checked
- * (`isERefEnabled()`). Deliberately *not* passed as the library's own
+ * app-extension (draft-ietf-cbor-edn-e-ref) for CDN parsing only (see
+ * `withERef()`). Deliberately *not* passed as the library's own
  * `cddl` option (which would also validate and throw `CddlMismatchError` on
  * a mismatch): this pipeline must keep converting arbitrary CDN even when
  * it doesn't match the schema open in the CDDL pane, exactly as it already
@@ -114,10 +122,7 @@ export function convertCdn(
     const seqOpts = {
       strict: false,
       onWarning: (w: ParseWarning) => warnings.push(w),
-      extensions:
-        cddlSchema && isERefEnabled()
-          ? [createERefExtension(cddlSchema), ...extensions]
-          : extensions,
+      extensions: withERef(extensions, cddlSchema),
       builtinExtensions,
     };
 
@@ -152,9 +157,9 @@ export function convertCdn(
       }),
     ];
 
-    // Annotate each binAst the same way bytesToCdnText() annotates its own
-    // items — the JS pane renders `binAst`/`binAsts` directly (see
-    // `main.ts`'s `update()`), and without this, a plain integer map key
+    // Annotate each binAst the same way decodeToCdnText() annotates its own
+    // items — the JS pane renders `binAsts` directly (see
+    // `main.ts`'s `renderBytesPane()`), and without this, a plain integer map key
     // decoded straight from bytes never becomes a `CborERefUint`/
     // `CborERefNint`, so `toJS()` has no name to use and 'auto' falls back
     // to `MapEntries` even though the CDN source spelled `e'title'`
@@ -176,14 +181,11 @@ export function convertCdn(
       ok: true,
       empty: false,
       bytes,
-      cdnAst: cdnAsts[0]!,
       cdnAsts,
-      binAst: binAsts[0]!,
       binAsts,
       rows,
       ranges,
       warnings,
-      seqLength: cdnAsts.length,
     };
   } catch (error) {
     return { ok: false, error };
@@ -246,7 +248,7 @@ function formatComments(
  * `cddlSchema`, when given, validates each item as it's parsed and throws
  * `CddlMismatchError` on the first mismatch (same fail-fast behavior the
  * library's own `cddl` option gives `fromCDNSeq` directly) — unlike
- * `convertCdn()`/`bytesToCdnText()`'s own soft handling, Format is a
+ * `convertCdn()`/`decodeToCdnText()`'s own soft handling, Format is a
  * deliberate, one-shot action a reader expects to fail loudly on invalid
  * input, not keep converting best-effort while they type. Registers the
  * `e'...'` extension and annotates each valid item the same way those two
@@ -264,10 +266,7 @@ export function formatCdnText(
     !!options.preserveBlankLines && hasPrettyIndent(options.indent);
   const parseOptions: FromCDNOptions = {
     ...options,
-    extensions:
-      cddlSchema && isERefEnabled()
-        ? [createERefExtension(cddlSchema), ...(options.extensions ?? [])]
-        : options.extensions,
+    extensions: withERef(options.extensions ?? [], cddlSchema),
   };
   const items: CborItem[] = [];
   for (const item of CBOR.fromCDNSeq(text, parseOptions)) {
@@ -301,34 +300,59 @@ export function formatCdnText(
   return cdn;
 }
 
-/**
- * Parse pasted bytes (plain hex or an annotated hex dump) back to CDN text.
- * Handles CBOR Sequences: each item is converted to CDN on its own line.
- */
-export function bytesToCdnText(
-  hexDumpText: string,
-  formatOptions?: ToCDNOptions,
-  cddlSchema?: CddlSchema | null
-): {
+/** CDN text for bytes of any origin, and the warnings from decoding them. */
+export interface DecodedCdn {
   cdn: string;
   warnings: string[];
-} {
+}
+
+/** Convert a hex dump (plain hex or an annotated one) to CDN text. */
+export function hexDumpToCdnText(
+  hexDump: string,
+  formatOptions: ToCDNOptions,
+  cddlSchema: CddlSchema | null
+): DecodedCdn {
+  return decodeToCdnText(
+    (options) => CBOR.fromHexDumpSeq(hexDump, options),
+    formatOptions,
+    cddlSchema
+  );
+}
+
+/** Convert encoded CBOR, e.g. the content of a file, to CDN text. */
+export function cborToCdnText(
+  bytes: Uint8Array,
+  formatOptions: ToCDNOptions,
+  cddlSchema: CddlSchema | null
+): DecodedCdn {
+  return decodeToCdnText(
+    (options) => CBOR.fromCBORSeq(bytes, options),
+    formatOptions,
+    cddlSchema
+  );
+}
+
+/** Each item of a CBOR Sequence is written on its own line. */
+function decodeToCdnText(
+  decode: (options: FromCBOROptions) => Iterable<CborItem>,
+  formatOptions: ToCDNOptions,
+  cddlSchema: CddlSchema | null
+): DecodedCdn {
   const warnings: string[] = [];
-  const { extensions, builtinExtensions } = getEnabledExtensions();
+  const enabledExtensions = getEnabledExtensions();
   const items = [
-    ...CBOR.fromHexDumpSeq(hexDumpText, {
-      extensions,
-      builtinExtensions,
+    ...decode({
+      ...enabledExtensions,
       strict: false,
       onWarning: (w) => warnings.push(w.message),
     }),
   ];
-  if (items.length === 0) return { cdn: '', warnings };
   for (const item of items)
-    annotateIfValid(item, cddlSchema, { extensions, builtinExtensions });
-  const opts: ToCDNOptions = formatOptions ?? { indent: 2 };
-  const cdn = items.map((item) => item.toCDN(opts)).join('\n');
-  return { cdn, warnings };
+    annotateIfValid(item, cddlSchema, enabledExtensions);
+  return {
+    cdn: items.map((item) => item.toCDN(formatOptions)).join('\n'),
+    warnings,
+  };
 }
 
 export function bytesToHexString(bytes: Uint8Array): string {

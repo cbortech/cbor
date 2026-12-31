@@ -14,8 +14,6 @@ import {
   indentWithTab,
 } from '@codemirror/commands';
 import { lintGutter, lintKeymap } from '@codemirror/lint';
-import { cdnHighlight } from './cdn-highlight';
-import { cdnLinter } from './cdn-lint';
 import { validationField } from './validation-deco';
 import { editorTheme } from './theme';
 
@@ -23,17 +21,17 @@ export interface EditorCallbacks {
   /** Fired on every document change (callers debounce as needed). */
   onDocChanged: (text: string) => void;
   /** Fired when the primary cursor moves. */
-  onCursorMoved: (pos: number) => void;
+  onCursorMoved?: (pos: number) => void;
 }
 
 export function createEditor(
   parent: HTMLElement,
   initialText: string,
   callbacks: EditorCallbacks,
-  // Language-specific highlight/lint extensions; default is the CDN pair.
-  langExtensions: Extension[] = [cdnHighlight, cdnLinter]
+  // Language-specific highlight/lint extensions
+  langExtensions: Extension[]
 ): EditorView {
-  const view = new EditorView({
+  return new EditorView({
     parent,
     state: EditorState.create({
       doc: initialText,
@@ -58,12 +56,11 @@ export function createEditor(
           if (update.docChanged)
             callbacks.onDocChanged(update.state.doc.toString());
           if (update.selectionSet)
-            callbacks.onCursorMoved(update.state.selection.main.from);
+            callbacks.onCursorMoved?.(update.state.selection.main.from);
         }),
       ],
     }),
   });
-  return view;
 }
 
 /** Replace the whole document (e.g. example load, Format, bytes paste). */
