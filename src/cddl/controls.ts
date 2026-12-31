@@ -14,7 +14,7 @@ import { CborFloat } from '../ast/CborFloat';
 import { decodeCBOR, isDecodeError, isTooDeepError } from '../cbor/decoder';
 import { tooDeepMessage } from '../ast/nesting';
 import { textEncoder, utf8Strict } from '../utils/utf8';
-import { textValue, byteValue, intValueOf, describeInt } from './equal';
+import { textValue, byteValue, intValueOf, describeInt } from './nodeValues';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
 
 type Path = readonly (string | number)[];

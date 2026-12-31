@@ -304,9 +304,7 @@ export function withoutReviver(
  * the only field on `ToJSOptions` that's an ordinary mutable container, so
  * it's the only one that needs its own copy here.
  */
-export function toReadonlyNodeOptions(
-  options: ToJSOptions
-): ReadonlyToJSNodeOptions {
+function toReadonlyNodeOptions(options: ToJSOptions): ReadonlyToJSNodeOptions {
   const { reviver: _reviver, extensions, ...rest } = options;
   delete (rest as { [NO_FLOAT_LITERAL]?: unknown })[NO_FLOAT_LITERAL];
   return extensions ? { ...rest, extensions: [...extensions] } : rest;
@@ -562,9 +560,7 @@ export function needsCdnItemDispatch(
  * expose one that isn't part of `ToCDNOptions` at all. It would also have an
  * effect on another node that `ctx.options` is passed on to.
  */
-export function toReadonlyCdnOptions(
-  options: ToCDNOptions
-): ReadonlyToCDNOptions {
+function toReadonlyCdnOptions(options: ToCDNOptions): ReadonlyToCDNOptions {
   const { textStringFormat, ...rest } = options as ToCDNOptions & {
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
     [ADDED_COMMENTS]?: unknown;

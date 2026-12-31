@@ -21,7 +21,7 @@ import type {
   CddlType2,
 } from '../ast';
 import { getControl, type ControlDeps } from '../controls';
-import { byteValue, textValue } from '../equal';
+import { byteValue, textValue } from '../nodeValues';
 import { matchArrayGroup } from './arrays';
 import type { Ctx, Env, PathSeg, TypeMatching } from './context';
 import { existsIntGE } from './intSearch';

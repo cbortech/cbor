@@ -11,7 +11,7 @@ import { CborNint } from '../../ast/CborNint';
 import { CborSimple } from '../../ast/CborSimple';
 import { CborTag } from '../../ast/CborTag';
 import { CborUint } from '../../ast/CborUint';
-import { describeInt, intValueOf, textValue } from '../equal';
+import { describeInt, intValueOf, textValue } from '../nodeValues';
 import type { Ctx, PathSeg } from './context';
 
 /**

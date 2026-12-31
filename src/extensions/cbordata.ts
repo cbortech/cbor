@@ -27,7 +27,7 @@ import {
   reportViolation,
 } from '../cbor/decoder';
 
-export const TAG_CBOR_DATA = 24n;
+const TAG_CBOR_DATA = 24n;
 
 /**
  * The `onWarning` that the content is decoded with. It has the options of the

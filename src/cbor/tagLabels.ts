@@ -23,7 +23,7 @@ const NAMED_TAGS: ReadonlyMap<bigint, string> = new Map([
  * `undefined` when `tag` isn't in that range. The mapping never produces a
  * zero byte, so a tag with a zero in either of its low two bytes isn't one.
  */
-export function coapContentFormatOfTag(tag: bigint): number | undefined {
+function coapContentFormatOfTag(tag: bigint): number | undefined {
   if (tag < COAP_CT_TAG_MIN || tag > COAP_CT_TAG_MAX) return undefined;
   const hi = Number((tag >> 8n) & 0xffn);
   const lo = Number(tag & 0xffn);
@@ -38,7 +38,7 @@ export function coapContentFormatOfTag(tag: bigint): number | undefined {
  * outside `0x01000000`..`0xFFFFFFFF` or any byte isn't printable ASCII
  * (`0x20`..`0x7E`).
  */
-export function asciiMnemonicOfTag(tag: bigint): string | undefined {
+function asciiMnemonicOfTag(tag: bigint): string | undefined {
   if (tag < PROTOCOL_TAG_MIN || tag > PROTOCOL_TAG_MAX) return undefined;
   let s = '';
   for (let shift = 24n; shift >= 0n; shift -= 8n) {

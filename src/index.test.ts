@@ -646,6 +646,19 @@ describe('CborMap.toJS() — __proto__ key safety', () => {
 // ─── 13. toHexDump / CBOR.fromHexDump round-trip ─────────────────────────────
 
 describe('toHexDump / CBOR.fromHexDump', () => {
+  test('embedded CBOR is written item by item', () => {
+    const ast = CBOR.fromCDN('[<<1, "a">>_1, <<>>]');
+    const dump = ast.toHexDump();
+    expect(dump.split('\n').map((line) => line.replace(/ +/g, ' '))).toEqual([
+      '82 -- Array of length 2',
+      ' 59 00 03 -- Embedded CBOR sequence, 3 bytes',
+      ' 01 -- 1',
+      ' 61 61 -- "a"',
+      ' 40 -- Embedded CBOR sequence, 0 bytes',
+    ]);
+    expect(CBOR.fromHexDump(dump).toCBOR()).toEqual(ast.toCBOR());
+  });
+
   test('leaf value round-trips through hex dump', () => {
     const ast = parseCDN('42');
     const dump = ast.toHexDump();

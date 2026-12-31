@@ -124,8 +124,8 @@ type KeyedEntry = Extract<CddlGroupEntry, { kind: 'entry' }> & {
 
 /**
  * The CDDL type governing one position in a JS value tree — opaque outside
- * this module; obtain one via `resolveRootScope()`, then `resolveNestedScope()`
- * for each property that itself holds a nested object.
+ * this module; obtain one from the `map` of `resolveRootPosition()`, then of
+ * `resolveNestedPosition()` for each property that itself holds a nested object.
  */
 export interface ERefScope {
   /**
@@ -139,22 +139,6 @@ export interface ERefScope {
    * doc.
    */
   readonly shape: Shape<KeyedEntry>;
-}
-
-/**
- * The scope for the schema's own root rule (or `ruleName`, matching
- * `ValidateOptions.rule` — `fromJS()`'s own eRefKeys resolution should
- * start from the same rule the caller will actually validate against).
- * `undefined` when the named rule doesn't exist, isn't a map type, or
- * can't be resolved this way at all — see the module doc's Scope note.
- */
-export function resolveRootScope(
-  schema: CddlSchema,
-  ruleName?: string
-): ERefScope | undefined {
-  const name = ruleName ?? schema.root?.name;
-  if (!name) return undefined;
-  return mapScopeOfType(schema, ruleRefType(name));
 }
 
 /**
@@ -188,8 +172,13 @@ export interface ERefPosition {
 export const NO_POSITION: ERefPosition = {};
 
 /**
- * `resolveRootScope()`'s own counterpart covering an array root too —
- * e.g. `COSE_Sign1 = [protected: …, unprotected: header_map, …]`.
+ * The position of the schema's own root rule (or `ruleName`, matching
+ * `ValidateOptions.rule` — `fromJS()`'s own eRefKeys resolution should
+ * start from the same rule the caller will actually validate against),
+ * which may be a map or an array, e.g.
+ * `COSE_Sign1 = [protected: …, unprotected: header_map, …]`. `NO_POSITION`
+ * when the named rule doesn't exist, is neither of these, or can't be
+ * resolved this way at all — see the module doc's Scope note.
  */
 export function resolveRootPosition(
   schema: CddlSchema,
@@ -201,8 +190,38 @@ export function resolveRootPosition(
 }
 
 /**
- * `resolveNestedScope()`'s own counterpart covering an array value too —
- * the position of `identifier`'s own value within map scope `scope`.
+ * The position of `identifier`'s own value within map scope `scope` — matching, across every
+ * one of `scope`'s own alternatives, an entry whose member key is either a
+ * literal bareword/quoted-text key equal to `identifier` (a `string`), the
+ * `&(name: value)`/bare-reference entry that names it (only when
+ * `identifier` is itself one of `scope`'s own `scopeNameToValue()` names),
+ * *or* a differently-spelled member key that resolves to that exact same
+ * integer value — e.g. a literal `1: …` entry in one alternative and
+ * `&(data: 1) => …` in another both govern the same wire position, even
+ * though only the second one *names* it. Passing `identifier` as a
+ * `bigint` instead skips name resolution entirely and matches purely by
+ * that integer value — for a wire key with no name of its own at all, e.g.
+ * a literal `1: &(AES-CCM-16-64-128: 10)` entry, whose value can still be
+ * resolved this way even though the key `1` itself was never eRefKeys
+ * -eligible (see `extensions/eref.ts`'s own use of this for exactly this
+ * case). Every matching entry's own value type is resolved into the
+ * position's own alternatives (kept separate from each other the same
+ * way `scope`'s own were — see the module doc); `NO_POSITION` when nothing
+ * matches `identifier` at all, when what matches resolves to neither a map
+ * nor an array type, or when an open/wildcard member key (`isOpenEntry()`)
+ * at or before the matching entry, *within that same alternative*, could
+ * equally claim the same wire key with a shape this resolver can't pin
+ * down — see `isOpenEntry()`'s own doc for exactly when that does and
+ * doesn't apply. The object being converted might just as well belong to
+ * that open entry instead of whichever named one matched literally, so
+ * descending as if it definitely doesn't would risk exactly the same
+ * "wrong alternative" misconversion `scopeNameToValue()`'s own doc
+ * describes for `scope`'s own direct names.
+ *
+ * `respectDeclarationOrder` (default `true`) — see `scopeNameToValue()`'s
+ * own doc; `fromJS()` passes `false` when descending from a JS property
+ * name it hasn't (or can't) also convert to an integer key this same way,
+ * so the position it resolves stays consistent with that decision.
  */
 export function resolveNestedPosition(
   schema: CddlSchema,
@@ -557,102 +576,19 @@ export function resolvesGloballyTo(
 }
 
 /**
- * `scopeNameToValue()`'s own result, inverted — dropping any value bound to
- * more than one *different* name at this position, since picking either
- * would be an arbitrary, unjustified choice this position's own schema
- * doesn't actually make (each individual name is still unambiguous on its
- * own — see `scopeNameToValue()`'s own doc — this is only about two
- * *different* names colliding on the same value). Used wherever a caller
- * already has an integer *value* (not a name) — e.g. an already-decoded map
- * key, or a `MapEntries` entry whose key is a plain number rather than a
- * string — and needs to know which name, if any, unambiguously describes
- * it at this position, so it can resolve a nested scope for that entry's
- * own value the same way a literal string key's name would (see
- * `extensions/eref.ts` and `js/fromJS.ts`'s own uses).
- */
-export function scopeValueToName(
-  schema: CddlSchema,
-  scope: ERefScope
-): ReadonlyMap<bigint, string> {
-  const byValue = new Map<bigint, string>();
-  const ambiguous = new Set<bigint>();
-  for (const [name, value] of scopeNameToValue(schema, scope)) {
-    if (byValue.has(value)) {
-      ambiguous.add(value);
-      continue;
-    }
-    byValue.set(value, name);
-  }
-  for (const value of ambiguous) byValue.delete(value);
-  return byValue;
-}
-
-/**
- * The scope for `identifier`'s own nested value — matching, across every
- * one of `scope`'s own alternatives, an entry whose member key is either a
- * literal bareword/quoted-text key equal to `identifier` (a `string`), the
- * `&(name: value)`/bare-reference entry that names it (only when
- * `identifier` is itself one of `scope`'s own `scopeNameToValue()` names),
- * *or* a differently-spelled member key that resolves to that exact same
- * integer value — e.g. a literal `1: …` entry in one alternative and
- * `&(data: 1) => …` in another both govern the same wire position, even
- * though only the second one *names* it. Passing `identifier` as a
- * `bigint` instead skips name resolution entirely and matches purely by
- * that integer value — for a wire key with no name of its own at all, e.g.
- * a literal `1: &(AES-CCM-16-64-128: 10)` entry, whose value can still be
- * resolved this way even though the key `1` itself was never eRefKeys
- * -eligible (see `extensions/eref.ts`'s own use of this for exactly this
- * case). Every matching entry's own value type is resolved into the
- * nested scope's own alternatives (kept separate from each other the same
- * way `scope`'s own were — see the module doc); `undefined` when nothing
- * matches `identifier` at all, when what matches doesn't resolve to a map
- * type anywhere, or when an open/wildcard member key (`isOpenEntry()`)
- * at or before the matching entry, *within that same alternative*, could
- * equally claim the same wire key with a shape this resolver can't pin
- * down — see `isOpenEntry()`'s own doc for exactly when that does and
- * doesn't apply. The object being converted might just as well belong to
- * that open entry instead of whichever named one matched literally, so
- * descending as if it definitely doesn't would risk exactly the same
- * "wrong alternative" misconversion `scopeNameToValue()`'s own doc
- * describes for `scope`'s own direct names.
- *
- * `respectDeclarationOrder` (default `true`) — see `scopeNameToValue()`'s
- * own doc; `fromJS()` passes `false` when descending from a JS property
- * name it hasn't (or can't) also convert to an integer key this same way,
- * so the nested scope it resolves stays consistent with that decision.
- */
-export function resolveNestedScope(
-  schema: CddlSchema,
-  scope: ERefScope,
-  identifier: string | bigint,
-  respectDeclarationOrder = true
-): ERefScope | undefined {
-  const merged = matchingValueType(
-    schema,
-    scope,
-    identifier,
-    respectDeclarationOrder
-  );
-  return merged && mapScopeOfType(schema, merged);
-}
-
-/**
  * `identifier`'s own entries' value types, matched and merged across every
- * one of `scope`'s own alternatives the same way `resolveNestedScope()`'s
+ * one of `scope`'s own alternatives the same way `resolveNestedPosition()`'s
  * own doc describes (literal spelling, a named `&(name: value)`/bare-
  * reference entry, or a differently-spelled entry resolving to the same
  * integer value). A `bigint` identifier matches purely by value, skipping
- * name resolution entirely (see `resolveNestedScope()`'s own doc) — one
+ * name resolution entirely (see `resolveNestedPosition()`'s own doc) — one
  * combined `CddlType` representing every alternative's own value type for
  * this position. Within one alternative, only an entry *before* that
  * alternative's own first open/wildcard one is matched — a later entry might
  * never actually be reached for a given wire key (see `isOpenEntry()`'s own
  * doc), so it's excluded the same
  * way an unrecognized construct always is. `undefined` when nothing
- * matches `identifier` at all this way. Shared by `resolveNestedScope()`
- * (resolved further into a nested map type) and `resolveValueEnumName()`
- * (resolved into a closed set of named integer constants instead — see its
- * own doc).
+ * matches `identifier` at all this way.
  */
 function matchingValueType(
   schema: CddlSchema,
@@ -689,34 +625,6 @@ function matchingValueType(
 }
 
 /**
- * The name safely labeling `value` when it's the value of `identifier`'s
- * own entry within `scope` — resolving that entry's own value type
- * (`matchingValueType()`, the same position-aware matching
- * `resolveNestedScope()` uses) via `enumNamesOf()`. Symmetric with
- * `resolveNestedScope()`, but for a value whose *type* is (or resolves to)
- * a closed `&(name: value)` choice of named integer constants — e.g.
- * `? &(gp_enc_alg: -4) => &(AES-CCM-16-64-128: 10, …)` — rather than a
- * nested map. `identifier` may be a `bigint` to match purely by the key's
- * own value when it has no name of its own at all (see
- * `resolveNestedScope()`'s own doc). `undefined` when no matching entry's
- * value type names `value` this way, when any matching entry's value type
- * can't be confidently resolved (see `enumNamesOf()`'s own doc), or
- * when `scope` has an open/wildcard member key. Always uses the relaxed,
- * declaration-order-aware matching (see `scopeNameToValue()`'s own doc) —
- * every caller is on the annotation side, resolving an already-decoded
- * wire value, never `fromJS()`'s own forward conversion.
- */
-export function resolveValueEnumName(
-  schema: CddlSchema,
-  scope: ERefScope,
-  identifier: string | bigint,
-  value: bigint
-): string | undefined {
-  const merged = matchingValueType(schema, scope, identifier);
-  return merged ? enumNameOfType(schema, merged, value) : undefined;
-}
-
-/**
  * The name `type` — a value's own type, e.g. the merged types of the members that consumed it —
  * safely gives integer `value`: resolved via `enumNamesOf()`, so any
  * choice accepting the same integer under no name blocks it.
@@ -741,7 +649,7 @@ export function enumNameOfType(
  * value is `targetValue`. Without this, an alternative that spells the
  * *same* wire key a different way (e.g. a literal `1: …` where another
  * alternative uses `&(data: 1) => …`) would be missed entirely, silently
- * omitting a shape that could equally apply — see `resolveNestedScope()`'s
+ * omitting a shape that could equally apply — see `resolveNestedPosition()`'s
  * own doc. `key` is `undefined` when the caller only has a raw integer
  * value and no name at all — value-based matching still applies, just
  * never the literal-spelling branches.

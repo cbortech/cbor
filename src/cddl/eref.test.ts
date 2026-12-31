@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { CDDL } from './index';
 import { getERefTables } from './eref';
 import { CBOR } from '../cbor';
+import { annotateERefKeys } from '../index';
 import { CddlMismatchError } from './errors';
 import { MapEntries } from '../mapEntries';
 import type { CborArray } from '../ast/CborArray';
@@ -2174,5 +2175,68 @@ describe('byte strings typed `.cbor`/`.cborseq` render as <<...>>', () => {
     const bytes = Uint8Array.from([0x81, 0x42, 0x18, 0x01]);
     const item = CBOR.fromCBOR(bytes, { cddl });
     expect(item.toCBOR()).toEqual(bytes);
+  });
+});
+
+describe('annotateERefKeys() as public API', () => {
+  // The library itself always passes every argument, so only calls like these
+  // use the optional ones.
+  function annotate(
+    cddl: string,
+    cdn: string,
+    ...rest: [
+      ruleOrOptions?: Parameters<typeof annotateERefKeys>[2],
+      decodeOptions?: Parameters<typeof annotateERefKeys>[3],
+      passedOn?: boolean,
+    ]
+  ): string {
+    const item = CBOR.fromCDN(cdn);
+    annotateERefKeys(item, CDDL.compile(cddl), ...rest);
+    return item.toCDN();
+  }
+
+  test('the rule can be left out, or given by name or in options', () => {
+    const cddl = `
+      a = { &(first: 1) => int }
+      b = { &(second: 1) => int }
+    `;
+    expect(annotate(cddl, '{1: 2}')).toBe("{e'first':2}");
+    expect(annotate(cddl, '{1: 2}', 'b')).toBe("{e'second':2}");
+    expect(annotate(cddl, '{1: 2}', { rule: 'b' })).toBe("{e'second':2}");
+  });
+
+  // The two schemas need opposite answers, so no fixed default passes both.
+  test.each([
+    {
+      name: 'the wildcard has to pass the entry on to `title`',
+      cddl: 'a = { * int => int, &(title: 1) => int }',
+      passedOn: true,
+      other: '{1:2}',
+    },
+    {
+      name: 'the second alternative matches without passing anything on',
+      cddl: 'a = { * int => int, 1 => int } / { &(title: 1) => int }',
+      passedOn: false,
+      other: '{1:2}',
+    },
+  ])(
+    'without `passedOn`, the item is validated to find out: $name',
+    ({ cddl, passedOn, other }) => {
+      const named = "{e'title':2}";
+      expect(annotate(cddl, '{1: 2}')).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {})).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {}, passedOn)).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {}, !passedOn)).toBe(other);
+      // Also under a rule given by name.
+      expect(annotate(`x = int\n${cddl}`, '{1: 2}', 'a')).toBe(named);
+    }
+  );
+
+  test('embedded content decodes with the given options, if any', () => {
+    const cddl = 'a = [bstr .cbor any]';
+    expect(annotate(cddl, "[h'c100']")).toBe(`[<<DT'1970-01-01T00:00:00Z'>>]`);
+    expect(
+      annotate(cddl, "[h'c100']", undefined, { builtinExtensions: false })
+    ).toBe('[<<1(0)>>]');
   });
 });
