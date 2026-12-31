@@ -6,7 +6,7 @@ import { CborFloat } from '../../ast/CborFloat';
 import type { CborItem } from '../../ast/CborItem';
 import { bytesEqual } from '../../utils/bytes';
 import type { CddlType1, CddlType2, CddlValue } from '../ast';
-import { byteValue, describeInt, intValueOf, textValue } from '../equal';
+import { byteValue, describeInt, intValueOf, textValue } from '../nodeValues';
 import type { Ctx, Env, PathSeg } from './context';
 import { bindGenericsForDef, isPlainTypeEntry, ruleDefs } from './rules';
 

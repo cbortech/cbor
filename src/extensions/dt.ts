@@ -214,9 +214,9 @@ export function parseDtAppString(
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-export const PREFIX_DT = 'dt';
-export const PREFIX_DT_TAGGED = 'DT';
-export const TAG_EPOCH = 1n;
+const PREFIX_DT = 'dt';
+const PREFIX_DT_TAGGED = 'DT';
+const TAG_EPOCH = 1n;
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
 
@@ -425,9 +425,7 @@ function dtToJSHook(
  *   `CborTaggedEpochDtAsDateExt`; toJS() returns a `Date` object, and
  *   `fromJS(Date)` converts `Date` instances back to tagged epoch values.
  */
-export function createDtExtension(options?: {
-  jsDate?: boolean;
-}): CborExtension {
+function createDtExtension(options?: { jsDate?: boolean }): CborExtension {
   const useDate = options?.jsDate ?? false;
   const TaggedNode = useDate
     ? CborTaggedEpochDtAsDateExt

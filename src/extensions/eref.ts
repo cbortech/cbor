@@ -104,7 +104,7 @@ import {
 } from '../cddl/eRefScope';
 import { bytesEqual } from '../utils/bytes';
 
-export const PREFIX_EREF = 'e';
+const PREFIX_EREF = 'e';
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
 

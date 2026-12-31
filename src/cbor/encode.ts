@@ -377,7 +377,7 @@ const _f32buf = new DataView(new ArrayBuffer(4));
  * Returns true if `value` can be exactly represented as a float16 without
  * precision loss (including -0, Infinity, -Infinity, NaN identity).
  */
-export function canEncodeAsFloat16(value: number): boolean {
+function canEncodeAsFloat16(value: number): boolean {
   return Object.is(float16BitsToFloat64(float64ToFloat16Bits(value)), value);
 }
 
@@ -385,7 +385,7 @@ export function canEncodeAsFloat16(value: number): boolean {
  * Returns true if `value` can be exactly represented as a float32 without
  * precision loss.
  */
-export function canEncodeAsFloat32(value: number): boolean {
+function canEncodeAsFloat32(value: number): boolean {
   _f32buf.setFloat32(0, value, false);
   return Object.is(_f32buf.getFloat32(0, false), value);
 }

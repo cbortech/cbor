@@ -13,7 +13,7 @@ import type {
   CddlType,
   CddlType2,
 } from '../ast';
-import { intValueOf, textValue } from '../equal';
+import { intValueOf, textValue } from '../nodeValues';
 import {
   MapAssignment,
   type CutMode,

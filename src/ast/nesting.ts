@@ -22,7 +22,7 @@ import { CborTag } from './CborTag';
  * Every operation has to work at this depth in a process that has just been
  * started: code that isn't optimized yet takes more of the call stack.
  */
-export const DEFAULT_MAX_DEPTH = 512;
+const DEFAULT_MAX_DEPTH = 512;
 
 /**
  * The limit that `options` ask for. Every function that takes them calls this

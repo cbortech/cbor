@@ -41,7 +41,7 @@ import {
   resolvesGloballyTo,
   type ERefPosition,
 } from '../cddl/eRefScope';
-import { intValueOf, textValue } from '../cddl/equal';
+import { intValueOf, textValue } from '../cddl/nodeValues';
 import type { CddlSchema } from '../cddl/schema';
 import { setOwn } from '../utils/set-own';
 
@@ -464,7 +464,7 @@ function _convert(
     // entries verbatim, unlike a plain object's own properties below, so a
     // key never gets an eRefScope (isn't looked up as a name at all) and
     // never converts to an e-ref key itself: a MapEntries key isn't
-    // necessarily even a string `resolveNestedScope()` could match against,
+    // necessarily even a string `resolveNestedPosition()` could match against,
     // and preserving entries *exactly* is the whole point of using
     // MapEntries over a plain object in the first place. The key still
     // identifies a nested scope for its own *value*, though: a string key

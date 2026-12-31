@@ -1,21 +1,43 @@
 import { describe, expect, test } from 'vitest';
 import { CBOR } from '../index';
+import type { CborMap } from '../ast/CborMap';
+import { CborERefNint, CborERefUint } from '../extensions/eref';
 import { CDDL } from './index';
 import type { CddlSchema } from './schema';
 import {
   resolveElementPosition,
   resolveNestedPosition,
   resolveRootPosition,
-  resolveRootScope,
-  resolveNestedScope,
   scopeNameToValue,
-  scopeValueToName,
   resolvesGloballyTo,
-  resolveValueEnumName,
   type ERefScope,
 } from './eRefScope';
 import { membersByIndex, type Shape } from './shape';
 import { plainTextMemberKeys } from './validation/mapGroups';
+
+/** The scope of the root rule (or `rule`), if that is a map. */
+const resolveRootScope = (
+  schema: CddlSchema,
+  rule?: string
+): ERefScope | undefined => resolveRootPosition(schema, rule).map;
+
+/** The scope of the value of `key`, if that is a map. */
+const resolveNestedScope = (
+  ...args: Parameters<typeof resolveNestedPosition>
+): ERefScope | undefined => resolveNestedPosition(...args).map;
+
+/** The name that validation gives `value` in the map `{key: value}`. */
+const nameOfValue = (
+  schema: CddlSchema,
+  key: bigint,
+  value: bigint
+): string | undefined => {
+  const map = CBOR.fromCDN(`{${key}: ${value}}`, { cddl: schema });
+  const item = (map as CborMap).entries[0]![1];
+  return item instanceof CborERefUint || item instanceof CborERefNint
+    ? item.refName
+    : undefined;
+};
 
 describe('resolveRootScope / scopeNameToValue', () => {
   test('resolves the root rule and its own &(name: value) member keys', () => {
@@ -491,24 +513,10 @@ describe('unrecognized constructs default to open, not silently skipped', () => 
   });
 });
 
-describe('scopeValueToName', () => {
-  test('the inverse of scopeNameToValue for an unambiguous binding', () => {
-    const schema = CDDL.compile('p = { ? &(title: -1) => tstr }');
-    const scope = resolveRootScope(schema)!;
-    expect(scopeValueToName(schema, scope).get(-1n)).toBe('title');
-  });
-
-  test('drops a value two different names both bind to at this position', () => {
-    const schema = CDDL.compile('p = { ? &(a: 1) => tstr, ? &(b: 1) => int }');
-    const scope = resolveRootScope(schema)!;
-    expect(scopeValueToName(schema, scope).has(1n)).toBe(false);
-  });
-});
-
-describe('resolveValueEnumName: a choice that accepts the same integer under no name blocks the label', () => {
+describe('the name of a value: a choice that accepts the same integer under no name blocks the label', () => {
   const resolve = (cddl: string, value: bigint): string | undefined => {
     const schema = CDDL.compile(cddl);
-    return resolveValueEnumName(schema, resolveRootScope(schema)!, 1n, value);
+    return nameOfValue(schema, 1n, value);
   };
 
   test.each(['uint', 'int', 'nint', 'number', 'integer', 'unsigned', 'any'])(
@@ -563,81 +571,78 @@ describe('resolveValueEnumName: a choice that accepts the same integer under no 
   });
 });
 
-describe('resolveValueEnumName', () => {
+describe('the name of a value', () => {
   test("names a value whose entry's own type is a closed &(name: value) choice", () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1, B: 2, C: 3) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 2n)).toBe('B');
+    expect(nameOfValue(schema, -4n, 2n)).toBe('B');
   });
 
   test('undefined for a value the enum never names', () => {
-    const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1, B: 2) }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 99n)).toBeUndefined();
+    const schema = CDDL.compile(
+      'root = { ? &(alg: -4) => &(A: 1, B: 2) / 99 }'
+    );
+    expect(nameOfValue(schema, -4n, 99n)).toBeUndefined();
   });
 
   test("undefined when the entry's own value type isn't an enum at all", () => {
-    const schema = CDDL.compile('root = { ? &(group_mode: -3) => bool }');
-    const scope = resolveRootScope(schema)!;
-    expect(
-      resolveValueEnumName(schema, scope, 'group_mode', 1n)
-    ).toBeUndefined();
+    const schema = CDDL.compile('root = { ? &(group_mode: -3) => int }');
+    expect(nameOfValue(schema, -3n, 1n)).toBeUndefined();
   });
 
   test('resolves through a bare reference to a named-enum rule', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => cose-alg }\ncose-alg = &(A: 1, B: 2)'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
   test('two different names both claiming the same value excludes only that value', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1, B: 1, C: 3) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
-    expect(resolveValueEnumName(schema, scope, 'alg', 3n)).toBe('C');
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 3n)).toBe('C');
   });
 
   test('a controlled type alternative forces the whole entry unresolved, not just skipped', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => (&(A: 1) / (int .size 1)) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
   });
 
   test('`any` alongside an enum alternative blocks resolution — the value could equally be unnamed', () => {
     const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1) / any }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
   });
 
   test('no regression: a scalar prelude type (bool/tstr/…) alongside an enum alternative does not block it', () => {
     const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1) / bool }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
-  test('a sibling alternative with a conflicting literal-int key still blocks resolution (matchingValueType safety)', () => {
-    const schema = CDDL.compile(
+  test('only the alternative that the map matches counts', () => {
+    const cddl =
       'root = { kind: "raw", -4: any }\n' +
-        '     / { kind: "named", &(alg: -4) => &(A: 1) }'
+      '     / { kind: "named", &(alg: -4) => &(A: 1) }';
+    const written = (cdn: string) => CBOR.fromCDN(cdn, { cddl }).toCDN();
+    expect(written('{"kind": "raw", -4: 1}')).toBe('{"kind":"raw",-4:1}');
+    expect(written('{"kind": "named", -4: 1}')).toBe(
+      `{"kind":"named",e'alg':e'A'}`
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
   });
 
-  test('undefined when scope has an open/wildcard member key', () => {
+  test.each([
+    ['tstr', 'A'],
+    ['int', undefined],
+    ['any', undefined],
+  ])('an alternative with only the wildcard `* %s => any`', (key, name) => {
     const schema = CDDL.compile(
-      'root = { * tstr => any } / { ? &(alg: -4) => &(A: 1) }'
+      `root = { * ${key} => any } / { ? &(alg: -4) => &(A: 1) }`
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBe(name);
   });
 });
 
@@ -682,12 +687,11 @@ describe('a named entry declared before a wildcard, in the same alternative, is 
     expect(resolveNestedScope(schema, root, 'data')).toBeUndefined();
   });
 
-  test('resolveValueEnumName resolves a value whose own enum entry is declared before the wildcard', () => {
+  test('names a value whose own enum entry is declared before the wildcard', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1), * (tstr / int) => any }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
   test('no regression: a wildcard in a *different* alternative still blocks everything, order notwithstanding', () => {
@@ -770,12 +774,9 @@ describe('a literal integer member key with no name of its own can still resolve
   // int, never eRefKeys-eligible itself (nothing names it), but its value's
   // own type is still a closed, literal `&(name: value)` choice, resolvable
   // by matching the raw key value `1n` directly instead of via a name.
-  test('resolveValueEnumName resolves a value whose key is a literal integer with no name', () => {
+  test('names a value whose key is a literal integer with no name', () => {
     const schema = CDDL.compile('root = { 1: &(AES-CCM-16-64-128: 10) }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 1n, 10n)).toBe(
-      'AES-CCM-16-64-128'
-    );
+    expect(nameOfValue(schema, 1n, 10n)).toBe('AES-CCM-16-64-128');
   });
 
   test('resolveNestedScope descends into a nested map governed by a literal integer key with no name', () => {
@@ -790,13 +791,10 @@ describe('a literal integer member key with no name of its own can still resolve
     const schema =
       CDDL.compile(`root = { 1: &(AES-CCM-16-64-128: 10) } / { ? &(data: 1) => tstr }
 `);
-    const scope = resolveRootScope(schema)!;
     // Matching by the raw value `1n` should find the value type from
     // *either* alternative that governs wire key `1` — not just the one
     // spelled as a literal `1:`.
-    expect(resolveValueEnumName(schema, scope, 1n, 10n)).toBe(
-      'AES-CCM-16-64-128'
-    );
+    expect(nameOfValue(schema, 1n, 10n)).toBe('AES-CCM-16-64-128');
   });
 });
 
