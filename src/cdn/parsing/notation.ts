@@ -8,8 +8,7 @@ import { CborArray } from '../../ast/CborArray';
 import { CborByteString } from '../../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../../ast/CborEmbeddedCBOR';
 import { CborFloat } from '../../ast/CborFloat';
-import { CborIndefiniteByteString } from '../../ast/CborIndefiniteByteString';
-import { CborIndefiniteTextString } from '../../ast/CborIndefiniteTextString';
+import { CborIndefiniteString } from '../../ast/CborIndefiniteString';
 import type {
   AppSeqEncodingEdit,
   AppSeqSourceFeatures,
@@ -126,11 +125,7 @@ function childrenOf(item: CborItem): readonly CborItem[] | undefined {
   // encoding-indicator edits).
   if (item instanceof CborMap) return item.entries.flat();
   if (item instanceof CborTag) return [item.content];
-  if (
-    item instanceof CborIndefiniteByteString ||
-    item instanceof CborIndefiniteTextString
-  )
-    return item.chunks;
+  if (item instanceof CborIndefiniteString) return item.chunks;
   return undefined;
 }
 

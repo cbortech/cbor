@@ -65,11 +65,11 @@ function flattenArg(prefix: string, item: CborItem, parts: Part[]): void {
     return;
   }
   if (item instanceof CborIndefiniteTextString) {
-    parts.push(textEncoder.encode(item.chunks.map((c) => c.value).join('')));
+    parts.push(textEncoder.encode(item._joinChunks()));
     return;
   }
   if (item instanceof CborIndefiniteByteString) {
-    parts.push(concatBytes(item.chunks, (c) => c.value));
+    parts.push(item._joinChunks());
     return;
   }
   throw new SyntaxError(

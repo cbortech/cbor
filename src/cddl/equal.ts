@@ -55,8 +55,7 @@ export function describeInt(value: bigint): string {
 /** The text value of a (possibly indefinite-length) text string node. */
 export function textValue(item: CborItem): string | undefined {
   if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborIndefiniteTextString)
-    return item.chunks.map((c) => c.value).join('');
+  if (item instanceof CborIndefiniteTextString) return item._joinChunks();
   return undefined;
 }
 
@@ -67,8 +66,7 @@ export function textValue(item: CborItem): string | undefined {
  */
 export function byteValue(item: CborItem): Uint8Array | undefined {
   if (item instanceof CborByteString) return item.value;
-  if (item instanceof CborIndefiniteByteString)
-    return concatBytes(item.chunks, (c) => c.value);
+  if (item instanceof CborIndefiniteByteString) return item._joinChunks();
   if (item instanceof CborEmbeddedCBOR)
     return concatBytes(item.items.map((i) => i.toCBOR()));
   return undefined;

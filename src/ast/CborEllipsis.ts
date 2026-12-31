@@ -16,8 +16,7 @@ import { CborByteString, type CborByteStringPart } from './CborByteString';
 import { CborTextString } from './CborTextString';
 import { CborSimple } from './CborSimple';
 import { CborAppSeqResult } from './CborAppSeqResult';
-import { CborIndefiniteByteString } from './CborIndefiniteByteString';
-import { CborIndefiniteTextString } from './CborIndefiniteTextString';
+import { CborIndefiniteString } from './CborIndefiniteString';
 import type { CborItem } from './CborItem';
 import { copyBytes, matchesAt, type BytesCopy, ownValue } from './source-check';
 import { bytesToHex } from '../utils/hex';
@@ -282,8 +281,7 @@ function joinedString(
   if (
     !isBytes(string) &&
     !isText(string) &&
-    !(string instanceof CborIndefiniteByteString) &&
-    !(string instanceof CborIndefiniteTextString)
+    !(string instanceof CborIndefiniteString)
   )
     return undefined;
   const { text } = item._render(options, 0);
