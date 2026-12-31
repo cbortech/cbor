@@ -22,12 +22,13 @@ import { cddlHighlight } from './editor/cddl-highlight';
 import { cddlLinter } from './editor/cddl-lint';
 import { setValidationRange } from './editor/validation-deco';
 import { rangeAtChar } from './mapping/lockstep';
+import { downloadText, el, initFileImport, initStatus } from './ui/dom';
 import {
   copyWithFeedback,
-  initFileDrop,
   wireHintFlip,
   wirePopoverToggle,
 } from './ui/toolbar';
+import { debounce, errorMessage } from './utils';
 
 export interface CddlPane {
   isOpen(): boolean;
@@ -67,15 +68,15 @@ export interface CddlPaneOptions {
    * caller from the `?cddl=` query override, or — absent that — whether
    * the share-hash carries a CDDL schema.
    */
-  initiallyOpen?: boolean;
+  initiallyOpen: boolean;
   /** Called after a schema file is imported (button or drag & drop). */
-  onImported?: () => void;
+  onImported: () => void;
   /**
    * Called when the user explicitly toggles the pane open/closed (not on
    * the initial `initiallyOpen` state), so the caller can reflect it
    * elsewhere (e.g. the `?cddl=` query parameter).
    */
-  onToggle?: (open: boolean) => void;
+  onToggle: (open: boolean) => void;
   /**
    * Called whenever the compiled schema (`getSchema()`'s return value) or
    * the pane's open state may have changed — after every text edit
@@ -86,28 +87,17 @@ export interface CddlPaneOptions {
    * `update()`), so this is the signal to re-run that pipeline even though
    * the CDN text itself didn't change.
    */
-  onSchemaChanged?: () => void;
+  onSchemaChanged: () => void;
 }
 
 export function initCddlPane(opts: CddlPaneOptions): CddlPane {
-  const el = <T extends HTMLElement>(id: string): T =>
-    document.getElementById(id) as T;
   const paneEl = document.querySelector<HTMLElement>('.pane-cddl')!;
   const dividerEl = el<HTMLDivElement>('cddl-divider');
   const toggleBtn = el<HTMLButtonElement>('cddl-toggle-btn');
-  const statusEl = el<HTMLDivElement>('cddl-status');
+  const setStatus = initStatus(el('cddl-status'));
 
   let schema: CddlSchema | null = null;
   let schemaError: Error | null = null;
-
-  function setStatus(
-    kind: 'ok' | 'info' | 'warning' | 'error' | null,
-    message = ''
-  ): void {
-    statusEl.hidden = kind === null;
-    statusEl.className = `bytes-status ${kind ?? ''}`;
-    statusEl.textContent = message;
-  }
 
   function clearMarks(): void {
     setValidationRange(opts.cdnEditor, null);
@@ -206,22 +196,16 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
 
   // ── Editor ──────────────────────────────────────────────────────────────────
 
-  let revalidateTimer: ReturnType<typeof setTimeout> | undefined;
+  function applySchema(text: string): void {
+    compile(text);
+    revalidate(opts.getConversion());
+    opts.onSchemaChanged();
+  }
 
   const editor = createEditor(
     el('cddl-editor'),
     opts.initialCddl,
-    {
-      onDocChanged(text) {
-        clearTimeout(revalidateTimer);
-        revalidateTimer = setTimeout(() => {
-          compile(text);
-          revalidate(opts.getConversion());
-          opts.onSchemaChanged?.();
-        }, 200);
-      },
-      onCursorMoved() {},
-    },
+    { onDocChanged: debounce(applySchema, 200) },
     [cddlHighlight, cddlLinter]
   );
 
@@ -239,13 +223,13 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
       clearMarks();
       setStatus(null);
     }
-    opts.onSchemaChanged?.();
+    opts.onSchemaChanged();
   }
 
   toggleBtn.addEventListener('click', () => {
     const open = paneEl.hidden !== false;
     setOpen(open);
-    opts.onToggle?.(open);
+    opts.onToggle(open);
   });
 
   // ── Toolbar ─────────────────────────────────────────────────────────────────
@@ -285,45 +269,30 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
 
   // ── Schema file import / export ─────────────────────────────────────────────
 
-  const importInput = el<HTMLInputElement>('cddl-import-input');
-
   function importCddlFile(file: File): void {
     file
       .text()
       .then((text) => {
-        opts.onImported?.();
+        opts.onImported();
         setEditorText(editor, text);
-        // Compile now rather than waiting for the editor debounce so the
-        // status line reflects the imported schema immediately.
-        compile(text);
-        revalidate(opts.getConversion());
-        opts.onSchemaChanged?.();
+        // Now rather than waiting for the editor debounce so the status
+        // line reflects the imported schema immediately.
+        applySchema(text);
       })
       .catch((e: unknown) => {
-        setStatus('error', e instanceof Error ? e.message : String(e));
+        setStatus('error', errorMessage(e));
       });
   }
 
-  el('cddl-import-btn').addEventListener('click', () => importInput.click());
-
-  importInput.addEventListener('change', () => {
-    const file = importInput.files?.[0];
-    if (!file) return;
-    importInput.value = '';
-    importCddlFile(file);
-  });
-
-  initFileDrop(el('cddl-editor'), importCddlFile);
+  initFileImport(
+    el('cddl-import-btn'),
+    el('cddl-import-input'),
+    [el('cddl-editor')],
+    importCddlFile
+  );
 
   el('cddl-export-btn').addEventListener('click', () => {
-    const text = editor.state.doc.toString().replace(/\r\n?|\n/g, '\r\n');
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'schema.cddl';
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadText(editor.state.doc.toString(), 'schema.cddl');
   });
 
   // ── Initial state ───────────────────────────────────────────────────────────
@@ -338,12 +307,10 @@ export function initCddlPane(opts: CddlPaneOptions): CddlPane {
     getSchema: () => schema,
     setText: (text) => {
       setEditorText(editor, text);
-      // Compile now rather than waiting for the editor's debounce, so a
-      // conversion update racing in from the CDN side validates against
-      // the new schema, not the previous one.
-      compile(text);
-      revalidate(opts.getConversion());
-      opts.onSchemaChanged?.();
+      // Now rather than waiting for the editor's debounce, so a conversion
+      // update racing in from the CDN side validates against the new
+      // schema, not the previous one.
+      applySchema(text);
     },
     setOpen,
     revalidate,

@@ -677,6 +677,87 @@ describe('playground', () => {
         .click();
     });
 
+    test('Pasting a hex dump onto the hex view converts it, or shows why not', async () => {
+      // What an earlier test typed into the Edit tab is still converted up to
+      // 300 ms later, which would replace the pasted content.
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      byId<HTMLSelectElement>('opt-indent').value = '';
+      const paste = (text: string): void => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', text);
+        byId('hexview').dispatchEvent(
+          new ClipboardEvent('paste', { clipboardData, cancelable: true })
+        );
+      };
+      paste('82 01 -- not "cafe"\n   02');
+      await vi.waitFor(() => expect(cmText('editor')).toBe('[1,2]'));
+      paste('f8 01');
+      expect(cmText('editor')).toBe('simple(1)');
+      await vi.waitFor(() =>
+        expect(byId('bytes-status').textContent).toMatch(/^1 warning — /)
+      );
+      paste('zz');
+      expect(byId('bytes-status').textContent).toContain('Invalid hex token');
+      expect(byId('byte-count').textContent).toBe('');
+      expect(cmText('editor')).toBe('simple(1)');
+    });
+
+    test('a CBOR Sequence shows, copies and exports all of its items', async () => {
+      const copied = vi.spyOn(Clipboard.prototype, 'writeText');
+      const dl = spyDownload();
+      const bytes = new Uint8Array([0x01, 0x61, 0x61, 0x81, 0xf5]);
+      dispatchDrop(byId('hexview'), new File([bytes], 'a.cborseq'));
+      await vi.waitFor(() =>
+        expect(byId('byte-count').textContent).toBe('· 5 bytes (3 items)')
+      );
+      expect(cmText('editor')).toBe('1\n"a"\n[true]');
+      byId('copy-bytes').click();
+      const dump = copied.mock.calls[0]![0];
+      expect(dump).toContain('Array of length 1');
+      expect(
+        [...CBOR.fromHexDumpSeq(dump)].flatMap((item) => [...item.toCBOR()])
+      ).toEqual([...bytes]);
+      byId('export-btn').click();
+      expect(dl.calls[0]!.filename).toBe('data.cborseq');
+      expect(dl.calls[0]!.blob.type).toBe('application/cbor-seq');
+      expect(new Uint8Array(await dl.calls[0]!.blob.arrayBuffer())).toEqual(
+        bytes
+      );
+
+      byId('tab-js').click();
+      expect(byId('js-view').textContent).toBe(
+        '1\n─────\n"a"\n─────\n[\n  true\n]'
+      );
+      expect(byId('js-view').querySelector('.cdn-str')!.textContent).toBe(
+        '"a"'
+      );
+      byId('tab-annotated').click();
+    });
+
+    test('Edit mode colors the bytes of an annotated dump, not its comments', async () => {
+      byId<HTMLSelectElement>('opt-indent').value = '';
+      byId('tab-edit').click();
+      await page
+        .elementLocator(hexEditContent())
+        .fill('82 # "cafe" ca fe\n 6161 / 61 / -- 02\n 02');
+      await vi.waitFor(() => expect(cmText('editor')).toBe('["a",2]'), {
+        timeout: 2000,
+      });
+      const colored = (): string[] =>
+        [...byId('bytes-edit-host').querySelectorAll('.hex-span')].map(
+          (span) => `${span.textContent} ${span.className}`
+        );
+      await vi.waitFor(() =>
+        expect(colored()).toEqual([
+          '82 hex-span mt4 role-head',
+          '61 hex-span mt3 role-head',
+          '61 hex-span mt3 role-payload',
+          '02 hex-span mt0 role-head',
+        ])
+      );
+      byId('tab-annotated').click();
+    });
+
     test('Edit mode honors the CDN format options (inline leaf containers, Compact indent)', async () => {
       document
         .querySelector<HTMLButtonElement>('.mode-tabs .tab[data-mode=edit]')!
@@ -701,7 +782,7 @@ describe('playground', () => {
       // Compact indent must also flow through to the bytes → CDN conversion.
       // Re-filling (rather than re-dispatching a bare 'input' event, which
       // doesn't apply to a CodeMirror doc with no textual change) is what
-      // forces onDocChanged to re-run bytesToCdnText under the new option.
+      // forces onDocChanged to re-run hexDumpToCdnText under the new option.
       byId('format-opts-btn').click();
       byId<HTMLSelectElement>('opt-indent').value = '';
       await page.elementLocator(hexEditContent()).fill('');
@@ -871,7 +952,7 @@ describe('playground', () => {
 
     test('JS tab: schema-named keys render by name, not as MapEntries', async () => {
       // Continues from the previous test: e-ref example's schema active.
-      // The JS pane renders `binAst` — decoded straight from the *encoded
+      // The JS pane renders `binAsts` — decoded straight from the *encoded
       // bytes*, not the already-annotated CDN AST — so this only passes if
       // convertCdn() itself re-annotates the binary side too (see
       // annotateIfValid() in convert.ts); before that fix, none of the three
@@ -940,7 +1021,7 @@ describe('playground', () => {
       // handler) used to always pass the library's own `cddl` option
       // directly, which registers/annotates e'...' unconditionally — this
       // exercises that it now goes through the same isERefEnabled() gate
-      // convertCdn()/bytesToCdnText() already use.
+      // convertCdn()/hexDumpToCdnText() already use.
       await uploadTo(
         'cdn-import-input',
         new File(['{-1: 5}'], 'bare.cdn', { type: 'text/plain' })
@@ -999,7 +1080,7 @@ describe('playground', () => {
       // Typed hex decodes to {-3: true} — the bare integer key this same
       // schema names, with a plain bool *value* (group_mode's own value
       // type isn't an enum, so only the key annotates here — see the next
-      // test for a value that does) — and bytesToCdnText() (unlike the
+      // test for a value that does) — and hexDumpToCdnText() (unlike the
       // read-only Annotated/Hex views, which deliberately render raw values
       // via appPrefix: false) must annotate it the same way the CDN pane's
       // own conversion does. The CDN editor already contains "e'group_mode'"

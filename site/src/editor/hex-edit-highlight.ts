@@ -9,10 +9,9 @@
  * also accepts a pasted *annotated* dump (e.g. copied from the Annotated
  * tab's own toHexDump()-style output), comments and all — so byte offset
  * has to be mapped to a *character* range in whichever of those the text
- * currently is. mapHexChars() does that by tokenizing the same way
- * CBOR.fromHexDumpSeq() does internally (skipping --/—/#///…/ and /* *\/
- * comments before splitting on whitespace) — mirrored here rather than
- * imported since that tokenizer isn't part of the library's public API.
+ * currently is. mapHexChars() does that by reading the text the same way
+ * CBOR.fromHexDumpSeq() does internally — mirrored here rather than
+ * imported since that isn't part of the library's public API.
  *
  * The `HexRow[]` + bytes to color against come from outside (the CDN →
  * CBOR conversion driving every other pane) and are pushed in via
@@ -30,6 +29,7 @@ import {
   type ViewUpdate,
 } from '@codemirror/view';
 import type { HexRow } from '../hexview/build-rows';
+import { mark } from './token-highlight';
 
 export interface HexEditModel {
   rows: HexRow[];
@@ -52,83 +52,35 @@ interface HexCharRun {
   charEnd: number;
 }
 
-/** Index of the next newline at/after `start`, or `text.length` if none —
- * matches cbor.ts's own skipLineComment exactly (mirrored, not imported;
- * see this file's top comment). */
-function skipLineComment(text: string, start: number): number {
-  const end = text.indexOf('\n', start);
-  return end < 0 ? text.length : end;
-}
+/** What CBOR.fromHexDumpSeq() takes as a comment, closed or not yet closed. */
+const COMMENT_RE = /(?:--|—|#|\/\/)[^\n]*|\/\*[^]*?(?:\*\/|$)|\/[^/]*(?:\/|$)/g;
 
 /**
  * Map each real hex-byte pair in `text` to a byte index and character
- * range, in document order. Tokenizes the same way CBOR.fromHexDumpSeq()
- * does — skip --/—/#/// line comments and /* *\/ / / block comments, split
- * the rest on whitespace, each remaining token is a run of hex-digit pairs
- * — so a pasted annotated dump maps correctly instead of also matching
- * hex-digit-looking characters inside comment text (e.g. a `"cafe"` string
- * value). A token that doesn't validate as one is dropped rather than
- * thrown on (unlike the real parser): this is used for best-effort
- * highlighting of possibly-mid-edit text, not validation — a mismatch
- * against `model.bytes.length` is exactly how callers already detect and
- * skip highlighting for text that hasn't reparsed yet.
+ * range, in document order. Reads the text the same way
+ * CBOR.fromHexDumpSeq() does — comments are blanked out, and each remaining
+ * token between whitespace is a run of hex-digit pairs — so a pasted
+ * annotated dump maps correctly instead of also matching hex-digit-looking
+ * characters inside comment text (e.g. a `"cafe"` string value). A token
+ * that doesn't validate as one is dropped rather than thrown on (unlike the
+ * real parser): this is used for best-effort highlighting of possibly-mid-edit
+ * text, not validation — a mismatch against `model.bytes.length` is exactly
+ * how callers already detect and skip highlighting for text that hasn't
+ * reparsed yet.
  */
 function mapHexChars(text: string): HexCharRun[] {
   const runs: HexCharRun[] = [];
-  let tokenStart = -1;
-
-  const flushToken = (end: number): void => {
-    if (tokenStart < 0) return;
-    const token = text.slice(tokenStart, end);
-    if (/^[0-9a-fA-F]+$/.test(token) && token.length % 2 === 0) {
-      for (let k = 0; k < token.length; k += 2)
-        runs.push({
-          byteIndex: runs.length,
-          charStart: tokenStart + k,
-          charEnd: tokenStart + k + 2,
-        });
-    }
-    tokenStart = -1;
-  };
-
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    const next = text[i + 1] ?? '';
-
-    // Same character-by-character branches, in the same order, as
-    // stripHexDumpComments in cbor.ts — order matters: a lone '/' (the
-    // last branch) must lose to '//' and '/*' being checked first.
-    if (/\s/.test(ch)) {
-      flushToken(i);
-      i++;
-    } else if (ch === '-' && next === '-') {
-      flushToken(i);
-      i = skipLineComment(text, i + 2);
-    } else if (ch === '—') {
-      flushToken(i);
-      i = skipLineComment(text, i + 1);
-    } else if (ch === '#') {
-      flushToken(i);
-      i = skipLineComment(text, i + 1);
-    } else if (ch === '/' && next === '/') {
-      flushToken(i);
-      i = skipLineComment(text, i + 2);
-    } else if (ch === '/' && next === '*') {
-      flushToken(i);
-      const end = text.indexOf('*/', i + 2);
-      i = end < 0 ? text.length : end + 2;
-    } else if (ch === '/') {
-      flushToken(i);
-      const end = text.indexOf('/', i + 1);
-      i = end < 0 ? text.length : end + 1;
-    } else {
-      if (tokenStart < 0) tokenStart = i;
-      i++;
-    }
+  // Of the same length, so that the offsets stay those of `text`
+  const uncommented = text.replace(COMMENT_RE, (c) => ' '.repeat(c.length));
+  for (const { 0: token, index } of uncommented.matchAll(/\S+/g)) {
+    if (token.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(token)) continue;
+    for (let k = 0; k < token.length; k += 2)
+      runs.push({
+        byteIndex: runs.length,
+        charStart: index + k,
+        charEnd: index + k + 2,
+      });
   }
-  flushToken(text.length);
-
   return runs;
 }
 
@@ -146,16 +98,6 @@ function findByte(
     }
   }
   return null;
-}
-
-const decoCache = new Map<string, Decoration>();
-function mark(cls: string): Decoration {
-  let deco = decoCache.get(cls);
-  if (!deco) {
-    deco = Decoration.mark({ class: cls });
-    decoCache.set(cls, deco);
-  }
-  return deco;
 }
 
 function buildDecorations(
