@@ -4,7 +4,7 @@
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 [![types](https://img.shields.io/npm/types/%40cbortech%2Fcbor)](https://www.npmjs.com/package/@cbortech/cbor)
 [![license](https://img.shields.io/npm/l/%40cbortech%2Fcbor)](./LICENSE)
-![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Browser-blue)
+![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Bun%20%7C%20Browser-blue)
 
 TypeScript library for converting between [CBOR](#specifications),
 [CDN (CBOR-EDN)](#specifications), and JavaScript values, plus parsing,
@@ -23,6 +23,9 @@ are not part of the documented public API.
 ```bash
 npm install @cbortech/cbor
 ```
+
+The package is tested with Node.js 20 and later, Bun, and current versions of
+Chromium, Firefox, and WebKit.
 
 For command-line conversion and inspection, a companion CLI package is
 available as [@cbortech/cbor-cli](https://www.npmjs.com/package/@cbortech/cbor-cli).

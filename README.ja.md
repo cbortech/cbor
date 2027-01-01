@@ -4,7 +4,7 @@
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 [![types](https://img.shields.io/npm/types/%40cbortech%2Fcbor)](https://www.npmjs.com/package/@cbortech/cbor)
 [![license](https://img.shields.io/npm/l/%40cbortech%2Fcbor)](./LICENSE)
-![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Browser-blue)
+![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Bun%20%7C%20Browser-blue)
 
 [CBOR](#準拠している仕様)、[CDN (CBOR-EDN)](#準拠している仕様)、JavaScript 値の相互変換に加え、[CDDL](#準拠している仕様) スキーマのパース・整形・検証に対応する TypeScript ライブラリです。
 
@@ -20,6 +20,8 @@
 ```bash
 npm install @cbortech/cbor
 ```
+
+Node.js 20 以降、Bun、および最新の Chromium・Firefox・WebKit でテストしています。
 
 コマンドラインでの変換や確認には、CLI パッケージ
 [@cbortech/cbor-cli](https://www.npmjs.com/package/@cbortech/cbor-cli) も利用できます。
