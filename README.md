@@ -587,9 +587,10 @@ Recoverable violations (e.g. duplicate map keys) are collected into
 `warnings` instead of stopping decoding; truly malformed data is reported via
 `error` instead (for CDN syntax errors, a `CdnSyntaxError` with its position
 fields intact). Informational hints — e.g. an app-string prefix that matches
-a known optional extension which isn't registered — never affect `valid` and
-are collected separately into `hints`. `type` selects the input format:
-`'cbor'` (default), `'cdn'`, or `'hex'`.
+a known optional extension which isn't registered, or an encoding indicator
+that is ignored because the extension is unknown (`unk'a'_1`) — never affect
+`valid` and are collected separately into `hints`. `type` selects the input
+format: `'cbor'` (default), `'cdn'`, or `'hex'`.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';

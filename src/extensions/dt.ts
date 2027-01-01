@@ -285,6 +285,15 @@ export class CborEpochDtExtNint extends CborNint {
  * The RFC 3339 string is re-derived from the numeric value on each call.
  */
 export class CborEpochDtExtFloat extends CborFloat {
+  /**
+   * @internal
+   * In `dt'...:00.1Z'_1` with `strict: false`, the indicator is too narrow for
+   * the value, so the source isn't for the one that this is encoded as.
+   */
+  override get _isRounded(): boolean {
+    return !Object.is(this._encodedValue, this.value);
+  }
+
   override _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,

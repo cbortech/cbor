@@ -5,7 +5,13 @@ import type {
   ToCBOROptions,
 } from '../types';
 import { CborItem } from './CborItem';
-import { copyBytes, matchesAt, type BytesCopy } from './source-check';
+import { canWritePrefix, unreadableFor } from './without-float';
+import {
+  HiddenValue,
+  copyBytes,
+  matchesAt,
+  type BytesCopy,
+} from './source-check';
 import { MT_BYTES } from '../cbor/constants';
 import {
   writeHeadTo,
@@ -54,6 +60,29 @@ function preservedSource(
   if (shouldEmitComments(options) || commentSyntax === undefined) return source;
   return stripByteLiteralComments(source, commentSyntax);
 }
+
+/** An encoding indicator at the end of an `ednSource`. */
+const INDICATOR_RE = /_[0-7i]$/;
+
+/** For each `ednEncoding` whose literals need an extension to be read. */
+export const BASE32_PREFIXES: {
+  readonly [encoding: string]: string | undefined;
+} = { base32: 'b32', base32hex: 'h32' };
+
+/** The library reads h'...', b64'...' and '...' by itself. */
+export function isLibraryLiteral(source: string): boolean {
+  return /^(?:h|b64)?['`]/.test(source);
+}
+
+/** For a literal that has the same bytes whatever indicator it has. */
+export const ANY_INDICATOR = Symbol('anyIndicator');
+
+/**
+ * The encoding indicator that the literal in `ednSource` was read with, or
+ * `''`. Extensions are told that, so it may have other bytes with another one.
+ * Only set for a `prefix'...'` from the input.
+ */
+const sourceIndicator = new HiddenValue<string | typeof ANY_INDICATOR>();
 
 /** One part of a byte string parsed from a CDN `+` concatenation chain. */
 export interface CborByteStringPart {
@@ -124,11 +153,50 @@ export class CborByteString extends CborItem {
 
   /**
    * @internal
+   * To be called if `ednSource` is for a literal that had this `indicator`.
+   * Returns `false` if it is known to be for one with another indicator, as
+   * this is in the result of another call, too.
+   */
+  _addSourceIndicator(indicator: string): boolean {
+    const known = sourceIndicator.get(this);
+    if (known === undefined) this._setSourceIndicator(indicator);
+    return known === undefined || known === indicator;
+  }
+
+  /** @internal The same for one that is only in this result. */
+  _setSourceIndicator(indicator: string | typeof ANY_INDICATOR): void {
+    sourceIndicator.set(this, indicator);
+  }
+
+  /**
+   * @internal
    * `ednSource`, unless the contents of `value` were changed since.
    */
   get _currentSource(): string | undefined {
     return this._hasSameLength && this._isUnchanged(this.value, 0)
       ? this.ednSource
+      : undefined;
+  }
+
+  /**
+   * `_currentSource` without its indicator, if it can have `suffix` instead:
+   * `own'x'_2` of an extension may have other bytes than `own'x'`.
+   */
+  private _literalWith(
+    suffix: string,
+    options: ToCDNOptions | undefined
+  ): string | undefined {
+    const source = this._currentSource;
+    if (source === undefined) return undefined;
+    const isOwn = isLibraryLiteral(source);
+    const sources = unreadableFor(options)?.sources;
+    if (!isOwn && sources?.has(this, source) === false) return undefined;
+    const indicator =
+      sources?.indicatorOf(this) ??
+      sourceIndicator.get(this) ??
+      (isOwn ? ANY_INDICATOR : (INDICATOR_RE.exec(source)?.[0] ?? ''));
+    return indicator === ANY_INDICATOR || indicator === suffix
+      ? source.replace(INDICATOR_RE, '')
       : undefined;
   }
 
@@ -231,8 +299,7 @@ export class CborByteString extends CborItem {
       const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
         canonicalEncodingWidth(BigInt(this.value.length))
       );
-      let encoding = options?.bstrEncoding ?? this.ednEncoding;
-      if (options?.appPrefix === false && encoding !== 'hex') encoding = 'hex';
+      const encoding = this._encodingFor(options);
       const literals = parts.map((part) => {
         const source = options?.preserveByteString
           ? preservedSource(part.source, options, part.commentSyntax)
@@ -261,34 +328,47 @@ export class CborByteString extends CborItem {
       literals[literals.length - 1] += suffix;
       return joinConcatParts(literals, indentStr, _depth, midComments);
     }
-    const preservedWhole = options?.preserveByteString
-      ? preservedSource(this._currentSource, options, this.ednCommentSyntax)
+    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(BigInt(this.value.length))
+    );
+    const literal = options?.preserveByteString
+      ? this._literalWith(suffix, options)
       : undefined;
+    const preservedWhole = preservedSource(
+      literal,
+      options,
+      this.ednCommentSyntax
+    );
     if (
       preservedWhole !== undefined &&
       // In single-line mode a spelling that spans multiple lines (e.g. a
       // byte string with an interior line comment that survived stripping,
       // or a genuine interior line break) cannot be re-emitted.
       (indentStr !== null || !/[\r\n]/.test(preservedWhole))
-    ) {
-      // App-string byte strings (e.g. b32'...'_1) embed the EI inside ednSource.
-      // Regular byte strings (h'...', b64'...') store EI separately in encodingWidth.
-      if (/_[0-3i]$/.test(preservedWhole)) {
-        const mode = options?.encodingIndicators ?? 'auto';
-        if (mode === 'never') return preservedWhole.replace(/_[0-3i]$/, '');
-        return preservedWhole; // 'auto' or 'always': EI already present
-      }
-      const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(BigInt(this.value.length))
-      );
+    )
       return preservedWhole + suffix;
-    }
-    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(BigInt(this.value.length))
-    );
-    let encoding = options?.bstrEncoding ?? this.ednEncoding;
-    if (options?.appPrefix === false && encoding !== 'hex') encoding = 'hex';
+    const isRefused =
+      !!options?.preserveByteString &&
+      literal === undefined &&
+      this._currentSource !== undefined;
+    const encoding = this._encodingFor(options, isRefused);
     return serializeBytes(this.value, encoding, options?.sqstr) + suffix;
+  }
+
+  /**
+   * `isRefused` if this was the literal of an extension, which can't be written
+   * again. One of another extension may not be readable either.
+   */
+  private _encodingFor(
+    options: ToCDNOptions | undefined,
+    isRefused = false
+  ): CborByteString['ednEncoding'] {
+    if (options?.appPrefix === false) return 'hex';
+    if (options?.bstrEncoding) return options.bstrEncoding;
+    const prefix = BASE32_PREFIXES[this.ednEncoding];
+    return prefix && (isRefused || !canWritePrefix(options, prefix))
+      ? 'hex'
+      : this.ednEncoding;
   }
 
   _toJS(_options?: ToJSOptions): unknown {

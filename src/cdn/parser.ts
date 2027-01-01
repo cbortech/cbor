@@ -60,14 +60,15 @@ export function* parseCDNSeq(
     holdErrors: true,
     holdWarnings: options.strict === false ? 'all' : 'first',
   });
-  const parser = new CDNParser(new ParserState(tokenizer, options));
+  const state = new ParserState(tokenizer, options);
+  const parser = new CDNParser(state);
   const lines = new LineIndex(text);
   const { comments } = tokenizer;
   const strict = options.strict !== false;
   const violation = (message: string, tok: Token): void => {
     const position = tokenPosition(tok);
     if (strict) throw new CdnSyntaxError(message, position);
-    report({ message, ...position });
+    state.callCaller(() => report({ message, ...position }));
   };
   let start: Partial<ReturnType<typeof tokenPosition>> = { offset: 0 };
   try {
@@ -111,7 +112,7 @@ export function* parseCDNSeq(
     }
     tokenizer.throwHeldError();
   } catch (error) {
-    if (strict) throw error;
+    if (strict || state.isThrownByCaller(error)) throw error;
     const cause = error instanceof CdnSyntaxError ? error : undefined;
     // Without a position of its own, it is somewhere in the current item
     const { offset, line, column, endOffset } =

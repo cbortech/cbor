@@ -64,6 +64,8 @@ import { CborTag } from '../ast/CborTag';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { decodeCBOR, enterContainer } from '../cbor/decoder';
+import { canWriteRef } from '../ast/without-float';
+import { eRefNames } from './erefNames';
 import type { EncodingWidth } from '../cbor/encode';
 import {
   resolveEiSuffix,
@@ -180,7 +182,8 @@ export class CborERefUint extends CborUint {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
+    if (options?.appPrefix === false || !canWriteRef(options, this))
+      return super._toCDN(options, depth, path);
     return eRefLiteral(this, this.value, options);
   }
 
@@ -214,7 +217,8 @@ export class CborERefNint extends CborNint {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
+    if (options?.appPrefix === false || !canWriteRef(options, this))
+      return super._toCDN(options, depth, path);
     return eRefLiteral(this, this.argument, options);
   }
 
@@ -249,7 +253,7 @@ export function createERefNode(
  */
 export function createERefExtension(schema: CddlSchema): CborExtension {
   const tables = getERefTables(schema);
-  return {
+  const extension: CborExtension = {
     appStringPrefixes: [PREFIX_EREF],
     parseAppString(_prefix: string, content: string): CborItem {
       const value = tables.byName.get(content);
@@ -264,6 +268,8 @@ export function createERefExtension(schema: CddlSchema): CborExtension {
       return createERefNode(value, content);
     },
   };
+  eRefNames.set(extension, tables.byName);
+  return extension;
 }
 
 // ─── Post-validation annotation ────────────────────────────────────────────────

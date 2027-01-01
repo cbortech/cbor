@@ -259,6 +259,7 @@ export function decodeBytesToken(state: ParserState, tok: Token): Uint8Array {
       try {
         return base64ToBytes(tok.value, onRecoverableError);
       } catch (e) {
+        if (state.isThrownByCaller(e)) throw e;
         if (e instanceof CdnSyntaxError || !(e instanceof SyntaxError)) throw e;
         state.fail(e.message, tok);
       }

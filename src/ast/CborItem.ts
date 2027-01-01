@@ -15,7 +15,12 @@ import type {
 } from '../types';
 import { CBOR_OMIT } from '../types';
 import { decideTaggedAppSeqRendering } from '../cdn/serializing/appSeqSource';
-import { NO_FLOAT_LITERAL, shownAs } from './without-float';
+import {
+  deleteInternalOptions,
+  hideUnreadableSource,
+  shownAs,
+  unreadableFor,
+} from './without-float';
 import {
   formatTrailingComments,
   splitLeadingComments,
@@ -306,7 +311,7 @@ export function withoutReviver(
  */
 function toReadonlyNodeOptions(options: ToJSOptions): ReadonlyToJSNodeOptions {
   const { reviver: _reviver, extensions, ...rest } = options;
-  delete (rest as { [NO_FLOAT_LITERAL]?: unknown })[NO_FLOAT_LITERAL];
+  deleteInternalOptions(rest);
   return extensions ? { ...rest, extensions: [...extensions] } : rest;
 }
 
@@ -565,12 +570,11 @@ function toReadonlyCdnOptions(options: ToCDNOptions): ReadonlyToCDNOptions {
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
     [ADDED_COMMENTS]?: unknown;
     [IN_CHAIN]?: unknown;
-    [NO_FLOAT_LITERAL]?: unknown;
   };
   delete rest[CDN_OVERRIDE_TRACKER];
   delete rest[ADDED_COMMENTS];
   delete rest[IN_CHAIN];
-  delete rest[NO_FLOAT_LITERAL];
+  deleteInternalOptions(rest);
   return textStringFormat
     ? { ...rest, textStringFormat: [...textStringFormat] }
     : rest;
@@ -650,6 +654,14 @@ export abstract class CborItem {
   blankLineBefore?: boolean;
 
   /**
+   * @internal
+   * Whether this is encoded as another value than the one in its source.
+   */
+  get _isRounded(): boolean {
+    return false;
+  }
+
+  /**
    * Original app-string/-sequence source text — `prefix'...'`,
    * `` prefix`...` ``, or `prefix<<...>>` — set by the parser when the
    * resolving extension declares `preserveAppSeqSource: 'optional'`. A
@@ -657,7 +669,8 @@ export abstract class CborItem {
    * `ToCDNOptions.preserveAppPrefix`) to round-trip the exact original
    * spelling instead of always regenerating `prefix'...'` notation from the
    * resolved value. Left `undefined` for nodes not parsed from one of these
-   * forms.
+   * forms, and if the text may not say what the node is: with an encoding
+   * indicator that was ignored in it, or one that is outside of it.
    */
   appSeqSource?: string;
 
@@ -1018,6 +1031,9 @@ export abstract class CborItem {
     depth: number,
     path?: readonly unknown[]
   ): RenderedCdn {
+    // Not in here, as items can be nested as deep as the stack allows
+    if (unreadableFor(options))
+      return renderReadable(this, options, depth, path);
     return {
       text: this._toCDN(options, depth, path),
       unwritten: this._unwrittenComments(options),
@@ -1270,5 +1286,23 @@ export abstract class CborItem {
   _toHexDump(depth: number, options?: ToCDNOptions): AnnotatedLine[] {
     const hex = bytesToSpacedHexUpper(this._toCBOR());
     return [{ depth, hex, comment: this._toCDN(options, 0) }];
+  }
+}
+
+/** `_render()`, without an `appSeqSource` that can't be written. */
+function renderReadable(
+  item: CborItem,
+  options: ToCDNOptions | undefined,
+  depth: number,
+  path: readonly unknown[] | undefined
+): RenderedCdn {
+  const showAgain = hideUnreadableSource(item, options);
+  try {
+    return {
+      text: item._toCDN(options, depth, path),
+      unwritten: item._unwrittenComments(options),
+    };
+  } finally {
+    showAgain?.();
   }
 }

@@ -13,8 +13,16 @@ import type {
   AppSeqSourceFeatures,
   CborItem,
 } from '../../ast/CborItem';
-import { isAsParsed } from '../../ast/source-check';
-import { isReadableSource } from '../../ast/without-float';
+import {
+  isAsParsed,
+  isStaleSource,
+  staleSourceOf,
+} from '../../ast/source-check';
+import {
+  canWritePrefix,
+  isReadableSource,
+  unreadableFor,
+} from '../../ast/without-float';
 import type { CborComment, ToCDNOptions } from '../../types';
 import {
   convertCommentText,
@@ -71,7 +79,10 @@ function isUsable(
   ignoreWidth = false
 ): boolean {
   return (
-    isReadableSource(options, node, source) && isAsParsed(node, ignoreWidth)
+    !node._isRounded &&
+    !isStaleSource(node, source) &&
+    isReadableSource(options, node, source) &&
+    isAsParsed(node, ignoreWidth)
   );
 }
 
@@ -131,7 +142,9 @@ export type AppSeqRenderDecision =
  * is used instead, since it re-derives every nested indicator recursively.
  *
  * Pass the node itself as `node`: if its content was changed after parsing,
- * the source no longer says what it contains, so it isn't used.
+ * the source no longer says what it contains, so it isn't used. It also tells
+ * that there was a source which can't be used, and so isn't in `appSeqSource`
+ * (`100(simple(5_1))` with `strict: false`), to keep the notation family.
  */
 export function decideTaggedAppSeqRendering(
   options: ToCDNOptions | undefined,
@@ -141,6 +154,10 @@ export function decideTaggedAppSeqRendering(
   editsComplete?: boolean,
   node?: CborItem
 ): AppSeqRenderDecision {
+  // Never the one to write, as `isUsable()` is false for it
+  if (node)
+    appSeqSource ??=
+      staleSourceOf(node) ?? unreadableFor(options)?.sources.droppedOf(node);
   const keepsComments =
     node && options?.appPrefix !== false && showsComments(options);
   // Comments in `prefix<<...>>` go before all options that would rewrite it
@@ -405,7 +422,9 @@ export function renderAppLiteral(
       );
     case 'normal': {
       const text = literal();
-      return text === undefined ? undefined : text + indicator();
+      if (text === undefined) return undefined;
+      const prefix = /^[^'`<]*/.exec(text)![0];
+      return canWritePrefix(options, prefix) ? text + indicator() : undefined;
     }
   }
 }

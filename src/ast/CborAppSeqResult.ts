@@ -13,7 +13,7 @@ import {
 } from './CborItem';
 import type { Occurrence, CdnOverrideTrackerBox } from './CborItem';
 import type { CborWriter } from '../cbor/encode';
-import { isAsParsed } from './source-check';
+import { isAsParsed, isStaleSource } from './source-check';
 import { isReadableSource } from './without-float';
 import type { RenderedCdn } from '../cdn/serializing/comments';
 import { resolveIndent } from '../cdn/serializing/layout';
@@ -121,6 +121,7 @@ export class CborAppSeqResult extends CborItem {
       options?.appPrefix !== false &&
       (options?.encodingIndicators ?? 'auto') === 'auto' &&
       (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
+      !isStaleSource(this, this.ednSource) &&
       isReadableSource(options, this, this.ednSource) &&
       isAsParsed(this)
     );

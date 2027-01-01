@@ -4,16 +4,38 @@ import { isDefaultExtension, readsFloatLiterals } from '../extensions/builtins';
 import type { CborExtension } from '../extensions/types';
 import { CborAppSeqResult } from './CborAppSeqResult';
 import { CborArray } from './CborArray';
+import {
+  BASE32_PREFIXES,
+  CborByteString,
+  isLibraryLiteral,
+} from './CborByteString';
 import { CborEmbeddedCBOR } from './CborEmbeddedCBOR';
 import { CborFloat } from './CborFloat';
+import { CborIndefiniteByteString } from './CborIndefiniteByteString';
+import { CborIndefiniteTextString } from './CborIndefiniteTextString';
 import type { CborItem } from './CborItem';
 import { CborMap } from './CborMap';
+import { CborNint } from './CborNint';
+import { CborSimple } from './CborSimple';
 import { CborTag } from './CborTag';
+import { CborTextString } from './CborTextString';
+import { CborUint } from './CborUint';
 import { CborUnresolvedAppExt } from './CborUnresolvedAppExt';
-import { isStandIn, WithoutFloat } from './without-float';
+import {
+  contextWithin,
+  nodeBehind,
+  WithoutFloat,
+  type Unreadable,
+} from './without-float';
 
 type Container =
-  CborArray | CborMap | CborTag | CborEmbeddedCBOR | CborAppSeqResult;
+  | CborArray
+  | CborMap
+  | CborTag
+  | CborEmbeddedCBOR
+  | CborAppSeqResult
+  | CborIndefiniteByteString
+  | CborIndefiniteTextString;
 
 /**
  * There is one of these for each item that is read, including embedded CBOR.
@@ -24,7 +46,7 @@ type Container =
  * `finish()` finds out what needs a stand-in.
  */
 export class ExtensionResults {
-  private readonly context = new WithoutFloat();
+  readonly context = new WithoutFloat();
 
   /** What custom extensions have returned. */
   private readonly returned = new Set<CborItem>();
@@ -118,32 +140,9 @@ export class ExtensionResults {
     return result;
   }
 
-  /**
-   * Whether anything within `root` is to be avoided. `known` is what was found
-   * out for containers, each of which is only looked at once.
-   */
+  /** Whether anything within `root` is to be avoided. */
   private _hasToAvoid(root: CborItem, known: Map<CborItem, boolean>): boolean {
-    const path: { children: Iterator<CborItem>; item: CborItem }[] = [];
-    /** `undefined` if that depends on the children. */
-    const visit = (item: CborItem): boolean | undefined => {
-      const isKnown = known.get(item);
-      if (isKnown !== undefined) return isKnown;
-      if (this._isToAvoid(item)) return true;
-      if (!isContainer(item) || isStandIn(item)) return false;
-      known.set(item, false); // unless something is found
-      path.push({ item, children: childrenOf(item).values() });
-      return undefined;
-    };
-    let isFound = visit(root);
-    for (let last = path.at(-1); last && !isFound; last = path.at(-1)) {
-      const next = last.children.next();
-      if (next.done) path.pop();
-      // Not for a hole in an array
-      else if (next.value) isFound = visit(next.value);
-    }
-    // Only these contain it
-    if (isFound) for (const { item } of path) known.set(item, true);
-    return !!isFound;
+    return hasWithin(root, known, (item) => this._isToAvoid(item), avoidsFloat);
   }
 
   private _isToAvoid(item: CborItem): boolean {
@@ -155,8 +154,135 @@ export class ExtensionResults {
           : item.appSeqSource;
       isFound = source !== undefined && !this.context.isReadable(item, source);
     }
-    return isFound && !isStandIn(item); // which avoids that itself
+    return isFound && !avoidsFloat(item); // which avoids that itself
   }
+}
+
+/**
+ * The item to use for `root`, which was read. Whatever is in `returned`, which
+ * the caller's extensions have made, gets a stand-in if it has something that
+ * is `unreadable`: these nodes can also be in the results of other calls.
+ * `context` is the one of the `ExtensionResults` if there are any.
+ */
+export function avoidUnreadable(
+  root: CborItem,
+  returned: ReadonlySet<CborItem>,
+  unreadable: Unreadable,
+  context = new WithoutFloat(false)
+): CborItem {
+  context.unreadable = unreadable;
+  const known = new Map<CborItem, boolean>();
+  const isFound = (item: CborItem) => isUnreadable(item, unreadable);
+  const place = (item: CborItem): CborItem =>
+    item &&
+    returned.has(nodeBehind(item)) &&
+    contextWithin(item) !== context &&
+    hasWithin(item, known, isFound)
+      ? context.standInFor(item)
+      : item;
+  // Those that the library has made, and that aren't in any of `returned`
+  const own = new Set([root]);
+  for (const item of own) {
+    if (returned.has(nodeBehind(item)) || !isContainer(item)) continue;
+    const children = childrenOf(item);
+    if (children.some((child) => place(child) !== child) && renew(item))
+      replaceChildren(item, place);
+    for (const child of children) if (child) own.add(child);
+  }
+  return place(root);
+}
+
+/**
+ * The classes that are only written in generic notation, or as above. This is
+ * a function as they can be loaded later than this module.
+ */
+const genericClasses = () => [
+  CborUint,
+  CborNint,
+  CborFloat,
+  CborSimple,
+  CborByteString,
+  CborTextString,
+  CborArray,
+  CborMap,
+  CborTag,
+  CborEmbeddedCBOR,
+  CborAppSeqResult,
+];
+
+/** What the library writes as `prefix'...'` by itself. */
+const APP_PREFIXES = ['dt', 'DT', 'ip', 'IP', 'cri', 'CRI'];
+
+function isUnreadable(item: CborItem, unreadable: Unreadable): boolean {
+  if (item instanceof CborUnresolvedAppExt)
+    return !unreadable.canReadUnresolved(item._prefix);
+  const { canRead, sources } = unreadable;
+  if (sources.droppedOf(item) !== undefined) return true;
+  if (sources.indicatorOf(item) !== undefined) return true;
+  const isBytes = item instanceof CborByteString;
+  const base32 = isBytes && BASE32_PREFIXES[item.ednEncoding];
+  if (base32 && !canRead(base32)) return true;
+  // One of `e'...'`, or of another extension: which one isn't looked at
+  if (
+    !genericClasses().some(
+      (type) => Object.getPrototypeOf(item) === type.prototype
+    )
+  )
+    if (
+      isRef(item)
+        ? !unreadable.canReadRef(item.refName, item.value)
+        : !APP_PREFIXES.every(canRead)
+    )
+      return true;
+  const source =
+    (isBytes && !isLibraryLiteral(item.ednSource ?? "''")) ||
+    item instanceof CborFloat ||
+    item instanceof CborAppSeqResult
+      ? item.ednSource
+      : item.appSeqSource;
+  return source !== undefined && !sources.has(item, source);
+}
+
+/** Whether `item` is for an `e'...'`. */
+function isRef(
+  item: CborItem
+): item is (CborUint | CborNint) & { refName: string } {
+  return (
+    (item instanceof CborUint || item instanceof CborNint) && 'refName' in item
+  );
+}
+
+/**
+ * Whether there is anything within `root` for which `isFound()`. `known` is
+ * what was found out for containers, each of which is only looked at once.
+ */
+function hasWithin(
+  root: CborItem,
+  known: Map<CborItem, boolean>,
+  isFound: (item: CborItem) => boolean,
+  isSkipped?: (item: CborItem) => boolean
+): boolean {
+  const path: { children: Iterator<CborItem>; item: CborItem }[] = [];
+  /** `undefined` if that depends on the children. */
+  const visit = (item: CborItem): boolean | undefined => {
+    const isKnown = known.get(item);
+    if (isKnown !== undefined) return isKnown;
+    if (isFound(item)) return true;
+    if (!isContainer(item) || isSkipped?.(item)) return false;
+    known.set(item, false); // unless something is found
+    path.push({ item, children: childrenOf(item).values() });
+    return undefined;
+  };
+  let result = visit(root);
+  for (let last = path.at(-1); last && !result; last = path.at(-1)) {
+    const next = last.children.next();
+    if (next.done) path.pop();
+    // Not for a hole in an array
+    else if (next.value) result = visit(next.value);
+  }
+  // Only these contain it
+  if (result) for (const { item } of path) known.set(item, true);
+  return !!result;
 }
 
 /**
@@ -179,6 +305,11 @@ export function extensionResultsFor(
     : undefined;
 }
 
+/** Whether `item` is a stand-in that avoids `float'...'` by itself. */
+function avoidsFloat(item: CborItem): boolean {
+  return contextWithin(item)?.avoidsFloat === true;
+}
+
 function isNaNFloat(item: CborItem): item is CborFloat {
   return item instanceof CborFloat && Number.isNaN(item.value);
 }
@@ -189,7 +320,17 @@ function isContainer(item: CborItem): item is Container {
     item instanceof CborMap ||
     item instanceof CborTag ||
     item instanceof CborEmbeddedCBOR ||
-    item instanceof CborAppSeqResult
+    item instanceof CborAppSeqResult ||
+    isChunked(item)
+  );
+}
+
+function isChunked(
+  item: CborItem
+): item is CborIndefiniteByteString | CborIndefiniteTextString {
+  return (
+    item instanceof CborIndefiniteByteString ||
+    item instanceof CborIndefiniteTextString
   );
 }
 
@@ -197,6 +338,7 @@ function childrenOf(item: Container): readonly CborItem[] {
   if (item instanceof CborTag) return [item.content];
   if (item instanceof CborMap) return item.entries.flat();
   if (item instanceof CborAppSeqResult) return [item.inner];
+  if (isChunked(item)) return item.chunks;
   return item.items;
 }
 
@@ -213,7 +355,9 @@ function renew(item: Container): boolean {
         ? 'inner'
         : item instanceof CborMap
           ? 'entries'
-          : 'items';
+          : isChunked(item)
+            ? 'chunks'
+            : 'items';
   if (!Reflect.getOwnPropertyDescriptor(item, key)?.writable) return false;
   if (item instanceof CborMap)
     Reflect.set(
@@ -221,6 +365,8 @@ function renew(item: Container): boolean {
       key,
       copyOf(item.entries).map(([key, value]) => [key, value])
     );
+  else if (isChunked(item))
+    Reflect.set(item, key, copyOf<CborItem>(item.chunks));
   else if (item instanceof CborArray || item instanceof CborEmbeddedCBOR)
     Reflect.set(item, key, copyOf(item.items));
   return true;
@@ -249,8 +395,10 @@ function replaceChildren(
       entry[0] = place(entry[0]);
       entry[1] = place(entry[1]);
     }
-  else
-    item.items.forEach((child, i) => {
-      item.items[i] = place(child);
+  else {
+    const items: CborItem[] = isChunked(item) ? item.chunks : item.items;
+    items.forEach((child, i) => {
+      items[i] = place(child);
     });
+  }
 }

@@ -1,7 +1,7 @@
 import { CborAppSeqResult } from '../../ast/CborAppSeqResult';
 import { CborArray } from '../../ast/CborArray';
 import { CborBigNint, CborBigUint } from '../../ast/CborBignum';
-import { CborByteString } from '../../ast/CborByteString';
+import { ANY_INDICATOR, CborByteString } from '../../ast/CborByteString';
 import { CborEllipsis } from '../../ast/CborEllipsis';
 import { CborEmbeddedCBOR } from '../../ast/CborEmbeddedCBOR';
 import { CborFloat } from '../../ast/CborFloat';
@@ -24,20 +24,28 @@ import {
   tooDeepMessage,
 } from '../../ast/nesting';
 import {
+  avoidUnreadable,
   extensionResultsFor,
   type ExtensionResults,
 } from '../../ast/float-literals';
-import { rememberEncodings } from '../../ast/source-check';
-import { nodeBehind } from '../../ast/without-float';
+import { markStaleSource, rememberEncodings } from '../../ast/source-check';
+import {
+  InputSources,
+  nodeBehind,
+  type Unreadable,
+} from '../../ast/without-float';
 import { isDecodeError } from '../../cbor/decoder';
 import { maxForEncodingWidth, type EncodingWidth } from '../../cbor/encode';
 import { isLongerThan } from '../../cbor/length';
 import { b32, h32 } from '../../extensions/b32';
+import { dt_as_Date } from '../../extensions/dt';
+import { same } from '../../extensions/same';
 import {
   isDefaultExtension,
   readsFloatLiterals,
 } from '../../extensions/builtins';
 import cbordata, { parseTagAt } from '../../extensions/cbordata';
+import { eRefNames } from '../../extensions/erefNames';
 import { float } from '../../extensions/float';
 import type {
   CborExtension,
@@ -80,8 +88,35 @@ import {
  */
 const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/;
 
-function hasFloatSource(item: CborItem): item is CborFloat {
-  return item instanceof CborFloat && item.ednSource !== undefined;
+/** Whether `ext` is one of the library. Those don't change what they get. */
+function isOwnExtension(ext: CborExtension): boolean {
+  return isDefaultExtension(ext) || ext === same || ext === b32 || ext === h32;
+}
+
+/** Whether `ext` reads `prefix'...'` as the library writes it. */
+function isReadBy(ext: CborExtension | undefined, prefix: string): boolean {
+  if (prefix === 'b32') return ext === b32;
+  if (prefix === 'h32') return ext === h32;
+  return !!ext && (isDefaultExtension(ext) || ext === dt_as_Date);
+}
+
+/** Returns whether it could: an extension may have made that read-only. */
+function setSource(
+  node: CborItem,
+  key: 'ednSource' | 'appSeqSource',
+  value: string | undefined
+): boolean {
+  return (
+    Reflect.set(node, key, value) ||
+    Reflect.defineProperty(node, key, { value })
+  );
+}
+
+/** What an encoding indicator sets. */
+function widthOf(item: CborItem): unknown {
+  return item instanceof CborFloat
+    ? item.precision
+    : (item as { encodingWidth?: EncodingWidth }).encodingWidth;
 }
 
 function hasBlankLineBetween(
@@ -99,8 +134,43 @@ export class CDNParser {
    */
   private _customItems: CborItem[] = [];
 
+  /** Those of them that an extension of the caller has returned. */
+  private _callersItems = new Set<CborItem>();
+
+  /**
+   * What the library has made, unless there are only its own extensions. Any
+   * other node can also be in the result of another call, which must not change.
+   */
+  private _ownItems: Set<CborItem> | undefined;
+
+  private readonly _hasCallersExtensions: boolean;
+
+  /** For the current top-level item. */
+  private _sources = new InputSources();
+
+  /** Whether `_sources` has more to say than which these are. */
+  private _hasDropped = false;
+
+  /** The `appSeqSource` of nodes that aren't in `_ownItems` before this. */
+  private _previousSources = new Map<CborItem, string | undefined>();
+
   /** Nodes that keep source text of all that they contain. */
   private _nodesWithSource: CborItem[] = [];
+
+  /**
+   * How many of these there were when an extension of the caller was called. It
+   * may have changed what it got, which the source doesn't say then.
+   */
+  private _exposedNodes = 0;
+
+  /** How often `_dropExposedSources()` was called. */
+  private _drops = 0;
+
+  /**
+   * Nodes with an `appSeqSource` that an extension of the library was called
+   * for: that is the same with an encoding indicator at its end or after it.
+   */
+  private readonly _ownNotation = new WeakSet<CborItem>();
 
   /** For what custom extensions return, if `float'...'` can't be read. */
   private _results: ExtensionResults | undefined;
@@ -112,6 +182,11 @@ export class CDNParser {
 
   constructor(private readonly state: ParserState) {
     this.t = state.t;
+    const { extensions, builtinExtensions } = state.extensionOptions;
+    this._hasCallersExtensions = [
+      ...(extensions ?? []),
+      ...(builtinExtensions || []),
+    ].some((ext) => !isOwnExtension(ext));
   }
 
   parse(): CborItem {
@@ -142,6 +217,7 @@ export class CDNParser {
     const isInArguments = this.state.isInArguments;
     const node = this._parseValueNode();
     this._results?.addRead(node);
+    this._addOwn(node);
     this.state.depth = depth;
     this.state.notationDepth = notationDepth;
     this.state.isInArguments = isInArguments;
@@ -161,6 +237,8 @@ export class CDNParser {
   /** Parse a top-level item. */
   private _parseItem(): CborItem {
     this._nodesWithSource = [];
+    this._exposedNodes = 0;
+    this._drops = 0;
     this.state.depth = 0;
     this.state.notationDepth = 0;
     this.state.deepest = 0;
@@ -168,6 +246,12 @@ export class CDNParser {
     this._customItems = [];
     this._results = extensionResultsFor(this.state.extensionOptions);
     this._comments = new SourceComments(this.t.comments);
+    this._callersItems = new Set();
+    this._ownItems = this._hasCallersExtensions ? new Set() : undefined;
+    this._sources = new InputSources();
+    this._hasDropped = false;
+    this._previousSources = new Map();
+    const first = this.t.peek();
     const node = this.parseValue();
     this._comments.keep();
     if (
@@ -179,14 +263,93 @@ export class CDNParser {
     )
       this._checkDepth(node);
     rememberEncodings(this._nodesWithSource);
-    return this._results?.finish(node) ?? node;
+    const result = this._results?.finish(node) ?? node;
+    return this._callersItems.size > 0 &&
+      (this._drops > 0 ||
+        this._hasDropped ||
+        this.state.hasIgnoredIndicatorSince(first))
+      ? this._avoidUnreadable(result)
+      : result;
+  }
+
+  /** To be called for what the library has made or returned. */
+  private _addOwn(node: CborItem): void {
+    node = nodeBehind(node);
+    if (!this._callersItems.has(node)) this._ownItems?.add(node);
+  }
+
+  private _isOwn(node: CborItem): boolean {
+    return this._ownItems?.has(nodeBehind(node)) !== false;
+  }
+
+  /** `markStaleSource()`, but without changing another result. */
+  private _markStale(node: CborItem, source: string | undefined): void {
+    if (source === undefined) return;
+    if (this._isOwn(node)) return markStaleSource(node, source);
+    this._sources.drop(node, source);
+    this._hasDropped = true;
+  }
+
+  /** To be called if the source that `node` has can't be used any more. */
+  private _dropSource(node: CborItem): void {
+    const isFloat = node instanceof CborFloat;
+    // In case that the properties can't be set
+    this._markStale(
+      node,
+      isFloat || node instanceof CborAppSeqResult
+        ? node.ednSource
+        : node.appSeqSource
+    );
+    if (!this._isOwn(node)) {
+      const key = nodeBehind(node);
+      if (this._previousSources.has(key))
+        setSource(node, 'appSeqSource', this._previousSources.get(key));
+      this._previousSources.delete(key);
+      return;
+    }
+    if (node instanceof CborUnresolvedAppExt) node._writeAsTag();
+    if (isFloat) setSource(node, 'ednSource', undefined);
+    if (node.appSeqSource !== undefined)
+      setSource(node, 'appSeqSource', undefined);
+  }
+
+  private _hasFloatSource(item: CborItem): item is CborFloat {
+    return (
+      item instanceof CborFloat &&
+      item.ednSource !== undefined &&
+      this._sources.droppedOf(item) !== item.ednSource
+    );
   }
 
   /** To be called for a node that has got `source`, from the input. */
   private _keepsSource(node: CborItem, source: string): void {
     node = nodeBehind(node);
     this._nodesWithSource.push(node);
+    this._sources.add(node, source);
     this._results?.keepSource(node, source);
+  }
+
+  /**
+   * To be called for what an extension has returned for `literal`, in case that
+   * it has set that as the source by itself. It may also have another one.
+   */
+  private _mayKeepSource(result: CborItem, literal: string): boolean {
+    const isKept =
+      (result instanceof CborAppSeqResult ||
+        result instanceof CborFloat ||
+        result instanceof CborByteString) &&
+      result.ednSource === literal;
+    if (isKept) this._sources.add(result, literal);
+    return isKept;
+  }
+
+  /** To be called if the source of `bytes` is for a literal with `indicator`. */
+  private _setIndicator(bytes: CborByteString, indicator: string): void {
+    if (this._isOwn(bytes)) bytes._setSourceIndicator(indicator);
+    else if (!bytes._addSourceIndicator(indicator)) {
+      this._sources.setIndicator(bytes, indicator);
+      this._hasDropped = true;
+    }
   }
 
   /** For a float that `ext` has returned. */
@@ -197,6 +360,7 @@ export class CDNParser {
   ): void {
     result.ednSource = source;
     result._sourceWasSet();
+    this._sources.add(result, source);
     // What `float` returns can tell by itself whether it was changed
     if (ext !== float) this._keepsSource(result, source);
   }
@@ -205,15 +369,46 @@ export class CDNParser {
    * Apply the indicator after an app-string or app-sequence to its `result`.
    * Returns whether that is a float with a source that it still agrees with,
    * such as the inner one in `same<<float'3c00'>>`, but not with a `_2` after it.
+   *
+   * In `same<<same<<1>>>>_1`, it is for the `1`. The source of the inner `same`
+   * doesn't have it, so that is not used any more. Nor is that of the tag in
+   * `same<<1(2)>>_1`; that of the `DT'...'` in `same<<DT'...'>>_1` gets it.
+   * That may have another meaning for an extension of the caller, which is told
+   * the width. `firstNode` is that of the first argument with a source.
    */
   private _applyIndicator(
     result: CborItem,
     width: EncodingWidth,
-    tok: Token
+    tok: Token,
+    firstNode: number
   ): boolean {
-    const before = result instanceof CborFloat ? result.precision : undefined;
-    this.state.applyEiToResult(result, width, tok);
-    return hasFloatSource(result) && result.precision === before;
+    const wrappers = new Set<CborAppSeqResult>();
+    let item = result;
+    // An extension can return one that is within itself
+    while (item instanceof CborAppSeqResult && !wrappers.has(item)) {
+      wrappers.add(item);
+      item = item.inner;
+    }
+    const before = widthOf(item);
+    this.state.applyEiToResult(item, width, tok);
+    const isSame = widthOf(item) === before;
+    if (!isSame) {
+      for (const wrapper of wrappers)
+        this._markStale(wrapper, wrapper.ednSource);
+      const source = item.appSeqSource;
+      const indicated = source && source.replace(/_[0-7i]$/, '') + tok.raw;
+      const isUsable =
+        !indicated ||
+        (this._ownNotation.has(nodeBehind(item)) &&
+          setSource(item, 'appSeqSource', indicated));
+      if (!isUsable) this._dropSource(item);
+      else if (indicated) this._sources.add(item, indicated);
+      // Then the arguments are written, which an extension may have changed
+      if (!isUsable || wrappers.size > 0) this._dropExposedSources(firstNode);
+      if (wrappers.size > 0 && this._hasFloatSource(item))
+        this._dropSource(item);
+    }
+    return isSame && this._hasFloatSource(result);
   }
 
   /**
@@ -223,9 +418,43 @@ export class CDNParser {
   private _expectChanges(ext: CborExtension, content?: CborItem): void {
     const isCustom = !isDefaultExtension(ext);
     if (isCustom) this._results?.expectChanges();
+    if (!isOwnExtension(ext)) this._exposedNodes = this._nodesWithSource.length;
     // Others can be called for what is in `24(h'...')`
     if (isCustom || (ext === cbordata && content instanceof CborByteString))
       this.state.forgetItems();
+  }
+
+  /**
+   * To be called if the source of a literal can't be used, whose arguments have
+   * the nodes from the one at `firstNode` on: they are written one by one then.
+   * What an extension of the caller has changed can't be told from the rest.
+   */
+  private _dropExposedSources(firstNode: number): void {
+    this._drops++;
+    if (this._exposedNodes <= firstNode) return;
+    const count = this._exposedNodes - firstNode;
+    for (const node of this._nodesWithSource.splice(firstNode, count))
+      this._dropSource(node);
+    this._exposedNodes = firstNode;
+  }
+
+  /** Sets the source of `prefix'...'` or `prefix<<...>>` that `ext` was for. */
+  private _setAppSeqSource(
+    node: CborItem,
+    source: string,
+    ext: CborExtension
+  ): void {
+    this._setPublicSource(node, source);
+    if (isOwnExtension(ext)) this._ownNotation.add(nodeBehind(node));
+    else this._ownNotation.delete(nodeBehind(node));
+  }
+
+  private _setPublicSource(node: CborItem, source: string): void {
+    const key = nodeBehind(node);
+    if (!this._isOwn(node) && !this._previousSources.has(key))
+      this._previousSources.set(key, node.appSeqSource);
+    node.appSeqSource = source;
+    this._keepsSource(node, source);
   }
 
   private _featuresOf(item: CborItem): AppSeqSourceFeatures | undefined {
@@ -237,10 +466,30 @@ export class CDNParser {
     if (!isDefaultExtension(ext)) {
       this._results?.add(result);
       this._customItems.push(result);
+      if (!isOwnExtension(ext)) this._callersItems.add(nodeBehind(result));
       // It may be an item that was in the arguments, and has got a source now
       this.state.forgetItems();
     }
     return result;
+  }
+
+  /**
+   * To be called if something in `root` is written without its source: what the
+   * caller's extensions have returned has to be readable without that, too.
+   */
+  private _avoidUnreadable(root: CborItem): CborItem {
+    const { extByPrefix, unresolvedExtension } = this.state;
+    const eRefExtension = extByPrefix.get('e');
+    const names = eRefExtension && eRefNames.get(eRefExtension);
+    const unreadable: Unreadable = {
+      canRead: (prefix) => isReadBy(extByPrefix.get(prefix), prefix),
+      canReadRef: (name, value) => names?.get(name) === value,
+      canReadUnresolved: (prefix) =>
+        unresolvedExtension === 'cpa999' && !extByPrefix.has(prefix),
+      sources: this._sources,
+    };
+    const context = this._results?.context;
+    return avoidUnreadable(root, this._callersItems, unreadable, context);
   }
 
   /** Check the levels of the encoding that `enter()` doesn't know of. */
@@ -333,19 +582,26 @@ export class CDNParser {
     this.t.consume();
     // Consume optional encoding indicator (e.g. float'fe00'_2).
     let appStrEw: EncodingWidth | undefined;
-    let appStrEiRaw = '';
+    let appStrEiTok: Token | undefined;
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
-      const eiTok = this.state.consumeSuffixIndicator();
-      appStrEw = this.state.resolveEncodingWidth(eiTok.value, eiTok);
-      appStrEiRaw = eiTok.raw;
+      appStrEiTok = this.state.consumeSuffixIndicator();
+      appStrEw = this.state.resolveEncodingWidth(
+        appStrEiTok.value,
+        appStrEiTok
+      );
     }
+    let appStrEiRaw = appStrEiTok?.raw ?? '';
+    const unresolved = () =>
+      this._unresolved(
+        tok,
+        [new CborTextString(tok.value)],
+        appStrEw,
+        appStrEiTok
+      );
     const ext = this.state.extByPrefix.get(tok.appPrefix!);
     if (!ext?.parseAppString) {
       if (!ext) this.state.hintMissingExtension(tok.appPrefix!, tok);
-      if (this.state.unresolvedExtension === 'cpa999')
-        return new CborUnresolvedAppExt(tok.appPrefix!, [
-          new CborTextString(tok.value),
-        ]);
+      if (this.state.unresolvedExtension === 'cpa999') return unresolved();
       this.state.fail(
         `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
         tok
@@ -360,20 +616,37 @@ export class CDNParser {
         this.state.extOnError(tok),
         appStrEw !== undefined ? { encodingWidth: appStrEw } : undefined
       );
+      this.state.forgetThrownByCaller();
+      if (isOwnExtension(ext)) this._addOwn(result);
       // Generic EI post-processing: apply encoding indicator when the
       // extension didn't handle it itself (e.g. dt'...'_2).
       const hasSource =
         appStrEw === undefined
-          ? hasFloatSource(result)
-          : this._applyIndicator(result, appStrEw, tok);
+          ? this._hasFloatSource(result)
+          : this._applyIndicator(
+              result,
+              appStrEw,
+              appStrEiTok ?? tok,
+              this._nodesWithSource.length
+            );
+      if (this.state.hasIgnoredIndicatorSince(tok)) appStrEiRaw = '';
+      const literal = tok.raw + appStrEiRaw;
+      if (result instanceof CborByteString) {
+        // The extension may have left the indicator out of the source
+        if (
+          this._mayKeepSource(result, literal) ||
+          this._mayKeepSource(result, tok.raw)
+        )
+          this._setIndicator(result, appStrEiRaw);
+      } else if (appStrEw === undefined || appStrEiRaw !== '')
+        this._mayKeepSource(result, literal);
       if (ext.preserveAppSeqSource === 'optional') {
         // Same rationale as in _parseAppSequence(): tack the
         // source onto the same result node so preserveAppPrefix can
         // round-trip prefix`...` (and non-canonical prefix'...')
         // spellings without changing the node's class/identity.
-        result.appSeqSource = tok.raw + appStrEiRaw;
+        this._setAppSeqSource(result, literal, ext);
         setSourceSpan(result, tok.offset, tok.endOffset);
-        this._keepsSource(result, result.appSeqSource);
         return this._addResult(result, ext);
       }
       // Its source is one that the extension has chosen
@@ -385,11 +658,12 @@ export class CDNParser {
         result instanceof CborByteString &&
         Object.getPrototypeOf(result) === CborByteString.prototype &&
         result.ednSource === undefined
-      )
-        return new CborByteString(result.value, {
+      ) {
+        const isOwn = ext === b32 || ext === h32;
+        const bytes = new CborByteString(result.value, {
           ednEncoding: result.ednEncoding,
           encodingWidth: result.encodingWidth,
-          ednSource: tok.raw + appStrEiRaw,
+          ednSource: literal,
           // A prefix name alone can't say which comment syntax (if
           // any) this content actually uses: a user extension may be
           // registered under the same prefix as a built-in (`ext`
@@ -397,26 +671,51 @@ export class CDNParser {
           // registration order in the constructor). Only strip
           // comments from preserveByteString's spelling when `ext` is
           // provably the specific built-in b32/h32 object.
-          ednCommentSyntax:
-            ext === b32 || ext === h32 ? 'in-string' : undefined,
+          ednCommentSyntax: isOwn ? 'in-string' : undefined,
         });
+        this._addOwn(bytes);
+        this._sources.add(bytes, literal);
+        bytes._setSourceIndicator(isOwn ? ANY_INDICATOR : appStrEiRaw);
+        return this._addResult(bytes, ext);
+      }
       if (result instanceof CborFloat && !hasSource) {
         setSourceSpan(result, tok.offset, tok.endOffset);
-        this._setFloatSource(result, tok.raw + appStrEiRaw, ext);
+        this._setFloatSource(result, literal, ext);
       }
       return this._addResult(result, ext);
     } catch (e) {
+      if (this.state.isThrownByCaller(e)) throw e;
+      this.state.forgetThrownByCaller();
       if (this.state.options.strict !== false) throw errorAt(e, tok);
       if (this.state.pendingWarnings.length === warnsBefore)
         this.state.warn(e instanceof Error ? e.message : String(e), tok);
-      return new CborUnresolvedAppExt(tok.appPrefix!, [
-        new CborTextString(tok.value),
-      ]);
+      const result = unresolved();
+      // Without the indicator, which it was told, the extension may not fail
+      if (appStrEw !== undefined) result._writeAsTag();
+      return result;
     }
+  }
+
+  /**
+   * The stand-in for the literal that starts at `tok`. The indicator after it,
+   * if any, is for an item that isn't known, so there is no place for it.
+   */
+  private _unresolved(
+    tok: Token,
+    items: CborItem[],
+    width: EncodingWidth | undefined,
+    eiTok: Token | undefined
+  ): CborUnresolvedAppExt {
+    const result = new CborUnresolvedAppExt(tok.appPrefix!, items);
+    if (width !== undefined)
+      this.state.applyEiToResult(result, width, eiTok ?? tok);
+    return result;
   }
 
   /** Parses `prefix<<...>>`; `tok` is the next token. */
   private _parseAppSequence(tok: Token): CborItem {
+    const firstNode = this._nodesWithSource.length;
+    const dropsBefore = this._drops;
     const commentStartIndex = this.t.comments.length;
     // Without an extension for it, or if that fails with `strict: false`,
     // it becomes `999([prefix, [...]])`
@@ -446,6 +745,7 @@ export class CDNParser {
     }
     this.state.expect('GT_GT');
     const bracketsEnd = this.t.lastEndOffset;
+    const isStale = this.state.hasIgnoredIndicatorSince(tok);
     let seqEw: EncodingWidth | undefined;
     let seqEiTok: Token | undefined;
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
@@ -456,7 +756,7 @@ export class CDNParser {
     if (!seqExt) {
       this.state.hintMissingExtension(tok.appPrefix!, tok);
       if (this.state.unresolvedExtension === 'cpa999')
-        return new CborUnresolvedAppExt(tok.appPrefix!, items);
+        return this._unresolved(tok, items, seqEw, seqEiTok);
       this.state.fail(
         `unknown app-string extension: ${JSON.stringify(tok.appPrefix)}`,
         tok
@@ -475,20 +775,31 @@ export class CDNParser {
         items,
         this.state.extOnError(tok)
       );
+      this.state.forgetThrownByCaller();
+      if (isOwnExtension(seqExt)) this._addOwn(result);
+      if (isStale) this._dropExposedSources(firstNode);
       const hasSource =
         seqEw === undefined
-          ? hasFloatSource(result)
-          : this._applyIndicator(result, seqEw, seqEiTok ?? tok);
+          ? this._hasFloatSource(result)
+          : this._applyIndicator(result, seqEw, seqEiTok ?? tok, firstNode);
       // Comments before the indicator are not part of the notation
-      const rawSource =
-        this.t.source.slice(tok.offset, bracketsEnd) + (seqEiTok?.raw ?? '');
+      let rawSource = this.t.source.slice(tok.offset, bracketsEnd);
+      if (seqEiTok && !this.state.hasIgnoredIndicatorSince(seqEiTok))
+        rawSource += seqEiTok.raw;
+      if (!isStale) this._mayKeepSource(result, rawSource);
       if (seqExt.preserveAppSeqSource === 'optional') {
         // Tack the source onto the same result node (preserving its
         // class/identity) rather than wrapping it; the node's own
         // _toCDN() decides whether to use it (see preserveAppPrefix).
-        result.appSeqSource = rawSource;
+        if (!isStale) this._setAppSeqSource(result, rawSource, seqExt);
+        // A wrapper doesn't write this one
+        else if (!(result instanceof CborAppSeqResult)) {
+          if (result.appSeqSource !== undefined) this._dropSource(result);
+          // To know of it. If the one above is still there, that is marked.
+          if (result.appSeqSource === undefined || !this._isOwn(result))
+            this._markStale(result, rawSource);
+        }
         setSourceSpan(result, tok.offset, bracketsEnd);
-        this._keepsSource(result, rawSource);
         this._comments.setOn(
           result,
           commentStartIndex,
@@ -506,7 +817,10 @@ export class CDNParser {
           result.appSeqSourceFeatures = this._featuresOf(items[0]);
         }
       } else if (result instanceof CborFloat) {
-        if (!hasSource) {
+        if (isStale) {
+          if (!hasSource && this._hasFloatSource(result))
+            this._dropSource(result);
+        } else if (!hasSource) {
           setSourceSpan(result, tok.offset, bracketsEnd);
           this._setFloatSource(result, rawSource, seqExt);
         }
@@ -515,16 +829,34 @@ export class CDNParser {
           this._addResult(result, seqExt),
           rawSource
         );
+        this._addOwn(wrapped);
+        if (isStale) this._markStale(wrapped, rawSource);
         setSourceSpan(wrapped, tok.offset, bracketsEnd);
         this._keepsSource(wrapped, rawSource);
         return wrapped;
       }
       return this._addResult(result, seqExt);
     } catch (e) {
+      if (this.state.isThrownByCaller(e)) throw e;
+      this.state.forgetThrownByCaller();
       if (this.state.options.strict !== false) throw errorAt(e, tok);
       if (this.state.pendingWarnings.length === warnsBefore)
         this.state.warn(e instanceof Error ? e.message : String(e), tok);
-      return new CborUnresolvedAppExt(tok.appPrefix!, items);
+      const result = this._unresolved(tok, items, seqEw, seqEiTok);
+      // The extension may not fail for what is written of it
+      if (
+        this.state.hasIgnoredIndicatorSince(tok) ||
+        this._drops > dropsBefore
+      ) {
+        this._dropExposedSources(firstNode);
+        result._writeAsTag();
+      } else if (!isOwnExtension(seqExt)) {
+        // It may have changed the arguments before, and would do that again if
+        // they weren't written as they were
+        this._nodesWithSource.push(result);
+        this._exposedNodes = this._nodesWithSource.length;
+      }
+      return result;
     }
   }
 
@@ -542,6 +874,7 @@ export class CDNParser {
   }
 
   private parseIntegerOrTag(): CborItem {
+    const firstNode = this._nodesWithSource.length;
     const commentStartIndex = this.t.comments.length;
     const tok = this.t.consume(); // INTEGER
     const { numStr, rawSuffix } = parseIntegerRaw(tok.value);
@@ -659,6 +992,8 @@ export class CDNParser {
         )
           result = undefined;
         if (result !== undefined) {
+          const isStale = this.state.hasIgnoredIndicatorSince(tok);
+          if (isStale) this._dropExposedSources(firstNode);
           if (result instanceof CborTag) {
             if (
               encodingWidth !== undefined &&
@@ -673,11 +1008,12 @@ export class CDNParser {
               // Raw tag notation (e.g. 1(1749772800)) is itself a spelling
               // that preserveAppPrefix should be able to keep instead of
               // upgrading it to regenerated DT'...' notation.
-              result.appSeqSource = this.t.source.slice(
+              const source = this.t.source.slice(
                 tok.offset,
                 this.t.lastEndOffset
               );
-              this._keepsSource(result, result.appSeqSource);
+              if (isStale) this._markStale(result, source);
+              else this._setPublicSource(result, source);
               setSourceSpan(result, tok.offset, this.t.lastEndOffset);
               this._comments.setOn(
                 result,
@@ -835,7 +1171,7 @@ export class CDNParser {
         numTok
       );
     this.t.consume();
-    const { numStr } = parseIntegerRaw(numTok.value);
+    const { numStr, rawSuffix } = parseIntegerRaw(numTok.value);
     const n = Number(parseBigInt(numStr));
     if (n < 0 || n > 255)
       this.state.fail(`simple value ${numStr} is out of range (0–255)`, numTok);
@@ -844,9 +1180,23 @@ export class CDNParser {
         `simple value ${numStr} is reserved (24–31) and has no valid encoding`,
         numTok
       );
+    // The number isn't an item, so it has no encoding of its own. As in
+    // `parseIntegerOrTag()`, the indicator can be a token of its own.
+    if (rawSuffix !== undefined) this._reportSimpleIndicator(rawSuffix, numTok);
+    else if (this.t.peek().type === 'ENCODING_INDICATOR') {
+      const eiTok = this.t.consume();
+      this._reportSimpleIndicator(eiTok.value, eiTok);
+    }
     this.state.expect('RPAREN');
-    return new CborSimple(n, { ednSource: numTok.raw })._setArgumentStart(
-      numTok.offset
+    const ednSource =
+      rawSuffix !== undefined ? numTok.raw.slice(0, -2) : numTok.raw;
+    return new CborSimple(n, { ednSource })._setArgumentStart(numTok.offset);
+  }
+
+  private _reportSimpleIndicator(suffix: string, tok: Token): void {
+    this.state.ignoreIndicator(
+      `encoding indicator _${suffix} is not allowed inside simple()`,
+      tok
     );
   }
 

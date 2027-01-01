@@ -7,6 +7,7 @@ import type { CborItem } from './ast/CborItem';
 import { CborArray } from './ast/CborArray';
 import { CborUint } from './ast/CborUint';
 import { CborMap } from './ast/CborMap';
+import { same } from './extensions/same';
 
 /** Convert a hex string (spaces allowed) to Uint8Array. */
 function hex(s: string): Uint8Array {
@@ -90,6 +91,46 @@ describe('CBOR.fromCBORSeq', () => {
 // ─── fromCDNSeq ─────────────────────────────────────────────────────────
 
 describe('CBOR.fromCDNSeq', () => {
+  test.each([
+    [1, "1 same<<unk'a'>>_1 2"],
+    [1, '1 same<<300>>_0 2'],
+    [1, "1 dt'x' 2"],
+    [1, "1 unk'a'_1 2"],
+    [1, '1 simple(5_1) 2'],
+    [1, "1 b64'AB' 2"],
+    [1, String.raw`1 "\x41" 2`],
+    // Reported by the sequence itself
+    [0, ', 1'],
+    [1, '1[2]'],
+    [1, '1 ]'],
+  ])('what onWarning() throws gets to the caller: %i, %s', (count, text) => {
+    // `CdnSyntaxError` is what the errors in the text are, too
+    for (const error of [
+      new Error('stop'),
+      new SyntaxError('stop'),
+      new CdnSyntaxError('stop'),
+    ]) {
+      const onWarning = vi.fn(() => {
+        if (onWarning.mock.calls.length === 1) throw error;
+      });
+      const items: CborItem[] = [];
+      let thrown: unknown;
+      try {
+        for (const item of CBOR.fromCDNSeq(text, {
+          extensions: [same],
+          strict: false,
+          onWarning,
+        }))
+          items.push(item);
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBe(error);
+      expect(onWarning).toHaveBeenCalledTimes(1);
+      expect(items).toHaveLength(count);
+    }
+  });
+
   test('empty string yields no items', () => {
     expect([...CBOR.fromCDNSeq('')]).toHaveLength(0);
   });

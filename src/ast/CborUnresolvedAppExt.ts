@@ -27,6 +27,8 @@ import { CborTextString } from './CborTextString';
 import { CborAppSeqResult } from './CborAppSeqResult';
 import { CborEllipsis } from './CborEllipsis';
 import type { CborItem } from './CborItem';
+import { HiddenValue } from './source-check';
+import { unreadableFor } from './without-float';
 import {
   formatTrailingComments,
   hasPreservedComments,
@@ -38,6 +40,9 @@ import { escapeAppString } from '../cdn/serializing/literals';
 
 /** Provisional tag number for the Unresolved App-Extension stand-in. */
 export const CPA999_TAG = 999n;
+
+/** Whether `_writeAsTag()` was called. */
+const isWrittenAsTag = new HiddenValue<true>();
 
 /**
  * Stand-in for an unrecognised EDN app-extension literal.
@@ -57,6 +62,20 @@ export class CborUnresolvedAppExt extends CborTag {
     super(CPA999_TAG, new CborArray([new CborTextString(prefix), content]));
   }
 
+  /**
+   * @internal
+   * To be called if there is an extension for the literal that may read it as
+   * something else without the encoding indicators that were ignored.
+   */
+  _writeAsTag(): void {
+    isWrittenAsTag.set(this, true);
+  }
+
+  /** @internal */
+  get _prefix(): string {
+    return ((this.content as CborArray).items[0] as CborTextString).value;
+  }
+
   /** App-string form (`prefix'text'`), as opposed to an app-sequence. */
   private get _isAppString(): boolean {
     return (this.content as CborArray).items[1] instanceof CborTextString;
@@ -69,14 +88,21 @@ export class CborUnresolvedAppExt extends CborTag {
    * `CborTag._isMultiWordText`'s tokenizing of the rendered output).
    */
   override get _containsCdnContainer(): boolean {
-    return this._isAppString ? false : super._containsCdnContainer;
+    return this._isAppString && !isWrittenAsTag.get(this)
+      ? false
+      : super._containsCdnContainer;
   }
 
   override _toCDN(options: ToCDNOptions | undefined, depth: number): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth);
+    const prefix = this._prefix;
+    if (
+      options?.appPrefix === false ||
+      isWrittenAsTag.get(this) ||
+      unreadableFor(options)?.canReadUnresolved(prefix) === false
+    )
+      return super._toCDN(options, depth);
 
     const arr = this.content as CborArray;
-    const prefix = (arr.items[0] as CborTextString).value;
     const contentItem = arr.items[1];
 
     const items =
