@@ -19,9 +19,15 @@ export class TypeIds {
   private readonly bound = new WeakMap<object, Map<string, number>>();
   private readonly fixedRefs = new WeakMap<CddlRef, Map<string, string>>();
 
-  /** `ref`'s rule name and the arguments it is given, as one string. */
+  /**
+   * `ref`'s rule name and the arguments it is given, as one string, or what
+   * it is bound to if it is a parameter.
+   */
   ofRef(ref: CddlRef, env: CddlEnv): string {
-    if (!ref.genericArgs) return ref.name;
+    if (!ref.genericArgs)
+      return env?.has(ref.name)
+        ? `#${this.ofParameter(ref.name, env)}`
+        : ref.name;
     const parameters = parametersIn(ref, env);
     const fixed = parameters === '+' || parameters === '-';
     let id = fixed ? this.fixedRefs.get(ref)?.get(parameters) : undefined;
@@ -127,17 +133,12 @@ export class TypeIds {
       variable.push(t2.name);
       return '$';
     }
-    // `~name` and `&name` always mean the rule, even if there is a parameter
-    // of that name: matching looks for nothing else (see the validator's
-    // `resolveUnwrapGroup()`, `resolveUnwrapTagType()`, `resolveGroupRef()`).
-    const rule =
-      t2.kind === 'unwrap'
-        ? t2.ref
-        : t2.kind === 'enum' && t2.group.kind === 'ref'
-          ? t2.group
-          : undefined;
-    if (rule)
-      return `${t2.kind}(${rule.name},${rule.genericArgs?.map(inner).join() ?? ''})`;
+    // `&name` always means the rule, even if there is a parameter of that
+    // name: matching looks for nothing else (see `resolveGroupRef()`).
+    if (t2.kind === 'enum' && t2.group.kind === 'ref') {
+      const { name, genericArgs } = t2.group;
+      return `enum(${name},${genericArgs?.map(inner).join() ?? ''})`;
+    }
     return `{${Object.entries(node)
       .filter(([key]) => key !== 'start' && key !== 'end')
       .map(([key, value]) => `${key}:${inner(value)}`)
@@ -206,8 +207,6 @@ function namesIn(node: object): ReadonlySet<string> {
   if (t2.kind === 'ref') {
     if (!t2.genericArgs) return new Set([t2.name]);
     parts = t2.genericArgs;
-  } else if (t2.kind === 'unwrap') {
-    parts = t2.ref.genericArgs ?? [];
   } else if (t2.kind === 'enum' && t2.group.kind === 'ref') {
     parts = t2.group.genericArgs ?? [];
   } else {

@@ -830,6 +830,42 @@ describe('validate: map entries are given back when a path fails', () => {
   });
 });
 
+describe('validate: `~` and generic parameters', () => {
+  // There is also a rule named like the parameter
+  test.each(['T', '(T)', '((T))'])('a rule that is %s', (body) => {
+    const rule = `r<T> = ${body}\nT = `;
+    const array = `t = [~r<[int]>]\n${rule}[tstr]`;
+    expectValid(array, ['[5]']);
+    expectInvalid(array, ['["x"]', '[[5]]']);
+    const map = `t = {~r<{a: int}>}\n${rule}{a: tstr}`;
+    expectValid(map, ['{"a": 5}']);
+    expectInvalid(map, ['{"a": "x"}']);
+    const tag = `t = ~r<#6.100(int)>\n${rule}#6.100(tstr)`;
+    expectValid(tag, ['5']);
+    expectInvalid(tag, ['"x"', '100(5)']);
+  });
+
+  test('a parameter itself', () => {
+    const cddl = 't = r<[int]>\nr<T> = [~T, bool]\nT = [tstr]';
+    expectValid(cddl, ['[5, true]']);
+    expectInvalid(cddl, ['["x", true]']);
+  });
+
+  test('parameters bound to parameters, rules, and groups', () => {
+    const rules = 'r<T> = s<T>\ns<U> = [~U]\nlist = ([int])\ng = (a: int)';
+    for (const arg of ['[int]', '([int])', 'list', 'g'])
+      expectValid(`t = r<${arg}>\n${rules}`, ['[5]']);
+  });
+
+  test('each reference is matched with its own arguments', () => {
+    const big = `[${'1, '.repeat(40)}1]`;
+    const cddl =
+      't = [r<#6.1([* tstr])> / r<#6.1([* int])>]\nr<T> = s<~T>\ns<U> = U';
+    expectValid(cddl, [`[${big}]`]);
+    expectInvalid(cddl, ['[[true]]']);
+  });
+});
+
 describe('validate: `~` that leads back to itself', () => {
   test.each([
     ['z = #6.1(~z)', '1(1)'],
@@ -1029,6 +1065,62 @@ describe('validate: types in parentheses', () => {
     const cddl = 't = [* (int / (tstr / bstr)) .size 1]';
     expectValid(cddl, ['[1, "x", h\'00\']']);
     expectInvalid(cddl, ['[256]', '["xy"]', "[h'0000']"]);
+  });
+
+  test('around a member key', () => {
+    const cddl = 't = {* ((int / tstr)) => 1}';
+    expectValid(cddl, ['{}', '{5: 1, "x": 1}']);
+    expectInvalid(cddl, ['{5: 2}', "{h'': 1}"]);
+  });
+
+  test.each([1, 2, 3])('around the body of a rule: %i', (n) => {
+    const p = (type: string) => parens(n, type);
+    expectValid(`t = ${p('int')}`, ['5']);
+    expectInvalid(`t = ${p('int')}`, ['"x"']);
+    expectValid(`t = r / tstr\nr = ${p('int')}`, ['5', '"x"']);
+    expectValid(`t = {r => 1}\nr = ${p('int')}`, ['{5: 1}']);
+    expectValid(`t = r<int>\nr<T> = ${p('T')}`, ['5']);
+    expectValid(`t = 1..r\nr = ${p('5')}`, ['5']);
+    expectInvalid(`t = 1..r\nr = ${p('5')}`, ['6']);
+    expectValid(`t = uint .size r\nr = ${p('1..2')}`, ['256']);
+    expectValid(`t = [~r]\nr = ${p('[int]')}`, ['[5]']);
+    expectInvalid(`t = [~r]\nr = ${p('[int]')}`, ['[[5]]']);
+    expectValid(`t = ~r\nr = ${p('#6.1(int)')}`, ['5']);
+    expectValid(`t = [r]\nr = ${p('g')}\ng = (int, int)`, ['[5, 5]']);
+  });
+
+  test.each([
+    '((a: int))',
+    '((? int))',
+    '((int, int))',
+    '((int // tstr))',
+    '((int,))',
+    '((int),)',
+    '((int) // (tstr))',
+  ])('a group in or around them is still no type: %s', (group) => {
+    const schema = CDDL.compile(`t = [r]\nr = ${group}`);
+    const { valid, errors } = schema.validate('5', { rule: 'r' });
+    expect(valid).toBe(false);
+    expect(errors[0]!.message).toBe("group rule 'r' cannot be used as a type");
+    expect(schema.validate('[5]').valid).toBe(!group.includes('int, int'));
+  });
+
+  test.each([32, 33, 400])("don't count in looking for a value: %i", (n) => {
+    const p = (type: string, choice = '') => parens(n, type, choice);
+    expectValid(`t = ${p('1')}..${p('5')}`, ['3']);
+    expectInvalid(`t = ${p('1')}..${p('5')}`, ['6']);
+    expectValid(`t = 1..r\nr /= ${p('5')}`, ['3']);
+    expectValid(`t = r<${p('5')}>\nr<T> = 1..T`, ['3']);
+    for (const size of [p('1..2'), p('2', ' / 1')]) {
+      expectValid(`t = uint .size ${size}`, ['256']);
+      expectInvalid(`t = uint .size ${size}`, ['65536']);
+    }
+    expectValid(`t = [~r<${p('[int]')}>]\nr<T> = T`, ['[5]']);
+  });
+
+  test('a cycle of rules is still none of a value', () => {
+    expectInvalid('t = 1..a\na = ((b))\nb = ((a))', ['1']);
+    expectInvalid('t = [~a]\na = ((b))\nb = ((a))', ['[1]']);
   });
 
   test('a choice without a tag to infer comes first, however nested', () => {

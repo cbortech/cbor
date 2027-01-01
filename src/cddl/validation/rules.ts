@@ -13,6 +13,7 @@ import type {
   CddlRule,
   CddlType,
   CddlType1,
+  CddlType2,
 } from '../ast';
 import { getPreludeRules } from '../prelude';
 import type { Ctx, Env } from './context';
@@ -33,6 +34,21 @@ export function isPlainTypeEntry(
   return entry.kind === 'entry' && !entry.occur && !entry.memberKey;
 }
 
+/**
+ * The type an entry consists of, if it is one: a plain entry, or one in any
+ * number of parentheses, which are parsed as groups. A trailing comma makes a
+ * parenthesized expression a group: `(int,)` is never a parenthesized type.
+ */
+export function typeOfEntry(entry: CddlGroupEntry): CddlType | undefined {
+  if (entry.occur) return undefined;
+  if (entry.kind === 'entry') return entry.memberKey ? undefined : entry.value;
+  if (entry.group.trailingComma) return undefined;
+  const { choices } = entry.group;
+  return choices.length === 1 && choices[0]!.length === 1
+    ? typeOfEntry(choices[0]![0]!)
+    : undefined;
+}
+
 /** The group choices contributed by one rule definition body. */
 export function choicesOfBody(entry: CddlGroupEntry): CddlGroupEntry[][] {
   if (entry.kind === 'entry-group' && !entry.occur) return entry.group.choices;
@@ -40,11 +56,13 @@ export function choicesOfBody(entry: CddlGroupEntry): CddlGroupEntry[][] {
 }
 
 /**
- * The types a rule body stands for when used as a type, one per choice.
- * Mirrors `matchRuleName()`: a group body is usable as a type only when
- * every choice is a single plain entry; otherwise it never matches.
+ * The types a rule body stands for when used as a type. That is the one it
+ * consists of, but choices of a group are accepted, too, if each of them is a
+ * single plain entry (`(int // tstr)`); any other group never matches.
  */
 export function typesOfBody(body: CddlGroupEntry): CddlType[] | undefined {
+  const type = typeOfEntry(body);
+  if (type) return [type];
   const types: CddlType[] = [];
   for (const choice of choicesOfBody(body)) {
     const [entry] = choice;
@@ -52,6 +70,24 @@ export function typesOfBody(body: CddlGroupEntry): CddlType[] | undefined {
     types.push(entry.value);
   }
   return types;
+}
+
+/**
+ * What `type` consists of, in any number of parentheses; `undefined` if that
+ * is a choice, a range, or controlled.
+ */
+export function soleTarget(
+  type: CddlType | CddlType1,
+  ctx: Ctx
+): CddlType2 | undefined {
+  if (type.kind === 'type') {
+    const alternatives = ctx.alternativesOf(type);
+    if (alternatives.length !== 1) return undefined;
+    type = alternatives[0]!;
+  }
+  if (type.op) return undefined;
+  const { target } = type;
+  return target.kind === 'paren' ? soleTarget(target.type, ctx) : target;
 }
 
 /** Whether a set of rule definitions can only be used as a group. */
@@ -162,60 +198,66 @@ export function asBareGroupRef(
     if (target.name.startsWith('$$') && !ruleDefs(ctx, target.name)) return [];
     return undefined;
   }
-  if (target.kind === 'unwrap')
-    return resolveUnwrapGroup(target.ref, env, ctx, 0);
+  if (target.kind === 'unwrap') {
+    const unwrapped = resolveUnwrap(target.ref, env, ctx);
+    return unwrapped?.kind === 'group' ? unwrapped.choices : undefined;
+  }
   return undefined;
 }
 
-/** ~ref: follow references to a map/array type and return its group. */
-function resolveUnwrapGroup(
-  ref: CddlRef,
-  env: Env,
-  ctx: Ctx,
-  depth: number
-): GroupChoice[] | undefined {
-  if (depth > 32) return undefined;
-  const defs = ruleDefs(ctx, ref.name);
-  if (!defs || defs.length !== 1) return undefined;
-  const body = defs[0]!.body;
-  const newEnv = bindGenericsForDef(defs[0]!, ref.genericArgs, env);
-  if (!isPlainTypeEntry(body)) {
-    // Unwrapping a group rule: the group itself.
-    return choicesOfBody(body).map((entries) => ({ entries, env: newEnv }));
-  }
-  if (body.value.alternatives.length !== 1) return undefined;
-  const t1 = body.value.alternatives[0]!;
-  if (t1.op) return undefined;
-  if (t1.target.kind === 'map' || t1.target.kind === 'array')
-    return plainChoices(t1.target.group, newEnv);
-  if (t1.target.kind === 'ref')
-    return resolveUnwrapGroup(t1.target, newEnv, ctx, depth + 1);
-  return undefined;
-}
+/** How many references to rules `~` follows. */
+const MAX_UNWRAP_REFS = 33;
 
 /**
- * ~ref where the target is a tag rule: unwrapping removes the tag, exposing
- * the content type (RFC 8610 §3.7, e.g. `my-uri = ~uri` is a tstr).
+ * What is left of the type `~ref` refers to, directly or by way of other
+ * references (RFC 8610 §3.7): the group in a map or array, to be spliced into
+ * another one, or the type in a tag (`my-uri = ~uri` is a tstr).
  */
-export function resolveUnwrapTagType(
+export function resolveUnwrap(
   ref: CddlRef,
   env: Env,
-  ctx: Ctx,
-  depth: number
-): { type: CddlType; env: Env } | undefined {
-  if (depth > 32) return undefined;
-  const defs = ruleDefs(ctx, ref.name);
-  if (!defs || defs.length !== 1) return undefined;
-  const body = defs[0]!.body;
-  if (!isPlainTypeEntry(body) || body.value.alternatives.length !== 1)
-    return undefined;
-  const t1 = body.value.alternatives[0]!;
-  if (t1.op) return undefined;
-  const newEnv = bindGenericsForDef(defs[0]!, ref.genericArgs, env);
-  if (t1.target.kind === 'tagged') return { type: t1.target.item, env: newEnv };
-  if (t1.target.kind === 'ref')
-    return resolveUnwrapTagType(t1.target, newEnv, ctx, depth + 1);
-  return undefined;
+  ctx: Ctx
+):
+  | { kind: 'group'; choices: GroupChoice[] }
+  | { kind: 'type'; type: CddlType; env: Env }
+  | undefined {
+  let followed = 0;
+  for (;;) {
+    let type: CddlType | CddlType1 | undefined;
+    const binding = ref.genericArgs ? undefined : env?.get(ref.name);
+    if (binding) {
+      // Doesn't count: it always leads out of the rule with the parameter
+      ({ type1: type, env } = binding);
+    } else {
+      if (++followed > MAX_UNWRAP_REFS) return undefined;
+      const defs = ruleDefs(ctx, ref.name);
+      if (!defs || defs.length !== 1) return undefined;
+      const { body } = defs[0]!;
+      env = bindGenericsForDef(defs[0]!, ref.genericArgs, env);
+      type = typeOfEntry(body);
+      if (!type) {
+        // Unwrapping a group rule: the group itself.
+        const choices = choicesOfBody(body).map((entries) => ({
+          entries,
+          env,
+        }));
+        return { kind: 'group', choices };
+      }
+    }
+    const target = soleTarget(type, ctx);
+    switch (target?.kind) {
+      case 'map':
+      case 'array':
+        return { kind: 'group', choices: plainChoices(target.group, env) };
+      case 'tagged':
+        return { kind: 'type', type: target.item, env };
+      case 'ref':
+        ref = target;
+        break;
+      default:
+        return undefined;
+    }
+  }
 }
 
 /**

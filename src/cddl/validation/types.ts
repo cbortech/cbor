@@ -13,13 +13,7 @@ import { CborSimple } from '../../ast/CborSimple';
 import { CborTag } from '../../ast/CborTag';
 import { CborUint } from '../../ast/CborUint';
 import { autoSelectFloatPrecision } from '../../cbor/encode';
-import type {
-  CddlGroupEntry,
-  CddlNodeBase,
-  CddlType,
-  CddlType1,
-  CddlType2,
-} from '../ast';
+import type { CddlNodeBase, CddlType, CddlType1, CddlType2 } from '../ast';
 import { getControl, type ControlDeps } from '../controls';
 import { byteValue, textValue } from '../nodeValues';
 import { matchArrayGroup } from './arrays';
@@ -31,12 +25,12 @@ import { matchMapGroup } from './maps';
 import {
   asBareGroupRef,
   bindGenericsForDef,
-  choicesOfBody,
   isPlainTypeEntry,
   plainChoices,
   resolveGroupRef,
-  resolveUnwrapTagType,
+  resolveUnwrap,
   ruleDefs,
+  typesOfBody,
   type GroupChoice,
 } from './rules';
 
@@ -70,21 +64,8 @@ export function matchRuleName(
   const tryDefs = (): boolean => {
     for (const def of defs) {
       const env = bindGenericsForDef(def, genericArgs, callerEnv);
-      if (isPlainTypeEntry(def.body)) {
-        if (matchType(item, def.body.value, env, path, ctx, depth + 1))
-          return true;
-        continue;
-      }
-      // A group-bodied definition in type position: usable only when every
-      // choice reduces to a single plain entry (a choice-of-types group).
-      const choices = choicesOfBody(def.body);
-      let usable = true;
-      for (const choice of choices) {
-        if (choice.length === 1 && isPlainTypeEntry(choice[0]!)) continue;
-        usable = false;
-        break;
-      }
-      if (!usable) {
+      const types = typesOfBody(def.body);
+      if (!types) {
         ctx.fail(
           path,
           item,
@@ -93,10 +74,8 @@ export function matchRuleName(
         );
         continue;
       }
-      for (const choice of choices) {
-        const only = choice[0]! as Extract<CddlGroupEntry, { kind: 'entry' }>;
-        if (matchType(item, only.value, env, path, ctx, depth + 1)) return true;
-      }
+      for (const type of types)
+        if (matchType(item, type, env, path, ctx, depth + 1)) return true;
     }
     return false;
   };
@@ -303,8 +282,8 @@ function matchType2(
     case 'unwrap': {
       // Unwrapping a tag rule exposes the tagged content's type
       // (RFC 8610 §3.7, e.g. `my-uri = ~uri` is a tstr).
-      const inner = resolveUnwrapTagType(t2.ref, env, ctx, 0);
-      if (inner) {
+      const inner = resolveUnwrap(t2.ref, env, ctx);
+      if (inner?.kind === 'type') {
         // Like a reference, `~z` can lead back to itself: `z = #6.1(~z)`
         ctx.checkDepth(depth + 1);
         return matchType(item, inner.type, inner.env, path, ctx, depth + 1);

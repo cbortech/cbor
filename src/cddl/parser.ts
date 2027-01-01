@@ -16,6 +16,7 @@ import type {
   CddlGroupEntry,
   CddlMemberKey,
   CddlOccur,
+  CddlParenType,
   CddlRef,
   CddlRule,
   CddlType,
@@ -221,7 +222,12 @@ class CddlParser {
       const rparen = this.consume();
       this._leave();
       if (TYPE_CONTINUATION.has(this.peek().type)) {
-        const paren = this.groupAsParenType(group, lparen, rparen);
+        const paren = parenTypeOf(group, lparen.offset, rparen.endOffset);
+        if (!paren)
+          this._fail(
+            'this parenthesized group is used as a type (an operator follows), but it contains group syntax',
+            this.peek()
+          );
         const type1 = this.continueType1(paren);
         return this.finishEntryFromType1(start, occur, type1);
       }
@@ -657,38 +663,32 @@ class CddlParser {
         this._fail('expected a literal value', tok);
     }
   }
+}
 
-  /**
-   * Reinterpret a parsed parenthesized group as a parenthesized *type* —
-   * needed when a range/control operator, '/', or '=>' follows the ')'.
-   * Only a group of exactly one plain entry (no occurrence, no member key,
-   * no trailing comma, single choice) is a valid type.
-   */
-  private groupAsParenType(
-    group: CddlGroup,
-    lparen: CddlToken,
-    rparen: CddlToken
-  ): CddlType2 {
-    const only =
-      group.choices.length === 1 && group.choices[0]!.length === 1
-        ? group.choices[0]![0]!
-        : undefined;
-    if (
-      !only ||
-      only.kind !== 'entry' ||
-      only.occur ||
-      only.memberKey ||
-      group.trailingComma
-    )
-      this._fail(
-        'this parenthesized group is used as a type (an operator follows), but it contains group syntax',
-        this.peek()
-      );
-    return {
-      kind: 'paren',
-      type: only.value,
-      start: lparen.offset,
-      end: rparen.endOffset,
-    };
-  }
+/**
+ * Reinterpret a parsed parenthesized group as a parenthesized *type* —
+ * needed when a range/control operator, '/', or '=>' follows the ')'.
+ * Only a group of exactly one plain entry (no occurrence, no member key,
+ * no trailing comma, single choice) is a valid type; that entry may itself
+ * be such a group, as in `((int)) => 1`. `undefined` for any other group.
+ */
+function parenTypeOf(
+  group: CddlGroup,
+  start: number,
+  end: number
+): CddlParenType | undefined {
+  if (group.choices.length !== 1 || group.choices[0]!.length !== 1)
+    return undefined;
+  const only = group.choices[0]![0]!;
+  if (only.occur || group.trailingComma) return undefined;
+  if (only.kind === 'entry')
+    return only.memberKey
+      ? undefined
+      : { kind: 'paren', type: only.value, start, end };
+  const target = parenTypeOf(only.group, only.start, only.end);
+  if (!target) return undefined;
+  const span = { start: target.start, end: target.end };
+  const type1: CddlType1 = { kind: 'type1', target, ...span };
+  const type: CddlType = { kind: 'type', alternatives: [type1], ...span };
+  return { kind: 'paren', type, start, end };
 }

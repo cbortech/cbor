@@ -1997,6 +1997,25 @@ describe('a plain text key reached through a group reference blocks the same spe
     );
   });
 
+  test('generic parameters in ~unwrap are told apart', () => {
+    const rules = 'G<K> = (? ~K => int)\nK = #6.1("y")';
+    const keys = (...args: string[]): string =>
+      args.map((a) => `G<#6.1("${a}")>`).join(', ');
+    expect(
+      labelOf(`root = { ${keys('a', 'x')}, ? &(x: 1) => int }\n${rules}`)
+    ).toBe('{1:1}');
+    expect(
+      labelOf(`root = { ${keys('a', 'b')}, ? &(x: 1) => int }\n${rules}`)
+    ).toBe(`{e'x':1}`);
+    // Both in one key type, in either order
+    for (const [a, b] of ['ax', 'xa']) {
+      const key = `(k<#6.1("${a}")> / k<#6.1("${b}")>) => int`;
+      expect(labelOf(`root = { ? ${key}, ? &(x: 1) => int }\nk<K> = ~K`)).toBe(
+        '{1:1}'
+      );
+    }
+  });
+
   test('a self-referencing group terminates', () => {
     expect(
       labelOf('root = { ? G, ? &(x: 1) => int }\nG = (? x: tstr, ? G)')

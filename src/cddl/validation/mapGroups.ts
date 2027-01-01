@@ -17,7 +17,7 @@ import {
   bindGenericsForDef,
   expandEntry,
   plainChoices,
-  resolveUnwrapTagType,
+  resolveUnwrap,
   ruleDefs,
   typesOfBody,
   type GroupChoice,
@@ -335,8 +335,8 @@ function memberKeyTexts(
           }
           break;
         case 'unwrap': {
-          const inner = resolveUnwrapTagType(t2.ref, env, ctx, 0);
-          if (!inner) return undefined;
+          const inner = resolveUnwrap(t2.ref, env, ctx);
+          if (inner?.kind !== 'type') return undefined;
           if (!isKnown(t2.ref, '~'))
             add(inner.type, inner.env, !!t2.ref.genericArgs);
           break;
