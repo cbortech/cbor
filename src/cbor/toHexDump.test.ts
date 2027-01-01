@@ -141,14 +141,63 @@ describe('toHexDump — CborTag', () => {
   });
 
   test('DT tag content shows raw integer, not app-string notation', () => {
-    // Bug: _toHexDump called content._toHexDump without { appPrefix: false },
-    // so dt extension returned "dt'...'" instead of the raw epoch integer.
+    // Without `appPrefix: false` for it, the content would be dt'…'
     const node = new CborTaggedEpochDtExt('2026-06-14T00:00:00Z');
     const lines = node.toHexDump().split('\n');
     expect(lines).toHaveLength(2);
     expect(lines[0]).toMatch(/^C1\s+-- Tag 1$/);
     expect(lines[1]).toMatch(/1781395200/);
     expect(lines[1]).not.toMatch(/dt'/);
+  });
+
+  describe('a NaN that `NaN` does not stand for', () => {
+    const commentsOf = (dump: string) =>
+      dump.split('\n').map((line) => line.replace(/^.*? -- /, ''));
+
+    test.each([
+      ['D8 64 F9 7E 01', "float'7e01'"],
+      ['D8 64 F9 FE 00', "float'fe00'"],
+      ['D8 64 FA 7F C0 00 01', "float'7fc00001'_2"],
+      ['D8 64 FB 7F F8 00 00 00 00 00 01', "float'7ff8000000000001'_3"],
+      ['C1 F9 7E 01', "float'7e01'"], // with a class of `dt`
+      ['D8 64 D8 65 F9 7E 01', "float'7e01'"],
+      ['D8 64 81 F9 7E 01', "float'7e01'"],
+      ['D8 64 A1 01 F9 7E 01', "float'7e01'"],
+    ])('%s', (hex, comment) => {
+      const item = CBOR.fromHexDump(hex);
+      const last = commentsOf(item.toHexDump()).at(-1)!;
+      expect(last).toBe(comment);
+      const read = CBOR.fromCDN(last).toHexDump().split('  -- ')[0]!;
+      expect(hex.endsWith(read)).toBe(true);
+    });
+
+    test('in embedded CBOR', () => {
+      const item = CBOR.fromCDN("24(<<100(float'7e01')>>)");
+      expect(commentsOf(item.toHexDump()).at(-1)).toBe("float'7e01'");
+    });
+
+    test.each([
+      [{ appPrefix: false }],
+      [{ floatFormat: 'decimal' }],
+      [{ builtinExtensions: false }],
+    ] as CBOROptions[][])('is `NaN` with %o', (options) => {
+      for (const hex of ['D8 64 F9 7E 01', 'C1 F9 7E 01']) {
+        const item = new CBOR(options).fromHexDump(hex);
+        expect(commentsOf(item.toHexDump()).at(-1)).toBe('NaN');
+      }
+    });
+  });
+
+  test.each([
+    "dt'2020-01-01T00:00:00Z'",
+    "ip'192.0.2.1'",
+    "b64'AQID'",
+    "float'3c00'",
+  ])('%s has the same comment as without a tag', (text) => {
+    const comment = CBOR.fromCDN(text).toHexDump().split(' -- ')[1];
+    expect(comment).toBe(text);
+    const dump = CBOR.fromCDN(`100(${text})`).toHexDump();
+    expect(dump.endsWith(` -- ${comment}`)).toBe(true);
   });
 });
 

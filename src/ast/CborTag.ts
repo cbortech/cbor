@@ -148,10 +148,7 @@ export class CborTag extends CborItem {
         comment: this.hexDumpComment(),
       },
     ];
-    pushAll(
-      lines,
-      this.content._toHexDump(depth + 1, { ...options, appPrefix: false })
-    );
+    pushAll(lines, this.content._toHexDump(depth + 1, options));
     return lines;
   }
 

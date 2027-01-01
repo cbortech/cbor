@@ -16,7 +16,7 @@ import type {
   FromJSOptions,
 } from '../types';
 import type { CborExtension } from './types';
-import type { CborItem } from '../ast/CborItem';
+import type { AnnotatedLine, CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborFloat, precisionOf } from '../ast/CborFloat';
@@ -342,7 +342,6 @@ export class CborTaggedEpochDtExt extends CborTag {
   ): string {
     // Said already, so without a copy of the options
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const epoch = this.content as CborEpochDtExt;
     return (
       renderAppLiteral(
         this,
@@ -353,17 +352,27 @@ export class CborTaggedEpochDtExt extends CborTag {
             canonicalEncodingWidth(TAG_EPOCH)
           ),
         () => this._literal()
-      ) ??
-      // Without `appPrefix: false` the content would switch to dt'…'. A float
-      // that can't is left alone: it may be a NaN that needs float'…'.
-      super._toCDN(
-        epoch instanceof CborFloat && dtLiteral(PREFIX_DT, epoch) === undefined
-          ? options
-          : { ...options, appPrefix: false },
-        depth,
-        path
-      )
+      ) ?? super._toCDN(this._contentOptions(options), depth, path)
     );
+  }
+
+  /** The tag has a line of its own, so the one below it is for the number. */
+  override _toHexDump(depth: number, options?: ToCDNOptions): AnnotatedLine[] {
+    return super._toHexDump(depth, this._contentOptions(options));
+  }
+
+  /**
+   * Without `appPrefix: false` the content would switch to dt'…'. A float that
+   * can't is left alone: it may be a NaN that needs float'…'.
+   */
+  private _contentOptions(
+    options: ToCDNOptions | undefined
+  ): ToCDNOptions | undefined {
+    const epoch = this.content as CborEpochDtExt;
+    return epoch instanceof CborFloat &&
+      dtLiteral(PREFIX_DT, epoch) === undefined
+      ? options
+      : { ...options, appPrefix: false };
   }
 
   /**
