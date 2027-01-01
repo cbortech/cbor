@@ -5,8 +5,11 @@ import { CBOR } from '../cbor';
 import { annotateERefKeys } from '../index';
 import { CddlMismatchError } from './errors';
 import { MapEntries } from '../mapEntries';
-import type { CborArray } from '../ast/CborArray';
+import { CborArray } from '../ast/CborArray';
+import type { CborItem } from '../ast/CborItem';
 import type { CborMap } from '../ast/CborMap';
+import { CborUint } from '../ast/CborUint';
+import type { CborExtension } from '../extensions/types';
 import { CBOR_OMIT } from '../types';
 import type { FromJSOptions, ToCDNOptions } from '../types';
 
@@ -1106,12 +1109,26 @@ describe('post-validation e-ref annotation', () => {
 
 test('fromJS() with a sparse array', () => {
   const cddl = 'm = [* any]';
-  expect(CBOR.fromJS([, 1], { cddl }).toJS()).toEqual([, 1]);
+  expect(CBOR.fromJS([, 1], { cddl }).toJS()).toStrictEqual([undefined, 1]);
   // An integer, as `fromJS()` itself gives the key of `{ t: 1 }` its name
   const node = CBOR.fromJS([, MapEntries.from([[-1, 1]])], {
     cddl: 'm = [any, {? &(t: -1) => int}]',
   });
-  expect((node as CborArray).items[1]!.toCDN()).toBe("{e't':1}");
+  expect(node.toCDN()).toBe("[undefined,{e't':1}]");
+});
+
+test('fromJS() with an extension that leaves a hole in an array', () => {
+  const extension: CborExtension = {
+    fromJS: (value) =>
+      value === 'sparse'
+        ? new CborArray([, new CborUint(1n)] as CborItem[])
+        : undefined,
+  };
+  const node = CBOR.fromJS('sparse', {
+    cddl: 'm = [* any]',
+    extensions: [extension],
+  });
+  expect(node.toJS()).toStrictEqual([, 1]);
 });
 
 describe('nodes that annotation replaces keep what they had', () => {

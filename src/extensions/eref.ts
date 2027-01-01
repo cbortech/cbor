@@ -531,7 +531,7 @@ function walkItems(
   // Not with `forEach()`: that takes more of the stack for each level of nesting
   const { length } = items;
   for (let i = 0; i < length; i++) {
-    if (!(i in items)) continue; // `fromJS([, 1])` leaves the hole in there
+    if (!(i in items)) continue; // a hole, in what an extension has made
     const expanded = walkAnnotate(
       items[i]!,
       ctx,

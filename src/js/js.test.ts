@@ -199,6 +199,49 @@ describe('fromJS — Array', () => {
     const node = fromJS([[1, 2]]) as CborArray;
     expect(node.items[0]).toBeInstanceOf(CborArray);
   });
+  test('a hole becomes undefined', () => {
+    const node = fromJS([, 1]) as CborArray;
+    expect(node.items[0]).toBe(CborSimple.UNDEFINED);
+    expect(node.toCDN()).toBe('[undefined,1]');
+    expect(bytesToHex(node.toCBOR())).toBe('82f701');
+    expect(node.toJS()).toStrictEqual([undefined, 1]);
+    expect(fromJS({ a: [1, , [,]] }).toCDN()).toBe(
+      '{"a":[1,undefined,[undefined]]}'
+    );
+    expect(fromJS(new Array(2)).toCDN()).toBe('[undefined,undefined]');
+    expect(fromJS(Tag.set([, 1], 100n)).toCDN()).toBe('100([undefined,1])');
+  });
+  describe('a Proxy can have any length', () => {
+    const withLength = (length: unknown) =>
+      new Proxy([1, 2], {
+        get(target, key, receiver) {
+          if (key === 'length') return length;
+          if (key === '2') throw new Error('read past the end');
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      });
+    const replacers = [undefined, (_: unknown, v: unknown) => v, ['a']];
+
+    test.each([
+      [1.5, '[1]'],
+      ['1', '[1]'],
+      [NaN, '[]'],
+      [-1, '[]'],
+    ])('%o → %s', (length, cdn) => {
+      for (const replacer of replacers)
+        expect(CBOR.stringify(withLength(length), { replacer })).toBe(cdn);
+    });
+    test.each([
+      [1n, TypeError],
+      [2 ** 32, RangeError],
+      [Infinity, RangeError],
+    ])('%o is an error', (length, error) => {
+      for (const replacer of replacers)
+        expect(() => CBOR.stringify(withLength(length), { replacer })).toThrow(
+          error
+        );
+    });
+  });
 });
 
 describe('fromJS — plain object', () => {
