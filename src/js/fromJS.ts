@@ -29,6 +29,10 @@ import {
 } from '../ast/nesting';
 import cbordata, { parseTagAt } from '../extensions/cbordata';
 import { isTooDeepError } from '../cbor/decoder';
+import {
+  bundledExtensionHint,
+  externalExtensionHint,
+} from '../cdn/parsing/hints';
 import { Tag } from '../tag';
 import { Simple } from '../simple';
 import { MapEntries } from '../mapEntries';
@@ -43,6 +47,19 @@ import {
 } from '../cddl/eRefScope';
 import { intValueOf, textValue } from '../cddl/nodeValues';
 import type { CddlSchema } from '../cddl/schema';
+import {
+  builtinObjectOf,
+  mayBeMap,
+  withMethodCache,
+  isBoxedBigInt,
+  type BuiltinObject,
+  type MethodCache,
+} from '../utils/builtin-objects';
+import {
+  replacerSettings,
+  withoutReplacer,
+  type ReplacerSettings,
+} from '../utils/options';
 import { setOwn } from '../utils/set-own';
 
 /**
@@ -85,6 +102,8 @@ interface Conversion extends ResolvedExtensions {
   deepest: number;
   /** Whether an extension that isn't a default one may have made a part. */
   hasCustomItems: boolean;
+  /** Whether what `failForBuiltin()` is for is converted as an object. */
+  readonly allowsAnyObject: boolean;
 }
 
 /**
@@ -172,11 +191,9 @@ const TWO_TO_64 = 2 ** 64;
  *   ArrayBuffer / SharedArrayBuffer            → CborByteString
  *   ArrayBufferView (TypedArray, DataView, …)  → CborByteString (Uint8Array respects uint8ArrayAs)
  *   Array                        → CborArray (recursive)
- *   MapEntries                   → CborMap (keys also converted recursively)
+ *   MapEntries / Map             → CborMap (keys also converted recursively)
+ *   Set / Date                   → TypeError, as only an extension can convert it
  *   other object                 → CborMap (string keys → CborTextString)
- *
- * There is no special case for a native `Map`: like any other object, it is
- * converted by its own enumerable properties, of which it normally has none.
  */
 /**
  * `cddl.schema` is an already-resolved (compiled, and — for string `cddl` —
@@ -196,40 +213,67 @@ const TWO_TO_64 = 2 ** 64;
  * `FromJSOptions.implicitTags`). `makeTag` wraps `inner` in a tag exactly as
  * converting a JS value carrying that tag would (`parseTag()` hooks first, so
  * e.g. tag 1 becomes the `dt` extension's `DT'…'` node).
+ *
+ * `internals.methodCache` is the one that `_applyReplacer()` has used, if it was
+ * called before.
  */
 export function fromJS(
   value: unknown,
   options?: FromJSOptions,
-  cddl?: { readonly schema: CddlSchema; readonly rule: string | undefined },
-  complete?: (
-    item: CborItem,
-    makeTag: (tag: bigint, inner: CborItem) => CborItem
-  ) => CborItem
+  cddl?: SchemaScope,
+  complete?: CompleteItem,
+  internals: ConversionInternals = {}
+): CborItem {
+  return withMethodCache(internals.methodCache ?? {}, () =>
+    convert(value, options, cddl, complete, internals)
+  );
+}
+
+interface SchemaScope {
+  readonly schema: CddlSchema;
+  readonly rule: string | undefined;
+}
+
+/** `options` are those of the conversion, without the replacer. */
+type CompleteItem = (
+  item: CborItem,
+  makeTag: (tag: bigint, inner: CborItem) => CborItem,
+  options: FromJSOptions | undefined
+) => CborItem;
+
+interface ConversionInternals {
+  /**
+   * For a result that only has to name the value: e.g. a `Set` then is
+   * converted by its own properties instead of being an error.
+   */
+  allowsAnyObject?: boolean;
+  methodCache?: MethodCache;
+}
+
+function convert(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  cddl: SchemaScope | undefined,
+  complete: CompleteItem | undefined,
+  { allowsAnyObject = false }: ConversionInternals
 ): CborItem {
   let isOmitted = false;
-  if (options?.replacer) {
-    const { replacer, ...rest } = options;
-    const replaced = _applyReplacer(
-      value,
-      replacer,
-      rest.extensions,
-      rest.undefinedOmits,
-      rest.builtinExtensions,
-      rest.maxDepth
-    );
-    value = replaced;
-    isOmitted = replaced === CBOR_OMIT;
-    options =
-      Object.keys(rest).length > 0 ? (rest as FromJSOptions) : undefined;
+  const replacer = options?.replacer;
+  if (options && replacer) {
+    const settings = replacerSettings(options);
+    options = withoutReplacer(options, settings);
+    value = _applyReplacer(value, replacer, settings);
+    isOmitted = value === CBOR_OMIT;
   }
   const eRefScope: ActiveERefScope | undefined =
-    options?.eRefKeys !== false && cddl
+    cddl && options?.eRefKeys !== false
       ? resolveActiveScope(cddl.schema, cddl.rule)
       : undefined;
   const conversion = {
     ...resolveExtensions(options),
     deepest: 0,
     hasCustomItems: false,
+    allowsAnyObject,
   };
   let item = isOmitted
     ? CborSimple.UNDEFINED
@@ -241,11 +285,15 @@ export function fromJS(
     failTooDeep(options);
   const { results } = conversion;
   if (complete)
-    item = complete(item, (tag, inner) => {
-      const tagged = _tagged(tag, inner, options, conversion, 1);
-      results?.addRead(tagged);
-      return tagged;
-    });
+    item = complete(
+      item,
+      (tag, inner) => {
+        const tagged = _tagged(tag, inner, options, conversion, 1);
+        results?.addRead(tagged);
+        return tagged;
+      },
+      options
+    );
   return results?.finish(item) ?? item;
 }
 
@@ -423,12 +471,11 @@ function _convert(
 
   // ── Boxed primitives — unwrap and recurse ───────────────────────────────────
   // Same eRefScope: unwrapping a box doesn't change the schema position.
-  // Object(bigint) is detected via Object.prototype.toString.
   if (
     value instanceof Number ||
     value instanceof Boolean ||
     value instanceof String ||
-    Object.prototype.toString.call(value) === '[object BigInt]'
+    isBoxedBigInt(value)
   ) {
     const primitive = (value as { valueOf(): unknown }).valueOf();
     // An own valueOf() can return anything, also the box itself
@@ -459,14 +506,19 @@ function _convert(
     );
   }
 
-  if (value instanceof MapEntries) {
+  // An object that is none of them is a container as well
+  const builtin = builtinObjectOf(value, () => enterContainer(depth, options));
+  const readEntries =
+    value instanceof MapEntries ? () => [...value] : builtin?.readEntries;
+  if (readEntries) {
     // Keys are preserved exactly as given — MapEntries round-trips CBOR map
     // entries verbatim, unlike a plain object's own properties below, so a
     // key never gets an eRefScope (isn't looked up as a name at all) and
     // never converts to an e-ref key itself: a MapEntries key isn't
     // necessarily even a string `resolveNestedPosition()` could match against,
     // and preserving entries *exactly* is the whole point of using
-    // MapEntries over a plain object in the first place. The key still
+    // MapEntries over a plain object in the first place. The same goes for a
+    // native `Map`, whose keys can be anything as well. The key still
     // identifies a nested scope for its own *value*, though: a string key
     // by spelling, an integer key by value — whether a schema name spells
     // it (`&(data: 1) => …`) or it's a bare literal key (`1: …`), matched
@@ -477,7 +529,7 @@ function _convert(
     // becomes of a JS value.
     const inner = enterContainer(depth, options);
     return new CborMap(
-      [...value].map(([k, v]): [CborItem, CborItem] => {
+      readEntries().map(([k, v]): [CborItem, CborItem] => {
         const keyItem = _fromJS(k, options, true, exts, undefined, inner);
         const hasScope = eRefScope && v !== null && typeof v === 'object';
         const integer = hasScope ? intValueOf(keyItem) : undefined;
@@ -517,6 +569,8 @@ function _convert(
     );
   }
 
+  if (builtin && !exts.allowsAnyObject) failForBuiltin(builtin.name);
+
   if (typeof value === 'object') {
     const inner = enterContainer(depth, options);
     const entries: [CborItem, CborItem][] = [];
@@ -546,6 +600,25 @@ function _convert(
   }
 
   throw new TypeError(`fromJS: unsupported value type: ${typeof value}`);
+}
+
+/**
+ * There is more than one way to write a `Set` or `Date` in CBOR, so it takes
+ * an extension to choose one. As objects they would become `{}`, without what
+ * they contain, and so would a `Map` that can't be read.
+ */
+function failForBuiltin(name: BuiltinObject['name']): never {
+  if (name === 'Map')
+    throw new TypeError(
+      "fromJS: can't read the entries of a Map that is wrapped in a Proxy"
+    );
+  const hint =
+    name === 'Date'
+      ? bundledExtensionHint('dt_as_Date')
+      : externalExtensionHint('set', '@cbortech/set-map-extensions');
+  throw new TypeError(
+    `fromJS: a ${name} requires an extension that is not enabled; ${hint}`
+  );
 }
 
 /**
@@ -583,7 +656,11 @@ function eRefKeyItemFor(
 type _FnReplacer = (this: unknown, key: unknown, value: unknown) => unknown;
 type _Replacer = _FnReplacer | (string | number)[];
 
-/** True for values that _fromJS handles via a dedicated branch (not Object.entries). */
+/**
+ * True for values that _fromJS handles via a dedicated branch (not
+ * Object.entries), except those that contain other values and what
+ * `builtinObjectOf()` recognises.
+ */
 function _isNativelyHandled(v: object): boolean {
   return (
     ArrayBuffer.isView(v) ||
@@ -593,21 +670,35 @@ function _isNativelyHandled(v: object): boolean {
     v instanceof Number ||
     v instanceof Boolean ||
     v instanceof String ||
-    Object.prototype.toString.call(v) === '[object BigInt]' ||
+    isBoxedBigInt(v) ||
     v instanceof Tag.Null ||
     v instanceof Tag.Undefined ||
     v instanceof Simple
   );
 }
 
+/** As in `_fromJS()`, where a tag is a container as well. */
+function enterMap(
+  isTagged: boolean,
+  depth: number,
+  limit: { maxDepth?: number }
+): number {
+  return enterContainer(isTagged ? enterContainer(depth, limit) : depth, limit);
+}
+
+function withTagOf(source: object, result: object): object {
+  if (Tag.symbol in source)
+    (result as Record<symbol, unknown>)[Tag.symbol] = source[Tag.symbol];
+  return result;
+}
+
+/** To be called with `withMethodCache()`, for which see `fromJS()`. */
 export function _applyReplacer(
   value: unknown,
   replacer: _Replacer,
-  extensions?: readonly CborExtension[],
-  undefinedOmits?: boolean,
-  builtinExtensions?: CborExtension[] | false,
-  maxDepth?: number
+  settings: ReplacerSettings = {}
 ): unknown {
+  const { extensions, undefinedOmits, builtinExtensions, maxDepth } = settings;
   const limit = { maxDepth };
   maxDepthOf(limit);
   // Only isJSType hooks are consulted below; filter once, not per node.
@@ -629,23 +720,36 @@ export function _applyReplacer(
       callsToJSON = true
     ): unknown {
       if (v === null || typeof v !== 'object') return v;
-      if (v instanceof MapEntries)
+      if (v instanceof MapEntries) {
+        const inner = enterContainer(depth, limit);
         return MapEntries.from(
           v,
-          ([k, val]) =>
-            [k, filterKeys(val, enterContainer(depth, limit))] as [
-              unknown,
-              unknown,
-            ]
+          ([k, val]) => [k, filterKeys(val, inner)] as [unknown, unknown]
         );
+      }
       if (Array.isArray(v))
         return v.map((item) => filterKeys(item, enterContainer(depth, limit)));
-      // Tagged objects pass through so fromJS can encode the tag natively.
-      if (Tag.symbol in (v as object)) return v;
+      // Tagged objects, except for a Map, pass through so fromJS can encode the
+      // tag natively.
+      const isTagged = Tag.symbol in (v as object);
+      if (isTagged && !mayBeMap(v)) return v;
       // Built-in types pass through so fromJS can handle them natively.
       if (_isNativelyHandled(v as object)) return v;
       // Extension-owned values pass through so fromJS can handle them natively.
       if (jsTypeExts.some((ext) => ext.isJSType!(v))) return v;
+      const enter = () => enterMap(isTagged, depth, limit);
+      const builtin = builtinObjectOf(v, enter);
+      if (builtin?.readEntries) {
+        const inner = enter();
+        return withTagOf(
+          v,
+          new Map(
+            builtin.readEntries().map(([k, val]) => [k, filterKeys(val, inner)])
+          )
+        );
+      }
+      // An error in fromJS, or as above
+      if (builtin || isTagged) return v;
       // Plain objects only: honor toJSON() first (matches JSON.stringify semantics).
       const proto = Object.getPrototypeOf(v as object) as unknown;
       if (proto === Object.prototype || proto === null) {
@@ -694,8 +798,10 @@ export function _applyReplacer(
     }
     val = fn.call(holder, key, val);
     if (val !== null && typeof val === 'object') {
-      // Tagged objects pass through so fromJS can encode the tag natively.
-      if (Tag.symbol in (val as object)) return val;
+      // Tagged objects, except for a Map, pass through so fromJS can encode the
+      // tag natively.
+      const isTagged = Tag.symbol in (val as object);
+      if (isTagged && !mayBeMap(val)) return val;
       if (val instanceof MapEntries) {
         const inner = enterContainer(depth, limit);
         const result = new MapEntries();
@@ -717,6 +823,19 @@ export function _applyReplacer(
       if (_isNativelyHandled(val as object)) return val;
       // Extension-owned values pass through so fromJS can handle them natively.
       if (jsTypeExts.some((ext) => ext.isJSType!(val))) return val;
+      const enter = () => enterMap(isTagged, depth, limit);
+      const builtin = builtinObjectOf(val, enter);
+      if (builtin?.readEntries) {
+        const inner = enter();
+        const result = new Map<unknown, unknown>();
+        for (const [k, v] of builtin.readEntries()) {
+          const newV = applyFn(v, k, val, inner);
+          if (!_omits(newV)) result.set(k, newV);
+        }
+        return withTagOf(val as object, result);
+      }
+      // An error in fromJS, or as above
+      if (builtin || isTagged) return val;
       const inner = enterContainer(depth, limit);
       const result: Record<string, unknown> = {};
       for (const k of Object.keys(val as object)) {

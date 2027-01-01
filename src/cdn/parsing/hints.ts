@@ -1,11 +1,12 @@
 /**
- * What to do about an app-string prefix without an extension for it.
+ * What to do about an app-string prefix, or a JavaScript value, without an
+ * extension for it.
  */
 
-const bundledExtensionHint = (name: string): string =>
+export const bundledExtensionHint = (name: string): string =>
   `import { ${name} } from '@cbortech/cbor' and pass it via the 'extensions' option (extensions: [${name}])`;
 
-const externalExtensionHint = (name: string, pkg: string): string =>
+export const externalExtensionHint = (name: string, pkg: string): string =>
   `install ${pkg}, import { ${name} } from '${pkg}', and pass it via the 'extensions' option (extensions: [${name}])`;
 
 const builtinDisabledHint = (name: string): string =>

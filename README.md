@@ -1207,6 +1207,31 @@ console.log(CBOR.stringify(entries));
 // {1:"one",1:"uno"}
 ```
 
+A JavaScript `Map` is converted to a CBOR map as well, with keys of any type.
+With the [`map` extension](#set--map), it becomes a tagged `MAP<<{...}>>`
+instead.
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+console.log(
+  CBOR.stringify(
+    new Map([
+      [1, 'one'],
+      [2, 'two'],
+    ])
+  )
+);
+// {1:"one",2:"two"}
+```
+
+A `Set` or a `Date` needs an extension, and is an error without one: use the
+[`set` extension](#set--map) or [`CBOR.dt_as_Date`](#dates).
+
+Unwrap a `Map`, `Set`, or `Date` before converting it. A `Proxy` can prevent the
+library from recognizing or reading the wrapped value, even if its methods work.
+Conversion may fail or preserve only the object's own properties.
+
 ## Hex Dumps
 
 `CBOR.toHex()` and `CBOR.fromHex()` are the shortcut entry points (see [Quick Examples](#cbor-bytes-to-hex-dump)).

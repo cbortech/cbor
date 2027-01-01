@@ -1,3 +1,5 @@
+import { isBoxedBigInt } from './utils/builtin-objects';
+
 export const CBOR_TAG: unique symbol = Symbol.for('cbor.tag');
 
 // ─── Internal wrappers ────────────────────────────────────────────────────────
@@ -66,8 +68,7 @@ function removeCborTag(value: unknown): unknown {
   if (value instanceof Number) return value.valueOf();
   if (value instanceof String) return value.valueOf();
   if (value instanceof Boolean) return value.valueOf();
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return (value as { valueOf(): bigint }).valueOf();
+  if (isBoxedBigInt(value)) return value.valueOf();
   if (value instanceof Null) return null;
   if (value instanceof Undefined) return undefined;
   if (typeof value === 'object' && value !== null) {
@@ -81,8 +82,7 @@ function getCborTaggedValue(value: unknown): unknown {
   if (value instanceof Number) return value.valueOf();
   if (value instanceof String) return value.valueOf();
   if (value instanceof Boolean) return value.valueOf();
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return (value as { valueOf(): bigint }).valueOf();
+  if (isBoxedBigInt(value)) return value.valueOf();
   if (value instanceof Null) return null;
   if (value instanceof Undefined) return undefined;
   return value;

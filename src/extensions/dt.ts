@@ -30,6 +30,7 @@ import {
   floatSuffix,
 } from '../cdn/serializing/indicators';
 import { stringFromAppSequence } from './app-sequence';
+import { isDate, timeReaderOf } from '../utils/builtin-objects';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -483,13 +484,14 @@ function createDtExtension(options?: { jsDate?: boolean }): CborExtension {
       value: unknown,
       _options: FromJSOptions
     ): CborItem | undefined => {
-      if (!(value instanceof Date)) return undefined;
-      const ms = value.getTime();
+      const readTime = timeReaderOf(value);
+      if (!readTime) return undefined;
+      const ms = readTime();
       if (Number.isNaN(ms))
         throw new RangeError('dt: cannot convert an invalid Date');
       return new TaggedNode(epochNodeFromMs(ms));
     };
-    ext.isJSType = (value: unknown): value is Date => value instanceof Date;
+    ext.isJSType = isDate;
   }
 
   return ext;

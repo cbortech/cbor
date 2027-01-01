@@ -35,13 +35,20 @@ import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 import { annotateERefKeys, createERefExtension } from './extensions/eref';
 import { dt_as_Date as _dt_as_Date } from './extensions/dt';
 import { fromJS as _fromJS, _applyReplacer, failTooDeep } from './js/fromJS';
+import { withMethodCache, type MethodCache } from './utils/builtin-objects';
 import { isTooDeep, maxDepthOf } from './ast/nesting';
 import { MapEntries as _MapEntries } from './mapEntries';
 import { Simple as _Simple } from './simple';
 import { CBOR_TAG, Tag as _Tag } from './tag';
 import { concatBytes } from './utils/bytes';
 import { commentEnd, commentMarkerAt } from './utils/comments';
-import { OPTION_NAMES, ownOptions, withDefaults } from './utils/options';
+import {
+  OPTION_NAMES,
+  ownOptions,
+  replacerSettings,
+  withDefaults,
+  withoutReplacer,
+} from './utils/options';
 
 /**
  * Cache for schemas compiled from CDDL source text passed as the `cddl`
@@ -130,22 +137,28 @@ function assertCddl(
 function convertJS(
   value: unknown,
   options: FromJSOptions | undefined,
-  cddl: ResolvedCddl | undefined
+  cddl: ResolvedCddl | undefined,
+  methodCache?: MethodCache
 ): CborItem {
-  if (!cddl) return _fromJS(value, options);
+  const internals = { methodCache };
+  if (!cddl) return _fromJS(value, options, undefined, undefined, internals);
   const { schema, validateOptions } = cddl;
   const implicitTags = options?.implicitTags;
   // A converted JS value may leave out tags the schema implies (see
   // `cddl/implicitTags.ts`); add them before validating.
   const scope = { schema, rule: validateOptions.rule };
-  const item = _fromJS(value, options, scope, (item, makeTag) => {
+  // Those which the replacer got, if there is one
+  let used = options;
+  const complete: Parameters<typeof _fromJS>[3] = (item, makeTag, own) => {
+    used = own;
     if (implicitTags === false) return item;
-    const itemOptions = withItemDepth(cddl, options);
+    const itemOptions = withItemDepth(cddl, own);
     item = inferImplicitTags(schema, item, itemOptions, makeTag);
-    if (isTooDeep(item, maxDepthOf(options))) failTooDeep(options);
+    if (isTooDeep(item, maxDepthOf(own))) failTooDeep(own);
     return item;
-  });
-  return assertCddl(item, cddl, options);
+  };
+  const item = _fromJS(value, options, scope, complete, internals);
+  return assertCddl(item, cddl, used);
 }
 
 /** What the validator needs besides `cddlValidationOptions`. */
@@ -999,10 +1012,13 @@ export class CBOR {
       const indent = resolveSpace(arg3);
       if (replacer) {
         // Mirror JSON.stringify: if the replacer drops the root, return undefined.
-        const replaced = _applyReplacer(value, replacer);
+        const methodCache: MethodCache = {};
+        const replaced = withMethodCache(methodCache, () =>
+          _applyReplacer(value, replacer)
+        );
         if (replaced === undefined || replaced === CBOR_OMIT)
           return undefined as unknown as string;
-        return _fromJS(replaced).toCDN(
+        return convertJS(replaced, undefined, undefined, methodCache).toCDN(
           indent !== undefined ? { indent } : undefined
         );
       }
@@ -1017,19 +1033,17 @@ export class CBOR {
       OPTION_NAMES.toCDN
     );
     const cddl = resolveCddl(opts);
-    if (opts?.replacer) {
-      const replaced = _applyReplacer(
-        value,
-        opts.replacer,
-        opts.extensions,
-        opts.undefinedOmits,
-        opts.builtinExtensions,
-        opts.maxDepth
+    const replacer = opts?.replacer;
+    if (opts && replacer) {
+      const settings = replacerSettings(opts);
+      const methodCache: MethodCache = {};
+      const replaced = withMethodCache(methodCache, () =>
+        _applyReplacer(value, replacer, settings)
       );
       if (replaced === undefined || replaced === CBOR_OMIT)
         return undefined as unknown as string;
-      const { replacer: _r, ...restFromJS } = opts;
-      return convertJS(replaced, restFromJS, cddl).toCDN(opts);
+      const rest = withoutReplacer(opts, settings);
+      return convertJS(replaced, rest, cddl, methodCache).toCDN(opts);
     }
     return convertJS(value, opts, cddl).toCDN(opts);
   }
