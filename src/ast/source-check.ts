@@ -9,6 +9,7 @@
 import { Comparison, type ByteSpan } from '../cbor/comparison';
 import { CborWriter, finishToCompare } from '../cbor/encode';
 import type { CborItem } from './CborItem';
+import { nodeBehind } from './without-float';
 
 /** The encoding of a node, as part of that of a whole item. */
 interface Encoding extends ByteSpan {
@@ -186,6 +187,57 @@ function firstFrom(offsets: readonly number[], min: number): number {
     else high = middle;
   }
   return low;
+}
+
+/** Something to remember about nodes, hidden like their encoding. */
+export class HiddenValue<T> {
+  private readonly key = Symbol('hiddenValue');
+
+  /** For nodes of extensions that take no new properties. */
+  private readonly withoutProperty = new WeakMap<CborItem, T>();
+
+  set(node: CborItem, value: T): void {
+    node = nodeBehind(node);
+    const isDefined = Reflect.defineProperty(node, this.key, {
+      value,
+      writable: true, // an extension can return the same node again
+    });
+    if (!isDefined) this.withoutProperty.set(node, value);
+  }
+
+  get(node: CborItem): T | undefined {
+    node = nodeBehind(node);
+    return (
+      this.withoutProperty.get(node) ??
+      (ownValue(node, this.key) as T | undefined)
+    );
+  }
+}
+
+const staleSource = new HiddenValue<string>();
+
+/**
+ * Remember that `source`, if there is one, isn't what was read for `node`:
+ * because of an encoding indicator that comes after it, as in `same<<1(2)>>_1`
+ * for the `1(2)`, or of one in it that was ignored. It is the `ednSource` of a
+ * `CborAppSeqResult`, or would be the `appSeqSource` of another node. That is
+ * public, so it must not be set then: an extension may just write it.
+ */
+export function markStaleSource(
+  node: CborItem,
+  source: string | undefined
+): void {
+  if (source !== undefined) staleSource.set(node, source);
+}
+
+/** The source that was marked last for `node`. */
+export function staleSourceOf(node: CborItem): string | undefined {
+  return staleSource.get(node);
+}
+
+/** Whether `source` was marked as one that isn't to be written for `node`. */
+export function isStaleSource(node: CborItem, source: string): boolean {
+  return staleSourceOf(node) === source;
 }
 
 /** What a head means whatever its width, and how many bytes it takes. */

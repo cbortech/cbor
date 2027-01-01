@@ -411,8 +411,9 @@ export interface ParseWarning {
 
   /**
    * `true` when this entry is an informational hint (e.g. an app-string
-   * prefix matches a known optional extension that isn't registered) rather
-   * than a validity violation. Parsing is unaffected either way, but tooling
+   * prefix matches a known optional extension that isn't registered, or the
+   * encoding indicator of an unresolved literal is ignored) rather than a
+   * validity violation. Parsing is unaffected either way, but tooling
    * that treats `onWarning` calls as failures (see `CBOR.validate()`) should
    * not count these against validity.
    */
@@ -697,7 +698,12 @@ export interface FromCDNOptions {
    *
    * - `'cpa999'`: wrap the literal in a `CPA999` tag
    *   (`CborUnresolvedAppExt`) instead of failing. The resulting node
-   *   round-trips through `toCDN()` back to the original notation.
+   *   round-trips through `toCDN()` back to the original notation. It has no
+   *   place for an encoding indicator after the literal (`unk'a'_1`), which is
+   *   ignored with a hint (see `ParseWarning.hint`).
+   *   If there is an extension for the literal, which failed with `strict:
+   *   false` or returned such a node itself, it might read it as something
+   *   else without the indicator: `toCDN()` writes `999(["dt","x"])` then.
    * - `'error'`: throw `SyntaxError` for unknown prefixes.
    * @default 'cpa999'
    */
@@ -1804,7 +1810,7 @@ export interface ValidateResult {
   /**
    * Informational hints (`ParseWarning.hint`) encountered while parsing,
    * e.g. an app-string prefix that matches a known optional extension which
-   * isn't registered. Hints never affect `valid`; they are collected here so
+   * isn't registered, or an ignored encoding indicator (`unk'a'_1`). Hints never affect `valid`; they are collected here so
    * tooling can still surface them.
    */
   hints: ParseWarning[];

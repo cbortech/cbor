@@ -553,9 +553,9 @@ item.toCDN({ preserveAll: true, indent: 2 });
 `validate` は入力の well-formedness と validity を、例外を投げずにチェックします。
 重複したマップキーなど回復可能な違反は例外にせず `warnings` に集約され、真に不正な
 データのみ `error` として報告されます(CDN の構文エラーの場合は位置情報を保持した
-`CdnSyntaxError`)。未登録のオプション拡張に一致する app-string prefix などの
-情報ヒントは `valid` に影響せず、`hints` に分けて集約されます。`type` で入力形式を
-指定します: `'cbor'`(デフォルト)、`'cdn'`、`'hex'`。
+`CdnSyntaxError`)。未登録のオプション拡張に一致する app-string prefix や、拡張が
+未知のため無視されたエンコーディング指示子(`unk'a'_1`)などの情報ヒントは
+`valid` に影響せず、`hints` に分けて集約されます。`type` で入力形式を指定します: `'cbor'`(デフォルト)、`'cdn'`、`'hex'`。
 
 ```ts
 import { CBOR } from '@cbortech/cbor';

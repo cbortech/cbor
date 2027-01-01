@@ -2,7 +2,14 @@ import { describe, test, expect, vi } from 'vitest';
 import { CBOR } from '../cbor';
 import { parseCDN } from './parser';
 import { CdnSyntaxError } from './errors';
-import type { CborExtension, FromCDNOptions, ParseWarning } from '../types';
+import type { EncodingWidth } from '../cbor/encode';
+import type {
+  CborExtension,
+  FromCDNOptions,
+  ParseWarning,
+  ToCDNOptions,
+} from '../types';
+import { decideTaggedAppSeqRendering } from './serializing/appSeqSource';
 import { toCDN } from './serializer';
 import { decodeCBOR } from '../cbor/decoder';
 import type { CborWriter } from '../cbor/encode';
@@ -32,6 +39,8 @@ import {
 import { ip } from '../extensions/ip';
 import { cri } from '../extensions/cri';
 import { same } from '../extensions/same';
+import { createERefExtension } from '../extensions/eref';
+import { CDDL } from '../cddl';
 import { BUILTIN_EXTENSIONS } from '../extensions/default-set';
 
 /** Convert Uint8Array to lowercase hex string. */
@@ -1499,6 +1508,44 @@ describe('parseCDN — simple values', () => {
   test.each([23, 32])('simple(%i) is not reserved', (n) => {
     const bytes = parseCDN(`simple(${n})`).toCBOR();
     expect((decodeCBOR(bytes) as CborSimple).value).toBe(n);
+  });
+
+  test.each<[text: string, offset: number, end: number, repaired: string]>([
+    ['simple(5_1)', 7, 10, 'simple(5)'],
+    ['simple(5_i)', 7, 10, 'simple(5)'],
+    ['simple(42_0)', 7, 11, 'simple(42)'],
+    ['simple(5_7)', 7, 10, 'simple(5)'],
+    // Here the indicator is a token of its own
+    ['simple(0x5_1)', 10, 12, 'simple(0x5)'],
+    ['simple(5 _1)', 9, 11, 'simple(5)'],
+  ])('no indicator in %s', (text, offset, endOffset, repaired) => {
+    const violation = {
+      message: expect.stringContaining('is not allowed inside simple()'),
+      offset,
+      endOffset,
+    };
+    expect(() => parseCDN(text)).toThrow(expect.objectContaining(violation));
+    const warnings: ParseWarning[] = [];
+    const node = parseCDN(text, {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings).toMatchObject([violation]);
+    // What is written has to be valid, also with the spelling kept
+    expect(node.toCDN({ preserveNumberFormat: true })).toBe(repaired);
+  });
+
+  test.each([
+    ['same<<simple(5_1)>>', 'simple(5)'],
+    ['same<<simple(0x5_1)>>', 'simple(0x5)'],
+    ['52([simple(5_1)])', '52([simple(5)])'],
+  ])('the ignored indicator is not in the source kept of %s', (text, cdn) => {
+    const node = parseCDN(text, {
+      strict: false,
+      silent: true,
+      extensions: [same],
+    });
+    expect(node.toCDN({ preserveAll: true })).toBe(cdn);
   });
 });
 
@@ -4080,6 +4127,1178 @@ describe('parseCDN — pluggable app-string extensions', () => {
 
   test('unknown extension produces CPA999 stand-in by default', () => {
     expect(parseCDN("unknown'hello'")).toBeInstanceOf(CborUnresolvedAppExt);
+  });
+
+  // The CPA999 tag has no place for it. It is valid, so that's only a hint.
+  describe('encoding indicator of an unresolved literal', () => {
+    const later: CborExtension = {
+      appStringPrefixes: ['later'],
+      preserveAppSeqSource: 'optional',
+      parseAppString: (prefix, content) =>
+        new CborUnresolvedAppExt(prefix, [new CborTextString(content)]),
+    };
+
+    test.each<[text: string, offset: number, repaired: string]>([
+      ["unk'a'_1", 6, "unk'a'"],
+      ['unk`a`_i', 6, "unk'a'"],
+      ['unk<<1>>_1', 8, 'unk<<1>>'],
+      ['unk<<"a">>_0', 10, "unk'a'"],
+      ["[1, unk'a'_3]", 10, "[1,unk'a']"],
+      // As the extension was told the width, `later'a'` may be something else
+      ["later'a'_2", 8, '999(["later","a"])'],
+      ["same<<unk'a'>>_1", 14, "same<<unk'a'>>"],
+      ["same<<same<<unk'a'>>>>_1", 22, "same<<same<<unk'a'>>>>"],
+      // Nor is it in the source that is kept of what it is in
+      ["same<<unk'a'_1>>", 12, "unk'a'"],
+      ["same<<same<<unk'a'_1>>>>", 18, "unk'a'"],
+      ["52([unk'a'_1])", 10, "52([unk'a'])"],
+    ])('%s', (text, offset, repaired) => {
+      const hint = {
+        message: expect.stringContaining('is ignored'),
+        offset,
+        endOffset: offset + 2,
+        hint: true,
+      };
+      for (const strict of [true, false]) {
+        const warnings: ParseWarning[] = [];
+        const node = parseCDN(text, {
+          strict,
+          extensions: [same, later],
+          preserveComments: true,
+          onWarning: (w) => warnings.push(w),
+        });
+        expect(warnings).toMatchObject([hint]);
+        expect(
+          node.toCDN({ preserveAppPrefix: true, preserveComments: true })
+        ).toBe(repaired);
+      }
+    });
+
+    test('does not change what an extension returns', () => {
+      const first: CborExtension = {
+        appStringPrefixes: ['x'],
+        preserveAppSeqSource: true,
+        parseAppSequence: (_prefix, items) => items[0]!,
+      };
+      const options = { extensions: [first], silent: true };
+      const without = parseCDN(`unk<<x<<"a",unk'b'>>>>`, options);
+      const node = parseCDN(`unk<<x<<"a",unk'b'_1>>>>`, options);
+      expect(toHex(node.toCBOR())).toBe(toHex(without.toCBOR()));
+      expect(node.toCDN({ appPrefix: false })).toBe('999(["unk",["a"]])');
+      expect(node.toCDN()).not.toContain('_1');
+    });
+
+    test('is not in the source of a wrapper that an extension returns', () => {
+      const first: CborExtension = {
+        appStringPrefixes: ['x'],
+        preserveAppSeqSource: 'optional',
+        parseAppSequence: (_prefix, items) => items[0]!,
+      };
+      const node = parseCDN("x<<same<<unk'a'_1>>>>", {
+        extensions: [first, same],
+        silent: true,
+      });
+      expect(node.toCDN()).toBe("unk'a'");
+      expect(node.toCDN({ preserveAll: true })).toBe("unk'a'");
+    });
+
+    test('one after nested app-sequences is still applied to other items', () => {
+      const node = parseCDN('same<<same<<1>>>>_1', { extensions: [same] });
+      expect(toHex(node.toCBOR())).toBe('190001');
+      expect(node.toCDN({ appPrefix: false })).toBe('1_1');
+    });
+
+    describe.each(['seal', 'preventExtensions'] as const)(
+      'a node that takes no new properties: Object.%s()',
+      (method) => {
+        const closed: CborExtension = {
+          appStringPrefixes: ['x'],
+          parseAppSequence: (_prefix, items) => Object[method](items[0]!),
+        };
+        test.each([
+          // Without and with a source of its own
+          ['x<<100(1)>>_2', 'da0000006401', '100_2(1)'],
+          ['x<<1(2)>>_2', 'da0000000102', "DT'1970-01-01T00:00:02Z'_2"],
+          ['x<<same<<1>>>>_1', '190001', '1_1'],
+        ])('%s', (text, hex, cdn) => {
+          for (const strict of [true, false]) {
+            const extensions = [closed, same];
+            const node = parseCDN(text, { strict, extensions });
+            expect(toHex(node.toCBOR())).toBe(hex);
+            expect(node.toCDN()).toBe(cdn);
+          }
+        });
+
+        test.each([true, 'optional'] as const)(
+          'an ignored indicator in it, with preserveAppSeqSource: %s',
+          (preserveAppSeqSource) => {
+            const extensions = [{ ...closed, preserveAppSeqSource }];
+            const options = { extensions, silent: true };
+            for (const text of ["x<<unk'a'_1>>", "x<<52([unk'a'_1])>>"]) {
+              const node = parseCDN(text, options);
+              const cdn = node.toCDN({ preserveAll: true });
+              expect(cdn).toBe(text.slice(3, -2).replace('_1', ''));
+            }
+          }
+        );
+      }
+    );
+
+    test('the marks for stale sources are not enumerable', () => {
+      const keys = (text: string) =>
+        Object.keys(parseCDN(text, { extensions: [same], silent: true }));
+      expect(keys("same<<unk'a'_1>>")).toEqual(keys("same<<unk'a'>>"));
+    });
+
+    // Also for what isn't a hint, and if the extension reports it
+    test.each([
+      "same<<unk'a'>>_1",
+      "later'a'_1",
+      "unk'a'_1",
+      'same<<300>>_0',
+      "dt'2024-01-01T00:00:00Z'_0",
+      "bad'a'",
+      'bad<<1>>',
+      "b64'AB'",
+    ])('what onWarning() throws gets to the caller: %s', (text) => {
+      const bad: CborExtension = {
+        appStringPrefixes: ['bad'],
+        parseAppString: (_prefix, _content, onError) => {
+          onError?.('wrong');
+          return new CborUint(1n);
+        },
+        parseAppSequence: (_prefix, items, onError) => {
+          onError?.('wrong');
+          return items[0]!;
+        },
+      };
+      // A plain `SyntaxError` of an extension would be replaced
+      for (const error of [new Error('stop'), new SyntaxError('stop')])
+        for (const strict of [true, false]) {
+          const onWarning = vi.fn(() => {
+            if (onWarning.mock.calls.length === 1) throw error;
+          });
+          let thrown: unknown;
+          try {
+            parseCDN(text, {
+              strict,
+              extensions: [same, later, bad],
+              onWarning,
+            });
+          } catch (e) {
+            thrown = e;
+          }
+          expect(thrown).toBe(error);
+          expect(onWarning).toHaveBeenCalledTimes(1);
+        }
+    });
+
+    describe('an extension that writes `appSeqSource` by itself', () => {
+      class OwnTag extends CborTag {
+        override _toCDN(options: ToCDNOptions | undefined, depth: number) {
+          return options?.preserveAppPrefix && this.appSeqSource
+            ? this.appSeqSource
+            : super._toCDN(options, depth);
+        }
+      }
+      // As in extensions for versions without the last argument, `node`
+      class DecidingTag extends CborTag {
+        override _toCDN(options: ToCDNOptions | undefined, depth: number) {
+          const decision = decideTaggedAppSeqRendering(
+            options,
+            this.appSeqSource,
+            this.ednSource,
+            this.appSeqSourceFeatures,
+            this.appSeqEncodingEditsComplete
+          );
+          return decision === 'verbatim' || decision === 'adjusted'
+            ? this.appSeqSource!
+            : super._toCDN(options, depth);
+        }
+      }
+
+      describe.each([OwnTag, DecidingTag])('%o', (Tag) => {
+        const own: CborExtension = {
+          tagNumbers: [100n],
+          appStringPrefixes: ['own'],
+          preserveAppSeqSource: 'optional',
+          parseTag: (tag, content) => new Tag(tag, content),
+          parseAppString: (_prefix, _content, _onError, options) =>
+            new Tag(100n, new CborUint(1n, options)),
+          parseAppSequence: (_prefix, items) => new Tag(100n, items[0]!),
+        };
+        test.each([
+          ["100(unk'a'_1)", "100(unk'a')"],
+          ['100(simple(5_1))', '100(simple(5))'],
+          ["own<<unk'a'_1>>", "100(unk'a')"],
+          // On one line, so that only the inner notation can be written
+          ['same<<\nsame<<100(1)>>\n>>_2', '100_2(1)'],
+          // Not `own'x'_2`, as the extension is told that width
+          ["same<<\nown'x'>>_2", '100_2(1)'],
+          ['same<<\nown<<1>>>>_2', '100_2(1)'],
+          // What can be used still is
+          ['100( 1 )', '100( 1 )'],
+          ['own<< 1 >>_2', 'own<< 1 >>_2'],
+        ])('%j', (text, cdn) => {
+          const extensions = [same, own];
+          const options = { extensions, strict: false, silent: true };
+          const node = parseCDN(text, options);
+          expect(node.toCDN({ preserveAppPrefix: true })).toBe(cdn);
+          const onWarning = vi.fn();
+          const again = parseCDN(cdn, { extensions, onWarning });
+          expect(toHex(again.toCBOR())).toBe(toHex(node.toCBOR()));
+          expect(onWarning).not.toHaveBeenCalled();
+        });
+
+        test('that another extension has made read-only', () => {
+          const lock: CborExtension = {
+            appStringPrefixes: ['lock'],
+            parseAppSequence: (_prefix, [item]) =>
+              Object.defineProperty(item!, 'appSeqSource', { writable: false }),
+          };
+          const node = parseCDN('lock<<100(1)>>_2', {
+            extensions: [own, lock],
+          });
+          expect(node.toCDN({ preserveAppPrefix: true })).toBe('100_2(1)');
+        });
+      });
+    });
+
+    describe.each([undefined, true, 'optional'] as const)(
+      'an extension that changes its arguments, preserveAppSeqSource: %s',
+      (preserveAppSeqSource) => {
+        const add = (item: CborItem, added: CborItem) => {
+          while (item instanceof CborAppSeqResult) item = item.inner;
+          ((item as CborTag).content as CborArray).items.push(added);
+        };
+        const extensions: CborExtension[] = [
+          same,
+          {
+            appStringPrefixes: ['add', 'addin'],
+            preserveAppSeqSource,
+            parseAppSequence: (prefix, [first, second]) => {
+              add(first!, second!);
+              return prefix === 'add' ? first! : new CborArray([first!]);
+            },
+          },
+          {
+            tagNumbers: [100n],
+            preserveAppSeqSource,
+            parseTag: (tag, content) => {
+              add((content as CborArray).items[0]!, new CborUint(2n));
+              return new CborTag(tag, content);
+            },
+          },
+        ];
+        test.each([
+          ["add<<52([1]),unk'a'_1>>", "52([1,unk'a'])"],
+          ["add<<99([1]),unk'a'_1>>", "99([1,unk'a'])"],
+          ["add<<same<<52([1])>>,unk'a'_1>>", "52([1,unk'a'])"],
+          ["addin<<52([1]),unk'a'_1>>", "[52([1,unk'a'])]"],
+          ["same<<[addin<<\n52([1]),2>>,unk'a'_1]>>", "[[52([1,2])],unk'a']"],
+          ['same<<same<<\naddin<<52([1]),2>>>>>>_1', '[_1 52([1,2])]'],
+          ['same<<\nadd<<52([1]),2>>>>_2', '52_2([1,2])'],
+          ["100([52([1]),unk'a'_1])", "100([52([1,2]),unk'a'])"],
+        ])('%j', (text, cdn) => {
+          const node = parseCDN(text, { extensions, silent: true });
+          const written = node.toCDN({ preserveAppPrefix: true });
+          expect(written).toBe(cdn);
+          // Without the extensions, as the change is in there now
+          expect(toHex(parseCDN(written).toCBOR())).toBe(toHex(node.toCBOR()));
+        });
+      }
+    );
+
+    test.each([
+      ['lock<<1(2)>>_2', 'da0000000102', '1_2(2)'],
+      ['lock<<52([1])>>_2', 'da000000348101', '52_2([1])'],
+      ["lock<<ip'1.2.3.4'>>_2", '5a0000000401020304', "ip'1.2.3.4'_2"],
+      ["lock<<1(2),unk'a'_1>>", 'c102', '1(2)'],
+    ])('a read-only `appSeqSource`: %s', (text, hex, cdn) => {
+      for (const configurable of [true, false])
+        for (const strict of [true, false]) {
+          const lock: CborExtension = {
+            appStringPrefixes: ['lock'],
+            parseAppSequence: (_prefix, [item]) =>
+              Object.defineProperty(item!, 'appSeqSource', {
+                writable: false,
+                configurable,
+              }),
+          };
+          const options = { extensions: [lock], strict, silent: true };
+          const node = parseCDN(text, options);
+          expect(toHex(node.toCBOR())).toBe(hex);
+          expect(node.toCDN({ preserveAppPrefix: true })).toBe(cdn);
+        }
+    });
+
+    test.each([true, 'optional'] as const)(
+      'changed arguments in a new tag, preserveAppSeqSource: %s',
+      (preserveAppSeqSource) => {
+        class OwnTag extends CborTag {
+          override _toCDN(options: ToCDNOptions | undefined, depth: number) {
+            return options?.preserveAppPrefix && this.appSeqSource
+              ? this.appSeqSource
+              : super._toCDN(options, depth);
+          }
+        }
+        const own: CborExtension = {
+          appStringPrefixes: ['own'],
+          preserveAppSeqSource,
+          parseAppSequence: (_prefix, [first, second]) => {
+            ((first as CborTag).content as CborArray).items.push(second!);
+            return new OwnTag(100n, first!);
+          },
+        };
+        const extensions = [same, own];
+        const node = parseCDN('same<<\nown<<52([1]),2>>>>_0', { extensions });
+        expect(toHex(node.toCBOR())).toBe('d864d834820102');
+        expect(node.toCDN({ preserveAppPrefix: true })).toBe(
+          '100_0(52([1,2]))'
+        );
+      }
+    );
+
+    describe.each([undefined, true, 'optional'] as const)(
+      'a byte string of an extension, preserveAppSeqSource: %s',
+      (preserveAppSeqSource) => {
+        const bytesFor = (
+          width: EncodingWidth | undefined,
+          ednSource?: string
+        ) =>
+          new CborByteString(Uint8Array.of(Number(width ?? 9)), { ednSource });
+        const extensions: CborExtension[] = [
+          same,
+          {
+            // Told the width, which is part of the value here
+            appStringPrefixes: ['own', 'src'],
+            preserveAppSeqSource,
+            parseAppString: (prefix, _content, _onError, options) =>
+              bytesFor(
+                options?.encodingWidth,
+                prefix === 'src' ? "src'x'" : undefined
+              ),
+            parseAppSequence: (_prefix, items) => items[0]!,
+          },
+          {
+            appStringPrefixes: ['copy'],
+            preserveAppSeqSource,
+            parseAppSequence: (_prefix, [item]) => {
+              const { ednSource } = item as CborByteString;
+              return bytesFor(undefined, ednSource);
+            },
+          },
+          {
+            appStringPrefixes: ['wide'],
+            preserveAppSeqSource,
+            parseAppSequence: (_prefix, [item]) => {
+              (item as CborByteString).encodingWidth = 2;
+              return item!;
+            },
+          },
+        ];
+        test.each([
+          ["own<<own'x',unk'a'_1>>_2", "h'09'_2", '5a0000000109'],
+          ["own<<src'x',unk'a'_1>>_2", "h'09'_2", '5a0000000109'],
+          ["copy<<own'x',unk'a'_1>>_2", "h'09'_2", '5a0000000109'],
+          ["wide<<own'x'_1,unk'a'_1>>", "h'01'_2", '5a0000000101'],
+          ["same<<\nown<<own'x'>>>>_2", "h'09'_2", '5a0000000109'],
+          // What the library reads means the same with another indicator
+          ["wide<<h'01'_1,unk'a'_1>>", "h'01'_2", '5a0000000101'],
+          ["wide<<'a',unk'a'_1>>", "'a'_2", '5a0000000161'],
+          ["wide<<b32'ME'_1,unk'a'_1>>", "b32'ME'_2", '5a0000000161'],
+          ["same<<\nb32'ME'>>_2", "b32'ME'_2", '5a0000000161'],
+        ])('%j', (text, cdn, hex) => {
+          const all = { extensions: [...extensions, b32], silent: true };
+          const node = parseCDN(text, all);
+          expect(toHex(node.toCBOR())).toBe(hex);
+          const written = node.toCDN({ preserveAll: true });
+          expect(written).toBe(cdn);
+          expect(toHex(parseCDN(written, all).toCBOR())).toBe(hex);
+        });
+
+        test('with an indicator of its own', () => {
+          for (const text of ["own'x'_2", "src'x'_2"]) {
+            const node = parseCDN(text, { extensions });
+            expect(toHex(node.toCBOR())).toBe('5a0000000102');
+            if (preserveAppSeqSource !== 'optional' || text[0] === 's')
+              expect(node.toCDN({ preserveByteString: true })).toBe(text);
+          }
+        });
+      }
+    );
+
+    test.each([
+      // Which comments the literal can have says nothing about the width
+      [
+        { ednSource: "own'x'", ednCommentSyntax: 'in-string' as const },
+        "own<<own'x',unk'a'_1>>_2",
+        "h'09'_2",
+      ],
+      [
+        { ednSource: "b32'x'", ednCommentSyntax: 'in-string' as const },
+        "own<<b32'x',unk'a'_1>>_2",
+        "h'09'_2",
+      ],
+      // One that the extension has chosen, and that wasn't in the input
+      [{ encodingWidth: 1 as const }, "own<<own'x',unk'a'_1>>", "h'09'_1"],
+      [{ encodingWidth: 1 as const }, "own<<own'x'_2,unk'a'_1>>", "h'02'_1"],
+      [{ encodingWidth: 1 as const }, "own<<own'x'_1,unk'a'_1>>", "own'x'_1"],
+      [{}, "own<<own'x'_1,unk'a'_1>>", "own'x'_1"],
+      [{}, "own<<own'x',unk'a'_1>>", "own'x'"],
+    ])('a byte string of an extension with %j: %s', (made, text, cdn) => {
+      const own: CborExtension = {
+        appStringPrefixes: ['own', 'b32'],
+        preserveAppSeqSource: true,
+        parseAppString: (_prefix, _content, _onError, options) =>
+          new CborByteString(
+            Uint8Array.of(Number(options?.encodingWidth ?? 9)),
+            made
+          ),
+        parseAppSequence: (_prefix, items) => items[0]!,
+      };
+      const options = { extensions: [own], silent: true };
+      const node = parseCDN(text, options);
+      expect(node.toCDN({ preserveAll: true })).toBe(cdn);
+      // Nor is an indicator added or removed if that is asked for
+      for (const encodingIndicators of ['auto', 'always', 'never'] as const) {
+        const written = node.toCDN({ preserveAll: true, encodingIndicators });
+        expect(parseCDN(written, options).toJS()).toEqual(node.toJS());
+      }
+    });
+
+    describe('a byte string of an extension with `ednEncoding: "base32"`', () => {
+      const bytesFor = (width: EncodingWidth | undefined) =>
+        new CborByteString(Uint8Array.of(Number(width ?? 9)), {
+          ednEncoding: 'base32',
+        });
+      const own: CborExtension = {
+        appStringPrefixes: ['own', 'in'],
+        preserveAppSeqSource: true,
+        parseAppString: (_prefix, _content, _onError, options) =>
+          bytesFor(options?.encodingWidth),
+        parseAppSequence: (prefix, items) =>
+          prefix === 'own'
+            ? items[0]!
+            : new CborArray([
+                items[0]!,
+                new CborIndefiniteByteString([bytesFor(5 as EncodingWidth)]),
+              ]),
+      };
+      test.each([
+        ["own<<own'x',unk'a'_1>>_2", "h'09'_2"],
+        ["in<<own'x'_1,unk'a'_1>>", "[own'x'_1,(_ h'05')]"],
+        ["in<<own<<own'x'>>,unk'a'_1>>_1", "[_1 own'x',(_ h'05')]"],
+      ])('%s', (text, cdn) => {
+        const options = { extensions: [own], silent: true };
+        const node = parseCDN(text, options);
+        expect(node.toCDN({ preserveAll: true })).toBe(cdn);
+        for (const written of [cdn, node.toCDN()])
+          expect(toHex(parseCDN(written, options).toCBOR())).toBe(
+            toHex(node.toCBOR())
+          );
+      });
+
+      test.each([true, false])('on its own, strict: %s', (strict) => {
+        const options = {
+          extensions: [{ ...own, preserveAppSeqSource: undefined }],
+          strict,
+          silent: true,
+        };
+        const node = parseCDN("52([own'x',unk'a'_1])", options);
+        const written = node.toCDN({ preserveAppPrefix: true });
+        expect(written).toBe("52([h'09',unk'a'])");
+        expect(toHex(parseCDN(written, options).toCBOR())).toBe(
+          toHex(node.toCBOR())
+        );
+      });
+
+      test('that it returns again and again', () => {
+        const shared = [
+          bytesFor(undefined),
+          new CborUnresolvedAppExt('own', [new CborTextString('x')]),
+        ];
+        const cached: CborExtension = {
+          appStringPrefixes: ['own'],
+          parseAppSequence: () => new CborArray([...shared]),
+        };
+        const all = { extensions: [cached, b32, h32], silent: true };
+        const some = { extensions: [cached], silent: true };
+        const first = parseCDN('own<<1>>', all);
+        expect(first.toCDN()).toBe("[b32'BE',own'x']");
+        const second = parseCDN("[own<<unk'a'_1>>]", some);
+        for (const again of [first, parseCDN('own<<1>>', all)])
+          expect(again.toCDN()).toBe("[b32'BE',own'x']");
+        expect(second.toCDN()).toBe('[[h\'09\',999(["own","x"])]]');
+        // What a callback gets hasn't any internal options
+        const itemOptions = vi.fn();
+        second.toCDN({ itemOptions });
+        for (const [, { options }] of itemOptions.mock.calls)
+          expect(Object.getOwnPropertySymbols(options)).toEqual([]);
+      });
+
+      test('is still written as b32 if that can be read', () => {
+        const extensions = [own, b32, h32];
+        const node = parseCDN("own<<own'x',unk'a'_1>>", { extensions });
+        expect(node.toCDN()).toBe("b32'BE'");
+      });
+    });
+
+    test.each([Object.seal, Object.preventExtensions])(
+      'a byte string that takes no new properties: %o',
+      (close) => {
+        const own: CborExtension = {
+          appStringPrefixes: ['own'],
+          preserveAppSeqSource: true,
+          parseAppString: (_prefix, _content, _onError, options) =>
+            close(
+              new CborByteString(
+                Uint8Array.of(Number(options?.encodingWidth ?? 9)),
+                { ednSource: "own'x'" }
+              )
+            ) as CborByteString,
+          parseAppSequence: (_prefix, [item]) => {
+            Reflect.set(item!, 'encodingWidth', undefined);
+            return item!;
+          },
+        };
+        const options = { extensions: [own], silent: true };
+        const node = parseCDN("own<<own'x'_1,unk'a'_1>>", options);
+        expect(toHex(node.toCBOR())).toBe('4101');
+        expect(node.toCDN({ preserveAll: true })).toBe("h'01'");
+      }
+    );
+
+    test('only a date-time is asked for the value that it is encoded as', () => {
+      class OwnTag extends CborTag {
+        get value(): never {
+          throw new Error('value');
+        }
+        get _encodedValue(): never {
+          throw new Error('_encodedValue');
+        }
+        override _toCDN(options: ToCDNOptions | undefined, depth: number) {
+          const decision = decideTaggedAppSeqRendering(
+            options,
+            this.appSeqSource,
+            this.ednSource,
+            this.appSeqSourceFeatures,
+            this.appSeqEncodingEditsComplete,
+            this
+          );
+          return decision === 'verbatim'
+            ? this.appSeqSource!
+            : super._toCDN(options, depth);
+        }
+      }
+      const own: CborExtension = {
+        tagNumbers: [100n],
+        preserveAppSeqSource: 'optional',
+        parseTag: (tag, content) => new OwnTag(tag, content),
+      };
+      const node = parseCDN('100( 1 )', { extensions: [own] });
+      expect(node.toCDN({ preserveAppPrefix: true })).toBe('100( 1 )');
+    });
+
+    test('comments of a date-time that was rounded are kept', () => {
+      const text = "dt<</c/'1970-01-01T00:00:00.1Z'>>_1";
+      const node = parseCDN(text, {
+        strict: false,
+        silent: true,
+        preserveComments: true,
+      });
+      const written = node.toCDN({ preserveAll: true, indent: 1 });
+      expect(written).toContain('/c/');
+      expect(toHex(parseCDN(written).toCBOR())).toBe('f92e66');
+    });
+
+    test.each([
+      [
+        "52([unk'a'_1,dt'1970-01-01T00:00:00.1Z'_1])",
+        "52([unk'a',dt'1970-01-01T00:00:00.0999755859375Z'])",
+      ],
+      [
+        "[dt'1970-01-01T00:00:00.1Z'_1]",
+        "[dt'1970-01-01T00:00:00.0999755859375Z']",
+      ],
+      [
+        "[dt<<'1970-01-01T00:00:00.1Z'>>_2]",
+        "[dt'1970-01-01T00:00:00.10000000149011612Z']",
+      ],
+      ['[dt`1970-01-01T00:00:00.5Z`_1]', '[dt`1970-01-01T00:00:00.5Z`]'],
+    ])('a date-time that its indicator is too narrow for: %s', (text, cdn) => {
+      const node = parseCDN(text, { strict: false, silent: true });
+      const written = node.toCDN({ preserveAll: true });
+      expect(written).toBe(cdn);
+      expect(toHex(parseCDN(written, { silent: true }).toCBOR())).toBe(
+        toHex(node.toCBOR())
+      );
+    });
+
+    test('a raw tag of a built-in extension stays one without its source', () => {
+      const options = { extensions: [same], silent: true };
+      const node = parseCDN('same<<\n1(2)>>_2', options);
+      expect(node.toCDN({ preserveAppPrefix: true })).toBe('1_2(2)');
+      expect(node.toCDN()).toBe("DT'1970-01-01T00:00:02Z'_2");
+    });
+
+    test('what an extension throws is its own error, whatever was before', () => {
+      // The same object or value, which `onWarning()` has thrown before
+      for (const error of [new SyntaxError('bad'), 'bad']) {
+        const bad: CborExtension = {
+          appStringPrefixes: ['bad'],
+          parseAppString: (_prefix, content, onError) => {
+            if (content === 'own') throw error;
+            try {
+              onError?.('wrong');
+            } catch {
+              // Goes on, or fails for another reason
+              if (content === 'other') throw new SyntaxError('other');
+            }
+            return new CborUint(1n);
+          },
+        };
+        for (const first of ['caught', 'other']) {
+          let calls = 0;
+          const node = parseCDN(`[bad'${first}',bad'own']`, {
+            extensions: [bad],
+            strict: false,
+            onWarning: () => {
+              if (++calls === 1) throw error;
+            },
+          });
+          const items = [first === 'caught' ? '1' : "bad'other'", "bad'own'"];
+          expect(node.toCDN()).toBe(`[${items.join(',')}]`);
+        }
+      }
+    });
+
+    test('a result that is within itself is an error', () => {
+      const cyclic: CborExtension = {
+        appStringPrefixes: ['cyc'],
+        parseAppSequence: (_prefix, items) => {
+          const wrapper = new CborAppSeqResult(items[0]!, 'cyc<<1>>');
+          Object.defineProperty(wrapper, 'inner', { value: wrapper });
+          return wrapper;
+        },
+      };
+      expect(() => parseCDN('cyc<<1>>_1', { extensions: [cyclic] })).toThrow(
+        'is not applicable to this app-string result type'
+      );
+    });
+
+    test('the comments next to it are kept without that source', () => {
+      const node = parseCDN("same<</* c */ unk'a'_1 /* d */>>", {
+        extensions: [same],
+        preserveComments: true,
+        silent: true,
+      });
+      const cdn = node.toCDN({ indent: 2, preserveComments: true });
+      expect(cdn).toContain('/* c */');
+      expect(cdn).toContain('/* d */');
+      expect(cdn).not.toContain('_1');
+      expect(parseCDN(cdn).toCDN()).toBe("unk'a'");
+    });
+
+    test('does not affect the source of what comes before or after', () => {
+      const text = "[same<<1_1>>,unk'a'_1,same<<1_1>>]";
+      const options = { extensions: [same], silent: true };
+      expect(parseCDN(text, options).toCDN()).toBe(
+        "[same<<1_1>>,unk'a',same<<1_1>>]"
+      );
+    });
+
+    test('is valid for CBOR.validate()', () => {
+      const result = CBOR.validate("unk'a'_1", { type: 'cdn' });
+      expect(result).toMatchObject({ valid: true, warnings: [] });
+      expect(result.hints).toMatchObject([{ offset: 6, endOffset: 8 }]);
+    });
+
+    test('is an error if reserved, or if the extension has to be known', () => {
+      expect(() => parseCDN("unk'a'_4")).toThrow('is reserved');
+      expect(() =>
+        parseCDN("unk'a'_1", { unresolvedExtension: 'error' })
+      ).toThrow('unknown app-string extension');
+    });
+
+    test('is kept within the arguments', () => {
+      const text = "unk<<'a'_1, 1_0>>";
+      expect(parseCDN(text).toCDN()).toBe(text);
+    });
+
+    test('is reported, too, if the literal is an error', () => {
+      const warnings: ParseWarning[] = [];
+      const node = parseCDN("dt'x'_1", {
+        strict: false,
+        onWarning: (w) => warnings.push(w),
+      });
+      expect(warnings).toMatchObject([
+        { message: expect.stringContaining('invalid RFC 3339'), offset: 0 },
+        { message: expect.stringContaining('is ignored'), offset: 5 },
+      ]);
+      expect(node.toCDN()).toBe('999(["dt","x"])');
+      expect(parseCDN("dt'x'", { strict: false, silent: true }).toCDN()).toBe(
+        "dt'x'"
+      );
+    });
+
+    describe.each([undefined, true, 'optional'] as const)(
+      'if an extension returns an unresolved one, preserveAppSeqSource: %s',
+      (preserveAppSeqSource) => {
+        const unresolved = () =>
+          new CborUnresolvedAppExt('own', [new CborTextString('x')]);
+        const own: CborExtension = {
+          appStringPrefixes: ['own', 'wrap', 'wrap2'],
+          preserveAppSeqSource,
+          parseAppString(prefix, _content, _onError, options) {
+            if (options?.encodingWidth === undefined) return new CborUint(1n);
+            if (prefix === 'own') return unresolved();
+            const inner = new CborAppSeqResult(unresolved(), "same<<own'x'>>");
+            return prefix === 'wrap'
+              ? inner
+              : new CborAppSeqResult(inner, "same<<same<<own'x'>>>>");
+          },
+          parseAppSequence: unresolved,
+        };
+        test.each([
+          "own'x'_1",
+          "same<<own'x'_1>>",
+          "same<<wrap'x'_1>>",
+          "same<<wrap2'x'_1>>",
+          'same<<own<<"a">>_1>>',
+          'same<<[own<<"a">>,unk\'a\'_1]>>',
+        ])('%s', (text) => {
+          for (const strict of [true, false]) {
+            const options = { extensions: [same, own], strict, silent: true };
+            const node = parseCDN(text, options);
+            const written = node.toCDN({ preserveAll: true });
+            if (preserveAppSeqSource !== true || !text.includes('own<<'))
+              expect(written).toContain('999(["own","x"])');
+            expect(toHex(parseCDN(written, options).toCBOR())).toBe(
+              toHex(node.toCBOR())
+            );
+          }
+        });
+      }
+    );
+
+    describe('if an extension returns what was read before', () => {
+      const silent = true;
+      const returns = (
+        prefix: string,
+        make: () => CborItem,
+        preserveAppSeqSource?: true
+      ): CborExtension => ({
+        appStringPrefixes: [prefix],
+        preserveAppSeqSource,
+        parseAppString: () => new CborUint(1n),
+        parseAppSequence: make,
+      });
+      const check = (
+        text: string,
+        extensions: CborExtension[],
+        written: string
+      ) => {
+        const node = parseCDN(text, { extensions, silent });
+        for (const options of [{ preserveAll: true }, undefined]) {
+          const cdn = node.toCDN(options);
+          if (options) expect(cdn).toBe(written);
+          const again = parseCDN(cdn, { extensions, silent });
+          expect(toHex(again.toCBOR())).toBe(toHex(node.toCBOR()));
+        }
+      };
+
+      test.each([
+        ["b32'BE'", "h'09'"],
+        ["h32'14'", "h'09'"],
+        ["same<<own'x'>>", '999(["own","x"])'],
+        ['same<<1>>', '1'],
+        ["[b32'BE', same<<[h32'14']>>]", "[h'09',[h'09']]"],
+        // What can be read without them
+        ["[h'09', b64'CQ==', 'a']", "[h'09',b64'CQ==','a']"],
+      ])('%s', (text, written) => {
+        const inner = parseCDN(text, { extensions: [b32, h32, same], silent });
+        const before = inner.toCDN({ preserveAll: true });
+        for (const mode of [true, undefined] as const)
+          check(
+            "own<<unk'a'_1>>",
+            [returns('own', () => inner, mode)],
+            written
+          );
+        expect(inner.toCDN({ preserveAll: true })).toBe(before);
+      });
+
+      test('but the sources from the input itself are kept', () => {
+        const own = returns('own', () => new CborUint(1n));
+        const all = {
+          ...own,
+          parseAppSequence: (_: string, items: CborItem[]) =>
+            new CborArray(items),
+        };
+        check(
+          "all<<b32'BE',same<<own'x'>>,float'3e00',dt`2024-01-01T00:00:00Z`,1( 2 ),unk'a'_1>>",
+          [own, same, b32, { ...all, appStringPrefixes: ['all'] }],
+          "[b32'BE',1,float'3e00',dt'2024-01-01T00:00:00Z',1(2),unk'a']"
+        );
+      });
+
+      test('as a stand-in', () => {
+        const bytes = (ednEncoding: 'base32' | 'base32hex') =>
+          new CborByteString(Uint8Array.of(9), { ednEncoding });
+        const old = parseCDN("mk<<unk'a'_1>>", {
+          extensions: [
+            returns(
+              'mk',
+              () => new CborArray([bytes('base32'), bytes('base32hex')])
+            ),
+            b32,
+          ],
+          silent,
+        });
+        expect(old.toCDN()).toBe("[b32'BE',h'09']");
+        for (const mode of [true, undefined] as const) {
+          check(
+            "own<<unk'a'_1>>",
+            [returns('own', () => old, mode)],
+            "[h'09',h'09']"
+          );
+          check(
+            "own<<unk'a'_1>>",
+            [returns('own', () => new CborArray([old]), mode)],
+            "[[h'09',h'09']]"
+          );
+        }
+        expect(old.toCDN()).toBe("[b32'BE',h'09']");
+      });
+
+      test('without the extensions of the library', () => {
+        const text =
+          "[dt'2024-01-01T00:00:00Z', DT'2024-01-01T00:00:00Z'," +
+          " ip'1.2.3.4', IP'1.2.3.0/24', cri'https://a.b/c', e'two', 1(1.5)]";
+        const cddl = 'two = 2\na = { two: int }';
+        const inner = parseCDN(text, {
+          extensions: [createERefExtension(CDDL.compile(cddl))],
+        });
+        const own = { extensions: [returns('own', () => inner)], silent };
+        const limited = { ...own, builtinExtensions: false as const };
+        const written = parseCDN("own<<unk'a'_1>>", limited).toCDN();
+        expect(written).not.toMatch(/(?:dt|ip|cri|e)'/i);
+        expect(toHex(parseCDN(written, limited).toCBOR())).toBe(
+          toHex(inner.toCBOR())
+        );
+        // Only `e` is missing here
+        expect(parseCDN("own<<unk'a'_1>>", own).toCDN()).toBe(
+          inner.toCDN().replace("e'two'", '2')
+        );
+      });
+
+      test("as an e'...' that the schema may have another value for", () => {
+        const schema = (n: number) =>
+          createERefExtension(CDDL.compile(`root = any\nn = ${n}`));
+        const inner = parseCDN("[e'n', {e'n': 1}]", {
+          extensions: [schema(-2)],
+        });
+        const own = returns('own', () => inner, true);
+        const custom: CborExtension = {
+          appStringPrefixes: ['e'],
+          parseAppString: () => new CborNint(-2n),
+        };
+        for (const [extension, written] of [
+          [schema(-2), "[e'n',{e'n':1}]"],
+          [schema(3), '[-2,{-2:1}]'],
+          [custom, '[-2,{-2:1}]'],
+        ] as const)
+          check("own<<unk'a'_1>>", [own, extension], written);
+        expect(inner.toCDN()).toBe("[e'n',{e'n':1}]");
+      });
+
+      test("as an unresolved literal, with unresolvedExtension: 'error'", () => {
+        const old = parseCDN("[unk'a', unk<<1>>]", { silent });
+        for (const extension of [
+          { ...returns('own', () => old), parseAppString: () => old },
+          { ...returns('own', () => old, true), parseAppString: () => old },
+        ]) {
+          const options = {
+            extensions: [extension, same],
+            unresolvedExtension: 'error' as const,
+            silent,
+          };
+          const node = parseCDN("same<<[own'a', own2'b'_1]>>", {
+            ...options,
+            extensions: [
+              ...options.extensions,
+              {
+                appStringPrefixes: ['own2'],
+                parseAppString: () => (old as CborArray).items[0],
+              },
+            ],
+          });
+          const cdn = node.toCDN();
+          expect(cdn).toBe(
+            '[[999(["unk","a"]),999(["unk",[1]])],999(["unk","a"])]'
+          );
+          expect(toHex(parseCDN(cdn, options).toCBOR())).toBe(
+            toHex(node.toCBOR())
+          );
+        }
+        expect(old.toCDN()).toBe("[unk'a',unk<<1>>]");
+      });
+
+      test('in the chunks of a string', () => {
+        const extensions = [
+          same,
+          {
+            appStringPrefixes: ['own'],
+            parseAppString: () =>
+              new CborByteString(Uint8Array.of(9), { ednEncoding: 'base32' }),
+          } satisfies CborExtension,
+        ];
+        const node = parseCDN("same<<[(_ own'x', h'01'), unk'a'_1]>>", {
+          extensions,
+          silent,
+        });
+        const cdn = node.toCDN();
+        expect(cdn).toBe("[(_ h'09',h'01'),unk'a']");
+        expect(toHex(parseCDN(cdn, { extensions, silent }).toCBOR())).toBe(
+          toHex(node.toCBOR())
+        );
+      });
+
+      test.each([true, 'optional', undefined] as const)(
+        'as a wrapper whose source is not used here: %s',
+        (preserveAppSeqSource) => {
+          const reading = {
+            extensions: [
+              same,
+              {
+                appStringPrefixes: ['mk'],
+                parseAppString: () =>
+                  new CborByteString(Uint8Array.of(9), {
+                    ednEncoding: 'base32',
+                  }),
+              } satisfies CborExtension,
+            ],
+          };
+          const old = parseCDN("same<<mk'x'>>", reading);
+          const own: CborExtension = {
+            appStringPrefixes: ['own', 'outer'],
+            preserveAppSeqSource,
+            parseAppString: () => old,
+            parseAppSequence: (_, items) => items[0],
+          };
+          const options = { extensions: [own, same], silent };
+          for (const [text, written] of [
+            ["outer<<own'x',unk'a'_1>>", "h'09'"],
+            [
+              "same<<[outer<<own'x',1>>,unk'a'_1]>>",
+              // From this input, so it can be read
+              preserveAppSeqSource === true
+                ? "[outer<<own'x',1>>,unk'a']"
+                : "[h'09',unk'a']",
+            ],
+          ]) {
+            const node = parseCDN(text, options);
+            expect(node.toCDN()).toBe(written);
+            expect(old.toCDN()).toBe("same<<mk'x'>>");
+            expect(toHex(parseCDN(old.toCDN(), reading).toCBOR())).toBe('4109');
+          }
+        }
+      );
+
+      test('whose class writes its public source', () => {
+        class OwnTag extends CborTag {
+          override _toCDN(
+            ...[options, depth, path]: Parameters<CborTag['_toCDN']>
+          ): string {
+            return options?.preserveAppPrefix && this.appSeqSource
+              ? this.appSeqSource
+              : super._toCDN(options, depth, path);
+          }
+        }
+        const reading: CborExtension = {
+          tagNumbers: [100n],
+          preserveAppSeqSource: 'optional',
+          parseTag: (tag, content) => new OwnTag(tag, content),
+        };
+        const old = parseCDN('100( 1 )', { extensions: [reading] });
+        const write = { preserveAppPrefix: true };
+        for (const mode of [undefined, 'optional'] as const) {
+          const own: CborExtension = {
+            appStringPrefixes: ['own'],
+            preserveAppSeqSource: mode,
+            parseAppSequence: () => old,
+          };
+          const extensions = [own, same];
+          const node = parseCDN("same<<[own<<2>>,own<<unk'a'_1>>]>>", {
+            extensions,
+            silent,
+          });
+          expect(node.toCDN(write)).toBe('[100(1),100(1)]');
+          expect(old.toCDN(write)).toBe('100( 1 )');
+        }
+      });
+
+      test('with a NaN, and without `float`', () => {
+        const maker = returns(
+          'mk',
+          () =>
+            new CborArray([
+              new CborFloat(NaN, { rawBits: Uint8Array.of(0x7e, 1) }),
+            ])
+        );
+        const old = parseCDN("[mk<<unk'a'_1>>, mk<<b32'BE'>>]", {
+          extensions: [maker],
+          silent,
+        });
+        const node = parseCDN("own<<unk'a'_1>>", {
+          extensions: [returns('own', () => old)],
+          builtinExtensions: false,
+          silent,
+        });
+        expect(node.toCDN()).not.toContain('float');
+      });
+    });
+
+    describe('callbacks get the nodes of the result', () => {
+      const own: CborExtension = {
+        appStringPrefixes: ['own'],
+        parseAppSequence: () =>
+          new CborArray([
+            new CborUint(1n),
+            new CborByteString(Uint8Array.of(9), { ednEncoding: 'base32' }),
+          ]),
+      };
+      const options = { extensions: [own], silent: true };
+
+      test('of toJS() and toCDN()', () => {
+        const node = parseCDN("own<<unk'a'_1>>", options);
+        const outer = parseCDN("out<<unk'a'_1>>", {
+          extensions: [
+            {
+              appStringPrefixes: ['out'],
+              parseAppSequence: () =>
+                new CborArray([node, new CborUnresolvedAppExt('out', [])]),
+            },
+          ],
+          silent: true,
+        }) as CborArray;
+        for (const root of [node, outer]) {
+          const items: unknown[] = [];
+          const parents: unknown[] = [];
+          const itemOptions = (
+            item: unknown,
+            { parent }: { parent?: unknown }
+          ) => {
+            items.push(item);
+            parents.push(parent);
+            return undefined;
+          };
+          root.toJS({ itemOptions });
+          root.toCDN({ itemOptions });
+          for (const list of [items, parents]) {
+            expect(list.filter((item) => item === root).length).toBeGreaterThan(
+              1
+            );
+            expect(list.filter((item) => item === node).length).toBeGreaterThan(
+              1
+            );
+          }
+        }
+        expect(
+          node.toJS({
+            itemOptions: (_, { parent }) =>
+              parent === node ? { integerAs: 'bigint' } : undefined,
+          })
+        ).toEqual([1n, Uint8Array.of(9)]);
+      });
+
+      test('but the names of keys stay the same', () => {
+        const key: CborExtension = {
+          appStringPrefixes: ['key'],
+          parseAppSequence: () =>
+            new CborByteString(Uint8Array.of(9), { ednEncoding: 'base32' }),
+        };
+        const all = { extensions: [own, key], silent: true };
+        const names = (text: string) =>
+          Object.keys(parseCDN(text, all).toJS({ mapAs: 'object' }) as object);
+        expect(names("{key<<1>>: 1, unk'a': 2}")).toEqual([
+          "b32'BE'",
+          "unk'a'",
+        ]);
+        expect(names("{key<<1>>: 1, unk'a'_1: 2}")).toEqual([
+          "b32'BE'",
+          "unk'a'",
+        ]);
+      });
+    });
+
+    test('what several results of an extension share is looked at once', () => {
+      const shared = new CborMap([[new CborUint(1n), new CborUint(2n)]]);
+      const flat = vi.spyOn(shared.entries, 'flat');
+      const own: CborExtension = {
+        appStringPrefixes: ['own'],
+        parseAppSequence: () => new CborArray([shared]),
+      };
+      const count = (last: string) => {
+        flat.mockClear();
+        const text = `[${'own<<1>>,'.repeat(50)}${last}]`;
+        parseCDN(text, { extensions: [own], silent: true });
+        return flat.mock.calls.length;
+      };
+      expect(count("unk'a'_1")).toBeLessThanOrEqual(count('1') + 1);
+    });
+
+    describe('if an extension fails because of it', () => {
+      const own: CborExtension = {
+        appStringPrefixes: ['own'],
+        parseAppString(_prefix, _content, _onError, options) {
+          if (options?.encodingWidth !== undefined)
+            throw new SyntaxError('no width');
+          return new CborUint(1n);
+        },
+        parseAppSequence(_prefix, [first, second]) {
+          if (second)
+            ((first as CborTag).content as CborArray).items.push(second);
+          if (second instanceof CborUnresolvedAppExt)
+            throw new SyntaxError('unknown');
+          return first!;
+        },
+      };
+      test.each([
+        ["own'x'_1", '999(["own","x"])'],
+        ["same<<own'x'_1>>", '999(["own","x"])'],
+        ["52([own'x'_1])", '52([999(["own","x"])])'],
+        ['own<<same<<\n"a">>>>_4', '"a"'],
+        // Changed before it has failed
+        [
+          "same<<own<<52([1]),unk'a'_1>>>>",
+          "999([\"own\",[52([1,unk'a']),unk'a']])",
+        ],
+        [
+          "52([own<<52([1]),unk'a'>>,unk'a'_1])",
+          "52([999([\"own\",[52([1,unk'a']),unk'a']]),unk'a'])",
+        ],
+        ["own<<52([1]),unk'a'>>", "own<<52([1]), unk'a'>>"],
+        ["same<<own'x'>>", "same<<own'x'>>"],
+      ])('%j', (text, cdn) => {
+        const options = {
+          extensions: [same, own],
+          strict: false,
+          silent: true,
+        };
+        const node = parseCDN(text, options);
+        expect(node.toCDN({ preserveAll: true })).toBe(cdn);
+        if (cdn.startsWith('own<<')) return; // changes it again
+        const again = parseCDN(cdn, options);
+        expect(toHex(again.toCBOR())).toBe(toHex(node.toCBOR()));
+      });
+    });
+  });
+
+  test('a wrong indicator of an app-string is reported at the indicator', () => {
+    expect(() => parseCDN("dt'2024-01-01T00:00:00Z'_0")).toThrow(
+      expect.objectContaining({ offset: 24, endOffset: 26 })
+    );
   });
 
   test('CborUnresolvedAppExt.toCDN() escapes single quotes in content', () => {

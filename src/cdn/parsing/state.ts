@@ -5,6 +5,7 @@ import type { CborItem } from '../../ast/CborItem';
 import { CborMap } from '../../ast/CborMap';
 import { CborNint } from '../../ast/CborNint';
 import { CborTag } from '../../ast/CborTag';
+import { CborUnresolvedAppExt } from '../../ast/CborUnresolvedAppExt';
 import { CborTextString } from '../../ast/CborTextString';
 import { CborUint } from '../../ast/CborUint';
 import {
@@ -93,6 +94,12 @@ export class ParserState {
   /** Warnings accumulated during the current parseValue() call. */
   pendingWarnings: ParseWarning[] = [];
 
+  /** What `onWarning()` threw, in an object as it can be anything. */
+  private _thrownByCaller: { readonly error: unknown } | undefined;
+
+  /** Where the last indicator is that was reported and isn't in the result. */
+  ignoredIndicatorOffset = -1;
+
   /** Prefixes for which a missing-extension hint has already been emitted. */
   readonly hintedPrefixes = new Set<string>();
 
@@ -149,12 +156,55 @@ export class ParserState {
     this.literalFeatures = undefined;
   }
 
+  /**
+   * Whether the notation from `tok` on has an indicator that was ignored. Its
+   * source must not be kept then, as `toCDN()` would write that indicator.
+   */
+  hasIgnoredIndicatorSince(tok: Token): boolean {
+    return this.ignoredIndicatorOffset >= tok.offset;
+  }
+
+  /** `warnOrFail()` for an indicator at `tok` that isn't used. */
+  ignoreIndicator(msg: string, tok: Token): void {
+    this.ignoredIndicatorOffset = tok.offset;
+    this.warnOrFail(msg, tok);
+  }
+
   /** Returns whether there is an `onWarning()`. */
   private _callOnWarning(warning: ParseWarning): boolean {
     if (!this.options.onWarning) return false;
     this.forgetItems();
-    this.options.onWarning(warning);
+    this.callCaller(() => this.options.onWarning!(warning));
     return true;
+  }
+
+  /** Calls `callback`, which is the caller's code, for `isThrownByCaller()`. */
+  callCaller(callback: () => void): void {
+    try {
+      callback();
+    } catch (error) {
+      this._thrownByCaller = { error };
+      throw error;
+    }
+  }
+
+  /**
+   * Whether `error` is on its way from `onWarning()` to the caller. It must not
+   * be taken for one of the input, or of an extension.
+   */
+  isThrownByCaller(error: unknown): boolean {
+    return (
+      this._thrownByCaller !== undefined &&
+      Object.is(this._thrownByCaller.error, error)
+    );
+  }
+
+  /**
+   * To be called when an extension has returned, or has thrown an error of its
+   * own: if `onWarning()` threw one before, the extension has caught that.
+   */
+  forgetThrownByCaller(): void {
+    this._thrownByCaller = undefined;
   }
 
   moveWarningsTo(node: CborItem): void {
@@ -265,7 +315,16 @@ export class ParserState {
 
   /** Apply an encoding indicator to a parsed app-string / app-sequence result. */
   applyEiToResult(result: CborItem, ew: EncodingWidth, tok: Token): void {
-    if (result instanceof CborFloat) {
+    if (result instanceof CborUnresolvedAppExt) {
+      // It is a tag, but the indicator isn't meant for the number of that.
+      // Valid notation, so no violation: indicators have to be accepted, with a
+      // warning if ignored (draft-ietf-cbor-edn-literals-27 §4).
+      this.ignoredIndicatorOffset = tok.offset;
+      this._hint(
+        `encoding indicator _${ew} of an unresolved app-extension literal is ignored`,
+        tok
+      );
+    } else if (result instanceof CborFloat) {
       const targetPrec: FloatPrecision | undefined =
         ew === 1
           ? 'half'
@@ -416,7 +475,14 @@ export class ParserState {
     const hint = MISSING_EXTENSION_HINTS.get(prefix);
     if (hint === undefined || this.hintedPrefixes.has(prefix)) return;
     this.hintedPrefixes.add(prefix);
-    const message = `app-string prefix '${prefix}' requires an extension that is not enabled; ${hint}`;
+    this._hint(
+      `app-string prefix '${prefix}' requires an extension that is not enabled; ${hint}`,
+      tok
+    );
+  }
+
+  /** Report something that isn't a violation. */
+  private _hint(message: string, tok: Token): void {
     const warning = { message, ...tokenPosition(tok), hint: true };
     if (!this._callOnWarning(warning) && !this.options.silent) {
       console.warn(`CDN: ${message}`);

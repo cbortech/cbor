@@ -771,9 +771,9 @@ export class CBOR {
    * into `warnings` instead of stopping decoding, while malformed input
    * (e.g. truncated data, hard syntax errors — including a CDN Sequence
    * abandoned after a hard syntax error) is reported via `error`.
-   * Informational hints about optional extensions that aren't registered
-   * (`ParseWarning.hint`) are not treated as violations; they are collected
-   * separately into `hints`.
+   * Informational hints, such as about optional extensions that aren't
+   * registered (`ParseWarning.hint`), are not treated as violations; they are
+   * collected separately into `hints`.
    *
    * @example
    * const result = CBOR.validate(bytes);

@@ -116,7 +116,7 @@ export class CborMap extends CborItem {
           const key =
             k instanceof CborTextString
               ? k.value
-              : k.toCDN(onlyFloatOption(options));
+              : k.toCDN(onlyFloatOption(options, k));
           r = [
             key,
             k._resolveCdnOptions(options, basePath, {
@@ -345,7 +345,7 @@ export class CborMap extends CborItem {
         const key =
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options)));
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options, k)));
         const raw = convertValue(k, v, key, i, optNoReviver, !!reviver);
         setOwn(holder, key, raw);
       }
@@ -359,7 +359,7 @@ export class CborMap extends CborItem {
         lastIdx.set(
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options))),
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options, k))),
           i
         );
       }
@@ -368,7 +368,7 @@ export class CborMap extends CborItem {
         const key =
           k instanceof CborTextString
             ? k.value
-            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options)));
+            : (k._jsObjectKey(options) ?? k.toCDN(onlyFloatOption(options, k)));
         if (lastIdx.get(key) !== i) continue;
         const val = convertValue(k, v, key, i, options, false);
         const rv = reviver.call(holder, key, val);

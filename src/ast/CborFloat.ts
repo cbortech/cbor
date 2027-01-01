@@ -5,7 +5,7 @@ import type {
   ToCBOROptions,
 } from '../types';
 import { CborItem } from './CborItem';
-import { isAsParsed } from './source-check';
+import { isAsParsed, isStaleSource } from './source-check';
 import { avoidsFloatLiterals, isReadableSource } from './without-float';
 import { MT_SIMPLE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from '../cbor/constants';
 import { autoSelectFloatPrecision, type CborWriter } from '../cbor/encode';
@@ -266,6 +266,7 @@ export class CborFloat extends CborItem {
         options.floatFormat === 'app-extension') &&
       this.ednSource !== undefined &&
       (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
+      !isStaleSource(this, this.ednSource) &&
       isReadableSource(options, this, this.ednSource) &&
       this._isSourceCurrent()
       ? this.ednSource
