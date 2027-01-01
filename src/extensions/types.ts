@@ -103,7 +103,8 @@ export interface CborExtension {
    *   (e.g. `1(1749772800)`) that would otherwise be upgraded to
    *   `prefix'...'` notation — not just `<<...>>`. Use this when the result
    *   is a dedicated subclass whose default behavior is to regenerate its
-   *   notation from the resolved value on every call.
+   *   notation from the resolved value on every call. `renderAppLiteral()` of
+   *   `@cbortech/cbor/cdn` does this for such a `_toCDN()`.
    * - `undefined` (default): neither happens. Extensions whose result
    *   already handles source preservation itself (e.g. `CborFloat` via its
    *   own `ednSource` property) should leave this unset.

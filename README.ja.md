@@ -1349,7 +1349,9 @@ CBOR.stringify({ t: -14159024 }, { cddl });
 より低レベルの CDN トークナイズ API は `@cbortech/cbor/cdn`
 (`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
 `EdnComment`)に、
-AST ノードクラスは `@cbortech/cbor/ast` にあります。
+AST ノードクラスは `@cbortech/cbor/ast` にあります。独自の表記を持つ拡張は、
+`@cbortech/cbor/cdn` の `renderAppLiteral` を使うと、`preserveAppPrefix` などの
+`toCDN()` のオプションに対応できます。
 
 CDDL コンパイラは `@cbortech/cbor/cddl`
 (`CDDL`, `CddlSchema`, `CddlSyntaxError`, `CddlSemanticError`,

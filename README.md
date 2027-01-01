@@ -1387,7 +1387,9 @@ The `CBOR` facade also exposes:
 
 Lower-level CDN tokenization lives in `@cbortech/cbor/cdn`
 (`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
-`EdnComment`), and AST node classes in `@cbortech/cbor/ast`.
+`EdnComment`), and AST node classes in `@cbortech/cbor/ast`. Extensions with a
+notation of their own can use `renderAppLiteral` from `@cbortech/cbor/cdn` to
+support the options of `toCDN()`, such as `preserveAppPrefix`.
 
 The CDDL compiler lives in `@cbortech/cbor/cddl`
 (`CDDL`, `CddlSchema`, `CddlSyntaxError`, `CddlSemanticError`,
