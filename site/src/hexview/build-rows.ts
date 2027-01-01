@@ -5,8 +5,10 @@
  * Mirrors the traversal of `CborItem.toHexDump()` but keeps byte ranges and
  * major-type information per row so the view can colorize and map clicks.
  */
+import type { ToCDNOptions } from '@cbortech/cbor';
 import {
   CborArray,
+  CborFloat,
   CborIndefiniteByteString,
   CborIndefiniteTextString,
   CborItem,
@@ -42,10 +44,20 @@ function headLength(initialByte: number): number {
 
 const MAX_COMMENT = 72;
 
+const COMMENT_OPTIONS: ToCDNOptions = {
+  appPrefix: false, // raw binary-level value, not app-string notation
+  // Except for a NaN: only float'…' shows its payload and sign. One without
+  // these is still written as NaN.
+  itemOptions: (item) =>
+    item instanceof CborFloat && Number.isNaN(item.value)
+      ? { appPrefix: true }
+      : undefined,
+};
+
 function leafComment(node: CborItem): string {
   let cdn: string;
   try {
-    cdn = node.toCDN({ appPrefix: false }); // raw binary-level value, not app-string notation
+    cdn = node.toCDN(COMMENT_OPTIONS);
   } catch {
     cdn = '(unrepresentable)';
   }
