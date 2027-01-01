@@ -1282,6 +1282,10 @@ const lenient = tokenizeLenient('[1, "ab');
 // unscannable tail, plus the failure in lenient.error.
 ```
 
+Both take `{ sequence: true }` to read the text as a CDN Sequence, the way
+`fromCDNSeq()` does: record separators (U+001E, RFC 7464) between tokens are
+then blank space instead of errors.
+
 Syntax errors thrown by `fromCDN`/`parse`/`tokenize` are `CdnSyntaxError`
 instances (a `SyntaxError` subclass, also exported from the main entry) and
 carry `offset`, `line`, `column`, and — where known — `endOffset`.
@@ -1382,8 +1386,8 @@ The `CBOR` facade also exposes:
 - `CBOR.OMIT`
 
 Lower-level CDN tokenization lives in `@cbortech/cbor/cdn`
-(`tokenize`, `tokenizeLenient`, `Token`, `TokenType`, `EdnComment`),
-and AST node classes in `@cbortech/cbor/ast`.
+(`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
+`EdnComment`), and AST node classes in `@cbortech/cbor/ast`.
 
 The CDDL compiler lives in `@cbortech/cbor/cddl`
 (`CDDL`, `CddlSchema`, `CddlSyntaxError`, `CddlSemanticError`,

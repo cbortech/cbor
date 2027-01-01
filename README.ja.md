@@ -1242,6 +1242,10 @@ const lenient = tokenizeLenient('[1, "ab');
 // 格納されます。
 ```
 
+どちらも `{ sequence: true }` を渡すと、`fromCDNSeq()` と同じくテキストを
+CDN Sequence として読みます。トークン間のレコードセパレータ(U+001E、RFC 7464)
+は、エラーではなく空白として扱われます。
+
 `fromCDN` / `parse` / `tokenize` が投げる構文エラーは `CdnSyntaxError`
 (`SyntaxError` のサブクラスで、メインエントリからも export されています)の
 インスタンスで、`offset`・`line`・`column`、判明している場合は `endOffset` を
@@ -1343,7 +1347,8 @@ CBOR.stringify({ t: -14159024 }, { cddl });
 - `CBOR.OMIT`
 
 より低レベルの CDN トークナイズ API は `@cbortech/cbor/cdn`
-(`tokenize`, `tokenizeLenient`, `Token`, `TokenType`, `EdnComment`)に、
+(`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
+`EdnComment`)に、
 AST ノードクラスは `@cbortech/cbor/ast` にあります。
 
 CDDL コンパイラは `@cbortech/cbor/cddl`
