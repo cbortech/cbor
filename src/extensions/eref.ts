@@ -84,7 +84,11 @@ import {
   plainTextMemberKeys,
 } from '../cddl/validation/mapGroups';
 import type { MapMember } from '../cddl/validation/maps';
-import type { TagTracing, ValidateOptions } from '../cddl/validation/options';
+import {
+  settledOptions,
+  type TagTracing,
+  type ValidateOptions,
+} from '../cddl/validation/options';
 import {
   NO_POSITION,
   arrayScopeOfType,
@@ -350,8 +354,9 @@ export function annotateERefKeys(
   >,
   passedOn?: boolean
 ): void {
-  const options =
-    typeof ruleOrOptions === 'string' ? { rule: ruleOrOptions } : ruleOrOptions;
+  const options = settledOptions(
+    typeof ruleOrOptions === 'string' ? { rule: ruleOrOptions } : ruleOrOptions
+  );
   const ruleName = options?.rule ?? schema.root?.name;
   const candidates = ruleName
     ? [{ type: ruleRefType(ruleName), env: undefined }]

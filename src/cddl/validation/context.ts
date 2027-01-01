@@ -11,10 +11,11 @@ import type { CddlValidationError, CddlValidationWarning } from '../errors';
 import type { CddlSchema } from '../schema';
 import { TypeIds } from '../typeIds';
 import type { NestedMatch } from './matchOnce';
-import type {
-  ItemValidateOptions,
-  TagRecord,
-  ValidateOptions,
+import {
+  maxTypeDepthOf,
+  type ItemValidateOptions,
+  type TagRecord,
+  type ValidateOptions,
 } from './options';
 import type { SeqMatcher } from './rules';
 
@@ -112,7 +113,7 @@ export class Ctx {
     readonly schema: CddlSchema,
     options: ItemValidateOptions | undefined
   ) {
-    this.maxDepth = options?.maxDepth ?? 256;
+    this.maxDepth = maxTypeDepthOf(options);
     this.maxSteps = options?.maxSteps ?? 1_000_000;
     this.features = new Set(options?.features);
     this.maxContentDepth = maxUnusedDepthOf({

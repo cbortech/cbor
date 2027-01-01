@@ -887,6 +887,55 @@ describe('validate: `~` that leads back to itself', () => {
   });
 });
 
+describe('validate: maxDepth', () => {
+  test.each([
+    ...[NaN, 1.5, -1, Infinity, -Infinity].map((n) => [String(n), n]),
+    ['"3"', '3'],
+    ['null', null],
+    ['false', false],
+    ['an object', Object.create(null)],
+  ] as [string, number][])(
+    'has to be a non-negative integer, not %s',
+    (shown, maxDepth) => {
+      const message = `maxDepth of CDDL validation must be a non-negative integer, not ${shown}`;
+      for (const cddl of ['a = b\nb = a', 'a = int']) {
+        const schema = CDDL.compile(cddl);
+        // Also if the input is invalid
+        for (const input of ['1', '[', Uint8Array.of(1), Uint8Array.of(0x81)]) {
+          const run = () => schema.validate(input, { maxDepth });
+          expect(run).toThrow(RangeError);
+          expect(run).toThrow(message);
+        }
+      }
+    }
+  );
+
+  test('is read once', () => {
+    let reads = 0;
+    class Options {
+      get maxDepth() {
+        return ++reads === 1 ? 0 : 256;
+      }
+    }
+    const { errors } = CDDL.compile('r = int').validate('1', new Options());
+    expect(errors[0]!.message).toContain('recursion depth 0 exceeded');
+    expect(reads).toBe(1);
+  });
+
+  test('any other limit is still possible', () => {
+    const cyclic = CDDL.compile('a = b\nb = a');
+    for (const maxDepth of [0, 1, 300]) {
+      const { valid, errors } = cyclic.validate('1', { maxDepth });
+      expect(valid).toBe(false);
+      expect(errors[0]!.message).toContain(
+        `recursion depth ${maxDepth} exceeded`
+      );
+    }
+    const { errors } = cyclic.validate('1', { maxDepth: undefined });
+    expect(errors[0]!.message).toContain('recursion depth 256 exceeded');
+  });
+});
+
 describe('validate: types in parentheses', () => {
   const parens = (n: number, type: string, choice = '') =>
     '('.repeat(n) + type + `${choice})`.repeat(n);

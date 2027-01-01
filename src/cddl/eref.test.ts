@@ -2240,3 +2240,27 @@ describe('annotateERefKeys() as public API', () => {
     ).toBe('[<<1(0)>>]');
   });
 });
+
+describe('annotateERefKeys(): options to validate with', () => {
+  const schema = CDDL.compile('a = { &(title: 1) => int }');
+
+  test('are read once', () => {
+    for (const later of [0, NaN]) {
+      let reads = 0;
+      const item = CBOR.fromCDN('{1:2}');
+      annotateERefKeys(item, schema, {
+        get maxDepth() {
+          return ++reads === 1 ? 256 : later;
+        },
+      });
+      expect(item.toCDN()).toBe("{e'title':2}");
+      expect(reads).toBe(1);
+    }
+  });
+
+  test('are checked, also if there is nothing to annotate', () => {
+    const run = () =>
+      annotateERefKeys(CBOR.fromCDN('1'), schema, { maxDepth: NaN });
+    expect(run).toThrow(RangeError);
+  });
+});

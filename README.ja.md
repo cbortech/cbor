@@ -1241,7 +1241,8 @@ console.log(schema.validate('{"x": 12, "y": -3}').valid);
 で別の非 generic 型ルールを指定できます。このほか `features`、`maxDepth`、
 `maxSteps` を指定できます。`maxDepth`(既定値 256)は検証時に型をたどる深さの
 上限で、[item を読み込むときの同名のオプション](#入れ子の深さを制限する)とは別の
-ものです。大きな値を指定すると、呼び出しスタックを使い切ることがあります。
+ものです。大きな値を指定すると、呼び出しスタックを使い切ることがあります。0 以上の
+整数以外を指定すると `RangeError` になります。
 
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) の全 control operator と、
 [RFC 9165](https://www.rfc-editor.org/rfc/rfc9165) の `.plus`、`.cat`、

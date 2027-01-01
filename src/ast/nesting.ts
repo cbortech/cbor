@@ -29,12 +29,33 @@ const DEFAULT_MAX_DEPTH = 512;
  * before anything else: with a `NaN`, for example, there would be no limit.
  */
 export function maxDepthOf(options: { maxDepth?: number } | undefined): number {
-  const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  if (!Number.isInteger(maxDepth) || maxDepth < 0)
+  return checkedDepth(options?.maxDepth, DEFAULT_MAX_DEPTH, 'maxDepth');
+}
+
+/**
+ * The limit that `depth` stands for: `byDefault` if there is none. Anything
+ * that isn't a limit is a `RangeError`, which calls it `name`.
+ */
+export function checkedDepth(
+  depth: unknown,
+  byDefault: number,
+  name: string
+): number {
+  if (depth === undefined) return byDefault;
+  if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 0)
     throw new RangeError(
-      `maxDepth must be a non-negative integer, not ${typeof maxDepth === 'string' ? JSON.stringify(maxDepth) : String(maxDepth)}`
+      `${name} must be a non-negative integer, not ${describe(depth)}`
     );
-  return maxDepth;
+  return depth;
+}
+
+/** `value` for a message. Not every object can be converted to a string. */
+function describe(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'function') return 'a function';
+  if (typeof value === 'object' && value !== null) return 'an object';
+  return String(value);
 }
 
 /**
