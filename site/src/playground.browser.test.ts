@@ -320,6 +320,30 @@ describe('playground', () => {
       byId<HTMLSelectElement>('opt-indent').value = '2';
     });
 
+    test('record separators are not colored as errors, except within a literal', async () => {
+      const colored = (color: string): (string | null)[] =>
+        [...byId('editor').querySelectorAll(`.cdn-${color}`)].map(
+          (el) => el.textContent
+        );
+      const load = (text: string): Promise<void> =>
+        uploadTo(
+          'cdn-import-input',
+          new File([text], 'separated.cdn', { type: 'text/plain' })
+        );
+
+      await load('\x1e12\n\x1e"ab" # note\n\x1etrue\n');
+      await vi.waitFor(() => expect(colored('atom')).toEqual(['true']));
+      expect(colored('num')).toEqual(['12']);
+      expect(colored('str')).toEqual(['"ab"']);
+      expect(colored('comment')).toEqual(['# note']);
+      expect(colored('invalid')).toEqual([]);
+
+      await load('\x1e34\n\x1e"a\x1eb"\n');
+      await vi.waitFor(() => expect(colored('num')).toEqual(['34']));
+      expect(colored('str')).toEqual([]);
+      expect(colored('invalid')).not.toEqual([]);
+    });
+
     test('Compact indent ignores Keep blank lines between CBOR Sequence items', async () => {
       const raw = '{ "line": 1 }\n\n{ "line": 2 }';
       await uploadTo(

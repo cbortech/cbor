@@ -1,5 +1,9 @@
 /** CDN syntax highlighting; see token-highlight.ts. */
-import { tokenizeLenient, type TokenType } from '@cbortech/cbor/cdn';
+import {
+  tokenizeLenient,
+  type TokenizeLenientResult,
+  type TokenType,
+} from '@cbortech/cbor/cdn';
 import { tokenHighlighter } from './token-highlight';
 
 const TOKEN_CLASS: Partial<Record<TokenType, string>> = {
@@ -37,7 +41,27 @@ const TOKEN_CLASS: Partial<Record<TokenType, string>> = {
   ERROR: 'invalid',
 };
 
-export const cdnHighlight = tokenHighlighter(tokenizeLenient, (tok, add) => {
+const RS = '\x1e';
+
+/**
+ * Tokenize a CDN Sequence. Between its tokens, record separators (U+001E) are
+ * blank space to `fromCDNSeq()`, but not to `tokenizeLenient()`. Within a
+ * token they stay, as they are an error in most literals.
+ */
+function tokenizeSequence(text: string): TokenizeLenientResult {
+  if (!text.includes(RS)) return tokenizeLenient(text);
+  let blanked = '';
+  let end = 0;
+  for (const tok of tokenizeLenient(text.replaceAll(RS, ' ')).tokens) {
+    if (tok.type === 'ERROR') break;
+    blanked += text.slice(end, tok.offset).replaceAll(RS, ' ');
+    blanked += text.slice(tok.offset, tok.endOffset);
+    end = tok.endOffset;
+  }
+  return tokenizeLenient(blanked + text.slice(end).replaceAll(RS, ' '));
+}
+
+export const cdnHighlight = tokenHighlighter(tokenizeSequence, (tok, add) => {
   if (tok.type === 'APP_SEQUENCE' && tok.appPrefix !== undefined) {
     // Color the prefix (e.g. "same") as 'app' and the '<<' as 'punct',
     // so '<<' matches the closing '>>' (GT_GT → 'punct').
