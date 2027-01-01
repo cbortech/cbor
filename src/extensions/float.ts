@@ -48,7 +48,7 @@ function valueOf(bytes: Uint8Array): number {
   return bytes.length === 4 ? view.getFloat32(0) : view.getFloat64(0);
 }
 
-class CborFloatLiteral extends CborFloat {
+export class CborFloatLiteral extends CborFloat {
   /**
    * The bits of a NaN in hex, as a JS `number` loses its payload. Not a
    * `Uint8Array`, which can't be used if a `Proxy` wraps what it returns.

@@ -38,6 +38,7 @@ import {
 } from '../extensions/dt';
 import { ip } from '../extensions/ip';
 import { cri } from '../extensions/cri';
+import { float } from '../extensions/float';
 import { same } from '../extensions/same';
 import { createERefExtension } from '../extensions/eref';
 import { CDDL } from '../cddl';
@@ -2417,6 +2418,447 @@ describe('parseCDN — encoding indicators on app-sequences', () => {
     const n = parseCDN('same<<[1_1]>>_3', { extensions: [same] });
     expect(n.toCDN()).toBe('same<<[1_1]>>_3');
     expect(n.toCDN({ encodingIndicators: 'never' })).toBe('[1]');
+  });
+
+  // `always` shows what the indicator was applied to
+  test.each<[text: string, hex: string, always: string]>([
+    ['same<<<<1>>>>_1', '59000101', '<<1_i>>_1'],
+    ['same<<<<1>>>>_i', '4101', '<<1_i>>_i'],
+    ["same<<<<1>>, h'01'>>_0", '580101', '<<1_i>>_0'],
+    ['same<<<<>>>>_2', '5a00000000', '<<>>_2'],
+    // An indicator that the item has itself takes precedence
+    ['same<<<<1>>_0>>_1', '580101', '<<1_i>>_0'],
+    ["same<<h'01'_0>>_1", '580101', "h'01'_0"],
+    // So does an indefinite length
+    ["same<<(_ 'a')>>_1", '5f4161ff', "(_ 'a'_i)"],
+    ['same<<(_ "a"_0, "b")>>_i', '7f7801616162ff', '(_ "a"_0,"b"_i)'],
+    ["same<<''_>>_1", '5fff', "''_"],
+    ["ilbs<<'a'>>_1", '5f4161ff', "(_ 'a'_i)"],
+    ["ilts<<'a'>>_1", '7f6161ff', '(_ "a"_i)'],
+    ['same<<[_ 1]>>_1', '9f01ff', '[_ 1_i]'],
+    // Within the result of another extension
+    ['same<<same<<1>>>>_1', '190001', '1_1'],
+    ['same<<same<<same<<<<1>>>>>>>>_1', '59000101', '<<1_i>>_1'],
+    ['same<<same<<1>>_0>>_1', '1801', '1_0'],
+    ['same<<t1<<"a">>>>_1', '79000161', '"a"_1'],
+    ["same<<ilbs<<'a'>>>>_1", '5f4161ff', "(_ 'a'_i)"],
+  ])('%s', (text, hex, always) => {
+    const n = parseCDN(text, { extensions: [same] });
+    expect(toHex(n.toCBOR())).toBe(hex);
+    expect(n.toCDN()).toBe(text);
+    expect(n.toCDN({ encodingIndicators: 'always' })).toBe(always);
+  });
+
+  test("ilbs'a'_1 is indefinite, too", () => {
+    expect(toHex(parseCDN("ilbs'a'_1").toCBOR())).toBe('5f4161ff');
+    expect(toHex(parseCDN('ilts`a`_1').toCBOR())).toBe('7f6161ff');
+  });
+
+  test('an indicator that is too small for <<...>> in an app-sequence', () => {
+    const text = `same<<<<h'${'00'.repeat(23)}'>>>>`;
+    const violation = {
+      message: expect.stringContaining('does not fit in encoding indicator _i'),
+      offset: text.length,
+      endOffset: text.length + 2,
+    };
+    expect(() => parseCDN(`${text}_i`, { extensions: [same] })).toThrow(
+      expect.objectContaining(violation)
+    );
+    const warnings: ParseWarning[] = [];
+    const n = parseCDN(`${text}_i`, {
+      extensions: [same],
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings).toMatchObject([violation]);
+    expect(n.toCBOR()).toEqual(parseCDN(text, { extensions: [same] }).toCBOR());
+    expect(n.toCDN()).toBe(text);
+  });
+
+  // With `strict: false`. What is written has to be valid.
+  test.each<[text: string, expected: string]>([
+    ['same<<300>>_0', 'same<<300>>'],
+    ['same<<1>>_7', 'same<<1>>'],
+    ['same<<true>>_1', 'same<<true>>'],
+    ['same<<1.5>>_0', 'same<<1.5>>'],
+    ['same<<100(1)>>_i', 'same<<100(1)>>'],
+    ["float'3c00'_0", "float'3c00'"],
+    ["DT<<'1970-01-01T00:05:00Z'>>_5", "DT<<'1970-01-01T00:05:00Z'>>"],
+    ["DT'1970-01-01T00:05:00Z'_5", "DT'1970-01-01T00:05:00Z'"],
+    // It is within the source of another notation
+    ['same<<same<<300>>_0>>', 'same<<300>>'],
+    ['same<<[same<<300>>_0, 1]>>', '[same<<300>>,1]'],
+    ['same<<same<<300>>_0>>_2', '300_2'],
+    ['same<<same<<1.5>>_0>>_2', '1.5_2'],
+    ['same<<[300_0, 0x12c]>>', '[300,0x12c]'],
+    ['same<<<<300>>_7>>', '<<300>>'],
+    ["DT<<'1970-01-01T00:05:00Z'_7>>", "DT'1970-01-01T00:05:00Z'"],
+    ['1_7(0x12c)', '1(0x12c)'],
+    ['1(0x12c_0)', '1(0x12c)'],
+    ["same<<(_1 'a')>>_1", "(_ 'a')"],
+    ['same<<[(_0 "a"), 1]>>', '[(_ "a"),1]'],
+    ['same<<1_>>', '1'],
+    ['same<<[same<<2>>_, 1]>>', '[same<<2>>,1]'],
+    // These have an effect, or are valid without one
+    ['[300_0, same<<300>>_2]', '[300,same<<300>>_2]'],
+    ['same<<300_2>>_1', 'same<<300_2>>_1'],
+    ["same<<(_ 'a')>>_1", "same<<(_ 'a')>>_1"],
+  ])('an ignored indicator is not written: %s', (text, expected) => {
+    const extensions = [same, float];
+    const n = parseCDN(text, { extensions, strict: false, silent: true });
+    expect(n.toCDN({ preserveAll: true })).toBe(expected);
+    expect(parseCDN(expected, { extensions }).toCBOR()).toEqual(n.toCBOR());
+  });
+
+  test('an ignored indicator of a float within an app-sequence', () => {
+    const options = { extensions: [same], strict: false, silent: true };
+    expect(parseCDN('same<<1.5_0>>', options).toCDN()).toBe('1.5');
+  });
+
+  // Written on one line, these are without the app-sequence that has the
+  // indicator, which the source of the tag doesn't have
+  test.each([
+    ['1(300)', '1_1(300)', 'd9000119012c'],
+    ["52(h'01020304')", "52_1(h'01020304')", 'd900344401020304'],
+    ['99([-4,["a"]])', '99_1([-4,["a"]])', 'd900638223816161'],
+  ])('the indicator for the tag of %s is not lost', (tag, expected, hex) => {
+    const options = { extensions: [same] };
+    for (const item of [tag, `same<<${tag}>>`, `same<<same<<${tag}>>>>`]) {
+      const text = `same<<\n${item}\n>>_1`;
+      const n = parseCDN(text, options);
+      expect(toHex(n.toCBOR())).toBe(hex);
+      for (const preserve of [
+        { preserveAppPrefix: true },
+        { preserveAll: true },
+      ]) {
+        expect(n.toCDN(preserve)).toBe(expected);
+        expect(n.toCDN({ ...preserve, indent: 2 })).toBe(text);
+        expect(n.toCDN({ ...preserve, encodingIndicators: 'always' })).toMatch(
+          /^\d+_1\(/
+        );
+      }
+      expect(toHex(parseCDN(expected, options).toCBOR())).toBe(hex);
+      expect(toHex(parseCDN(n.toCDN(), options).toCBOR())).toBe(hex);
+    }
+  });
+
+  describe('extensions that return an item they were given', () => {
+    const opt: CborExtension = {
+      appStringPrefixes: ['opt'],
+      preserveAppSeqSource: 'optional',
+      parseAppSequence: (_prefix, items) => items[0]!,
+    };
+    const hold = (prefix: string, how: <T>(item: T) => T): CborExtension => ({
+      appStringPrefixes: [prefix],
+      parseAppSequence: (_prefix, items) => how(items[0]!),
+    });
+    const extensions = [
+      same,
+      float,
+      opt,
+      hold('seal', Object.seal),
+      hold('fix', Object.preventExtensions),
+    ];
+
+    test('the source has the indicator after a tag', () => {
+      const n = parseCDN('opt<<1(300)>>_1', { extensions });
+      expect(n.toCDN({ preserveAppPrefix: true })).toBe('opt<<1(300)>>_1');
+    });
+
+    // `opt` may have changed the inner `same`, so if an indicator in there was
+    // ignored, that is written without its source
+    test.each([
+      ['opt<<same<<300_0>>>>', '300'],
+      ['opt<<same<<300>>_0>>', '300'],
+      ['opt<<same<<1>>, 300_0>>_2', '1_2'],
+      ['opt<<same<<1>>, 300>>_2', '1_2'],
+      ['opt<<opt<<same<<1>>, 300_0>>_2>>', '1_2'],
+      ['opt<<same<<1.5>>>>', 'same<<1.5>>'],
+      ['opt<<same<<1.5>>>>_3', '1.5_3'],
+      ['opt<<seal<<1.5>>>>_3', '1.5_3'],
+      ['opt<<same<<1.5>>, 300_0>>_3', '1.5_3'],
+      ["opt<<float'3c00'>>_2", '1.0_2'],
+    ])('with an inner app-sequence: %s', (text, expected) => {
+      const n = parseCDN(text, { extensions, strict: false, silent: true });
+      expect(n.toCDN()).toBe(expected);
+      expect(parseCDN(expected, { extensions }).toCBOR()).toEqual(n.toCBOR());
+    });
+
+    test('an app-string for a float that has a source', () => {
+      const half: CborExtension = {
+        appStringPrefixes: ['half'],
+        preserveAppSeqSource: 'optional',
+        parseAppString: (_prefix, text) => {
+          const result = new CborFloat(Number(text));
+          result.ednSource = "float'3e00'";
+          return result;
+        },
+      };
+      const options = { extensions: [float, half] };
+      expect(parseCDN("half'1.5'", options).toCDN()).toBe("float'3e00'");
+      const n = parseCDN("half'1.5'_3", options);
+      expect(n.toCDN()).toBe('1.5_3');
+      expect(parseCDN(n.toCDN(), options).toCBOR()).toEqual(n.toCBOR());
+    });
+
+    describe('an item that the extension has kept', () => {
+      const returning = (item: CborItem): CborExtension => ({
+        appStringPrefixes: ['own'],
+        parseAppString: () => item,
+        parseAppSequence: () => item,
+      });
+      const parse = (text: string, item: CborItem) =>
+        parseCDN(text, { extensions: [same, returning(item)] });
+
+      test.each([
+        ['1', '[1_1,1_2]'],
+        ['-1', '[-1_1,-1_2]'],
+        ['"a"', '["a"_1,"a"_2]'],
+        ["'a'", "['a'_1,'a'_2]"],
+        ['[1]', '[[_1 1],[_2 1]]'],
+        ['{1: 2}', '[{_1 1:2},{_2 1:2}]'],
+        ['<<1>>', '[<<1>>_1,<<1>>_2]'],
+        ['100(1)', '[100_1(1),100_2(1)]'],
+        ['same<<1>>', '[1_1,1_2]'],
+        ['same<<same<<<<1>>>>>>', '[<<1>>_1,<<1>>_2]'],
+        ["DT'1970-01-01T00:00:01Z'"],
+        ["DT'1970-01-01T00:00:01.5Z'"],
+        ["dt'1970-01-01T00:00:01Z'"],
+        ["dt'1969-12-31T23:59:59Z'"],
+        ["IP'1.2.3.4'"],
+        ["ip'1.2.3.4'"],
+        ["IP'1.2.3.0/24'"],
+        ["ip'1.2.3.0/24'"],
+        ["CRI'https://a'"],
+        ["cri'https://a'"],
+        ['18446744073709551616'],
+        ['-18446744073709551617'],
+        ['...'],
+      ])('has each of the indicators: %s', (text, expected?: string) => {
+        const item = parseCDN(text, { extensions: [same] });
+        const [cbor, cdn] = [item.toCBOR(), item.toCDN()];
+        const n = parse('[own<<0>>_1, own<<0>>_2]', item);
+        const separate = [1, 2].map((width) =>
+          toHex(
+            parseCDN(`same<<${text}>>_${width}`, {
+              extensions: [same],
+            }).toCBOR()
+          )
+        );
+        expect(toHex(n.toCBOR())).toBe(`82${separate.join('')}`);
+        if (expected) expect(n.toCDN()).toBe(expected);
+        expect(toHex(parseCDN(n.toCDN()).toCBOR())).toBe(toHex(n.toCBOR()));
+        expect(item.toCBOR()).toEqual(cbor);
+        expect(item.toCDN()).toBe(cdn);
+      });
+
+      test('has each of the indicators: floats', () => {
+        for (const text of [
+          '1.5',
+          "float'3e00'",
+          "dt'1970-01-01T00:00:01.5Z'",
+        ]) {
+          const item = parseCDN(text);
+          const cbor = item.toCBOR();
+          const n = parse('[own<<0>>_2, own<<0>>_3]', item);
+          expect(toHex(n.toCBOR())).toBe('82fa3fc00000fb3ff8000000000000');
+          expect(item.toCBOR()).toEqual(cbor);
+        }
+      });
+
+      test('the width is checked each time', () => {
+        const item = parseCDN(`<<h'${'00'.repeat(23)}'>>`);
+        expect(() => parse('[own<<1>>_1, own<<1>>_i]', item)).toThrow(
+          CdnSyntaxError
+        );
+      });
+
+      test('the result of an earlier call stays as it was', () => {
+        const old = parseCDN('same<<1>>', { extensions: [same] });
+        expect(toHex(parse("own'x'_2", old).toCBOR())).toBe('1a00000001');
+        expect(toHex(parse("same<<own'x'>>_2", old).toCBOR())).toBe(
+          '1a00000001'
+        );
+        expect(toHex(old.toCBOR())).toBe('01');
+        expect(old.toCDN()).toBe('same<<1>>');
+      });
+
+      test('it can be one of the arguments', () => {
+        let kept: CborItem | undefined;
+        const keep: CborExtension = {
+          appStringPrefixes: ['keep'],
+          parseAppSequence: (_prefix, items) => (kept ??= items[0]!),
+        };
+        const n = parseCDN('[keep<<1>>_1, keep<<1>>_2]', {
+          extensions: [keep],
+        });
+        expect(n.toCDN()).toBe('[1_1,1_2]');
+        expect(toHex(kept!.toCBOR())).toBe('01');
+      });
+
+      test('it can be frozen', () => {
+        const n = parse(
+          '[own<<0>>_1, own<<0>>_2]',
+          Object.freeze(new CborUint(1n))
+        );
+        expect(n.toCDN()).toBe('[1_1,1_2]');
+      });
+
+      test('a source that was dropped for it is not used for the copy', () => {
+        const extensions = [
+          same,
+          returning(parseCDN('1.5')),
+          hold('any', (item) => item),
+        ];
+        const n = parseCDN('same<<any<<own<<1>>>>_7>>_2', {
+          extensions,
+          strict: false,
+          silent: true,
+        });
+        expect(n.toCDN()).toBe('1.5_2');
+        expect(toHex(n.toCBOR())).toBe('fa3fc00000');
+      });
+
+      test('without a change, it is in the result itself', () => {
+        for (const text of ['own<<0>>', 'own<<0>>_1', 'same<<own<<0>>>>_2']) {
+          const item = parseCDN('1_1');
+          const n = parse(text, item);
+          expect(n instanceof CborAppSeqResult ? n.inner : n).toBe(item);
+        }
+      });
+
+      test('a class of the extension is not copied', () => {
+        class Secret extends CborUint {
+          #secret = 7;
+          override _toCDN(): string {
+            return `${this.#secret}`;
+          }
+        }
+        const item = new Secret(1n);
+        const n = parse('own<<0>>_1', item);
+        expect(n).toBe(item);
+        expect(n.toCDN()).toBe('7');
+        expect(toHex(n.toCBOR())).toBe('190001');
+      });
+
+      test('the source of the copy is for what was read', () => {
+        const source = "DT'1970-01-01T00:00:01+00:00'";
+        const n = parseCDN(`any<<${source}>>_2`, {
+          extensions: [hold('any', (item) => item)],
+        }) as CborTag;
+        const options = { preserveAppPrefix: true };
+        expect(n.toCDN(options)).toBe(`${source}_2`);
+        (n as { content: CborItem }).content = new CborUint(2n);
+        expect(n.toCDN(options)).toBe("DT'1970-01-01T00:00:02Z'_2");
+      });
+
+      test('comments and warnings are only added to the copy', () => {
+        const item = parseCDN('/a/ 1', { preserveComments: true });
+        const before = JSON.stringify(item.comments);
+        const n = parseCDN('/b/ own<<0>>_1 /c/', {
+          extensions: [returning(item)],
+          preserveComments: true,
+        });
+        expect(n.comments!.leading).toHaveLength(2);
+        expect(JSON.stringify(item.comments)).toBe(before);
+      });
+    });
+
+    // These take no new properties
+    test.each([
+      ['seal<<100(1)>>_2', '100_2(1)'],
+      ['fix<<100(1)>>_2', '100_2(1)'],
+      ['seal<<1(300)>>_1', '1_1(300)'],
+      ['fix<<1(300)>>_1', '1_1(300)'],
+      ['seal<<same<<1>>>>_1', '1_1'],
+      ['seal<<same<<1.5>>>>_2', 'seal<<same<<1.5>>>>_2'],
+      ['seal<<same<<1(300)>>>>_1', '1_1(300)'],
+    ])('without new properties: %s', (text, expected) => {
+      for (const strict of [true, false]) {
+        const warnings: ParseWarning[] = [];
+        const n = parseCDN(text, {
+          extensions,
+          strict,
+          onWarning: (w) => warnings.push(w),
+        });
+        expect(warnings).toEqual([]);
+        expect(n.toCDN({ preserveAppPrefix: true })).toBe(expected);
+        expect(parseCDN(expected, { extensions }).toCBOR()).toEqual(n.toCBOR());
+      }
+    });
+  });
+
+  test('a source that is not used any more adds no visible property', () => {
+    const n = parseCDN('same<<same<<1(300)>>>>_1', { extensions: [same] });
+    const { inner } = n as CborAppSeqResult;
+    const plain = parseCDN('same<<1(300)>>', { extensions: [same] });
+    // Symbols, too
+    expect(Reflect.ownKeys({ ...inner })).toEqual(
+      Reflect.ownKeys({ ...plain })
+    );
+  });
+
+  // One that is within itself is an error, and not an endless loop
+  test.each([true, false])('a cyclic result with strict: %s', (strict) => {
+    const wrap: CborExtension = {
+      appStringPrefixes: ['wrap'],
+      parseAppSequence: (_prefix, items) => {
+        const inner = new CborAppSeqResult(items[0]!, 'a');
+        const outer = new CborAppSeqResult(inner, 'b');
+        return Object.assign(inner, { inner: outer });
+      },
+    };
+    const options = { extensions: [wrap], strict, silent: true };
+    const tooDeep = 'nested more than 512 levels deep';
+    expect(() => parseCDN('[wrap<<1>>]', options)).toThrow(tooDeep);
+    expect(() => parseCDN('[wrap<<1>>_1]', options)).toThrow(
+      strict ? 'is not applicable' : tooDeep
+    );
+  });
+
+  test.each(['true', 'null', 'simple(5)', 'same<<true>>'])(
+    'an indicator is still not applicable to %s',
+    (item) => {
+      expect(() =>
+        parseCDN(`same<<${item}>>_1`, { extensions: [same] })
+      ).toThrow('is not applicable');
+    }
+  );
+
+  // On one line, the source of the outer app-sequence can't be written. That of
+  // the inner one can, but doesn't have the indicator.
+  test.each<[inner: string, width: string, expected: string]>([
+    ['same<<1>>', '_1', '1_1'],
+    ['same<<same<<<<1>>>>>>', '_1', '<<1>>_1'],
+    ['t1<<"a">>', '_1', '"a"_1'],
+    ['wrap<<same<<1.5>>>>', '_2', '1.5_2'],
+    // Nothing is changed by these
+    ['same<<1_0>>', '_1', 'same<<1_0>>'],
+    ['same<<1>>_0', '_1', 'same<<1>>_0'],
+    ["ilbs<<'a'>>", '_1', "ilbs<<'a'>>"],
+  ])('the indicator after %s is not lost: %s', (inner, width, expected) => {
+    const wrap: CborExtension = {
+      appStringPrefixes: ['wrap'],
+      parseAppSequence: (_prefix, items) =>
+        new CborAppSeqResult(items[0]!, 'wrap<<same<<1.5>>>>'),
+    };
+    const options = { extensions: [same, wrap] };
+    const n = parseCDN(`same<<\n${inner}\n>>${width}`, options);
+    expect(n.toCDN()).toBe(expected);
+    expect(parseCDN(expected, options).toCBOR()).toEqual(n.toCBOR());
+    expect(n.toCDN({ indent: 2 })).toBe(`same<<\n${inner}\n>>${width}`);
+  });
+
+  test('comments in a source that is not used any more are kept', () => {
+    const options = { extensions: [same], preserveComments: true };
+    const write = (text: string) =>
+      (parseCDN(text, options) as CborAppSeqResult).inner.toCDN({
+        indent: 2,
+        preserveComments: true,
+      });
+    const inner = 'same<</* a */ 1 /* b */>>';
+    expect(write(`same<<${inner}>>`)).toBe(inner);
+    expect(write(`same<<${inner}>>_1`)).toBe('1_1 /* a */ /* b */');
   });
 });
 

@@ -189,12 +189,28 @@ function firstFrom(offsets: readonly number[], min: number): number {
   return low;
 }
 
+/** To be called for the `copy` of a node that has all properties of that. */
+export function copyHiddenValues(node: CborItem, copy: CborItem): void {
+  const encoding = withoutProperty.get(node);
+  if (encoding !== undefined) remember(copy, encoding);
+  for (const hidden of hiddenValues) {
+    const value = hidden.get(node);
+    if (value !== undefined) hidden.set(copy, value);
+  }
+}
+
+const hiddenValues: HiddenValue<unknown>[] = [];
+
 /** Something to remember about nodes, hidden like their encoding. */
 export class HiddenValue<T> {
   private readonly key = Symbol('hiddenValue');
 
   /** For nodes of extensions that take no new properties. */
   private readonly withoutProperty = new WeakMap<CborItem, T>();
+
+  constructor() {
+    hiddenValues.push(this as HiddenValue<unknown>);
+  }
 
   set(node: CborItem, value: T): void {
     node = nodeBehind(node);
