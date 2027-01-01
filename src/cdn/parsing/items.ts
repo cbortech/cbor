@@ -514,8 +514,10 @@ export class CDNParser {
     this._keepsSource(node, source);
   }
 
-  private _featuresOf(item: CborItem): AppSeqSourceFeatures | undefined {
-    return (this.state.literalFeatures ??= new LiteralFeatures()).of(item);
+  private _featuresOf(
+    items: readonly CborItem[]
+  ): AppSeqSourceFeatures | undefined {
+    return (this.state.literalFeatures ??= new LiteralFeatures()).ofAll(items);
   }
 
   /** To be called for the `result` that `ext` has returned. */
@@ -784,6 +786,7 @@ export class CDNParser {
     } else this.state.enter(tok, 3);
     this.t.consume();
     const items: CborItem[] = [];
+    const itemEnds: number[] = [];
     while (this.t.peek().type !== 'GT_GT') {
       if (this.t.peek().type === 'EOF') {
         this.t.throwHeldError();
@@ -801,6 +804,7 @@ export class CDNParser {
         }
       }
       items.push(this.parseValue());
+      itemEnds.push(this.t.lastEndOffset - tok.offset);
     }
     this.state.expect('GT_GT');
     const bracketsEnd = this.t.lastEndOffset;
@@ -872,15 +876,15 @@ export class CDNParser {
           tok.offset,
           bracketsEnd
         );
-        // Exact split point for adjustAppSeqIndicator to strip the
-        // sole inner item's own indicator by position rather than by
+        // Exact split points for adjustAppSeqIndicator to strip the
+        // indicators of the items by position rather than by
         // pattern-matching text near '>>' (which whitespace, a
-        // trailing comma, or a comment between the item and '>>'
+        // trailing comma, or a comment between an item and '>>'
         // would defeat).
-        if (items.length === 1) {
-          if (items[0].end !== undefined)
-            result.appSeqInnerEnd = items[0].end - tok.offset;
-          result.appSeqSourceFeatures = this._featuresOf(items[0]);
+        if (items.length > 0) {
+          result.appSeqInnerEnd =
+            itemEnds.length === 1 ? itemEnds[0]! : itemEnds;
+          result.appSeqSourceFeatures = this._featuresOf(items);
         }
       } else if (result instanceof CborFloat) {
         if (isStale) {
@@ -1103,7 +1107,7 @@ export class CDNParser {
               ];
               if (contentEdits === undefined)
                 result.appSeqEncodingEditsComplete = false;
-              result.appSeqSourceFeatures = this._featuresOf(content);
+              result.appSeqSourceFeatures = this._featuresOf([content]);
             }
           }
           if (setupWarnings.length > 0) {
