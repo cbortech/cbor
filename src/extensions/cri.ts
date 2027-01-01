@@ -27,6 +27,8 @@
  *   fragment  = text
  *   discard   = uint — number of path segments to remove from base before appending
  *               (1 = same directory, 2 = one level up "../", N = (N-1) levels up)
+ * A path never has "." or ".." as a segment (§2.1, §2.3): they are resolved as far
+ * as possible, and the rest is the discard count.
  * Any text but the scheme-name is an array of text and byte strings instead if it
  * has percent-encoded bytes that aren't UTF-8 (`TextOrPet`).
  *
@@ -87,6 +89,12 @@ const SCHEME_ID_BY_NAME = new Map<string, bigint>([
 const SCHEME_NAME_BY_ID = new Map<bigint, string>(
   [...SCHEME_ID_BY_NAME.entries()].map(([name, id]) => [id, name])
 );
+
+/**
+ * The largest discard count (§5.1). Each level takes a `../` in a URI, so a few
+ * bytes of CBOR could otherwise ask for gigabytes of text.
+ */
+const MAX_DISCARD = 127n;
 
 // ─── Percent-encoding helpers ─────────────────────────────────────────────────
 
@@ -374,9 +382,63 @@ function criAuthorityToUri(auth: CborArray): string {
 
 // ─── CRI array ↔ URI string ───────────────────────────────────────────────────
 
-/** Parse the path after its leading `/`, if it has one. */
-function _parsePath(path: string): TextOrPet[] {
-  return path.split('/').map((s) => pctDecode(s, isPathAllowed));
+// Dot segments mean the same if they are percent-encoded (RFC 3986 §2.3)
+const DOT_RE = /^(?:\.|%2e)$/i;
+const DOT_DOT_RE = /^(?:\.|%2e){2}$/i;
+
+/**
+ * Parse a path without its leading `/`, and resolve the dot segments in it.
+ * `excess` counts the ".." that had no segment before them to remove.
+ */
+function _parsePath(path: string): { segments: TextOrPet[]; excess: number } {
+  const segments: string[] = [];
+  let excess = 0;
+  let endsWithDots = false;
+  for (const segment of path.split('/')) {
+    const isDotDot = DOT_DOT_RE.test(segment);
+    endsWithDots = isDotDot || DOT_RE.test(segment);
+    if (!endsWithDots) segments.push(segment);
+    else if (isDotDot && segments.pop() === undefined) excess++;
+  }
+  // "a/." and "a/b/.." are the directory "a/"
+  if (endsWithDots) segments.push('');
+  return {
+    segments: segments.map((s) => pctDecode(s, isPathAllowed)),
+    excess,
+  };
+}
+
+/** Parse a path that starts with `/`, where excess ".." have no effect. */
+function _parseRootedPath(path: string, hasAuthority: boolean): TextOrPet[] {
+  const { segments } = _parsePath(path.slice(1));
+  // §2.3: the "//" would start an authority. Only dot segments lead to this.
+  if (!hasAuthority && segments.length > 1) {
+    const [first] = segments;
+    if (first instanceof CborTextString && first.value === '')
+      throw new SyntaxError(
+        `cri: a path without an authority must not start with "//" after removing dot segments: ${JSON.stringify(path)}`
+      );
+  }
+  return segments;
+}
+
+/**
+ * Resolve the dot segments that are special in a path after a scheme without a
+ * leading `/` (RFC 3986 §5.2.4): those at the start are dropped, and a ".." that
+ * removes the first segment leaves the `/` after it, so `a/../b` becomes `/b`.
+ */
+function _normalizeRootlessPath(path: string): string {
+  const segments = path.split('/');
+  const isDots = (s: string) => DOT_RE.test(s) || DOT_DOT_RE.test(s);
+  let start = 0;
+  while (start < segments.length && isDots(segments[start])) start++;
+  let depth = 0;
+  for (let i = start; i < segments.length; i++) {
+    if (!isDots(segments[i])) depth++;
+    else if (DOT_DOT_RE.test(segments[i]) && --depth === 0)
+      return '/' + segments.slice(i + 1).join('/');
+  }
+  return segments.slice(start).join('/');
 }
 
 /**
@@ -393,7 +455,7 @@ function _parseHierarchicalPart(rest: string): {
   let pathSegments: TextOrPet[];
   if (slashIdx >= 0) {
     authStr = afterSlashes.slice(0, slashIdx);
-    pathSegments = _parsePath(afterSlashes.slice(slashIdx + 1));
+    pathSegments = _parseRootedPath(afterSlashes.slice(slashIdx), true);
   } else {
     authStr = afterSlashes;
     pathSegments = [];
@@ -411,7 +473,7 @@ function _parseHierarchicalPart(rest: string): {
  *   Relative-path ref:  foo, ../bar               → [uint(discard), path, ...]
  *   Same-document ref:  #frag, ?q=1, (empty)      → [0, null, ...] or []
  *
- * Trailing defaults are left out.
+ * Trailing defaults are left out, and dot segments are resolved.
  */
 function uriToCriItems(str: string): CborItem[] {
   // ── 1. Fragment ────────────────────────────────────────────────────────────
@@ -455,16 +517,21 @@ function uriToCriItems(str: string): CborItem[] {
       const { authority, pathSegments } = _parseHierarchicalPart(hierPart);
       items.push(authority);
       path = pathSegments;
-    } else if (hierPart.startsWith('/')) {
-      items.push(CborSimple.NULL);
-      path = _parsePath(hierPart.slice(1));
-    } else if (hierPart === '') {
-      // `true` requires a path (§2.3). `null` is the default, left out at the end
-      if (query !== null || fragment !== null) items.push(CborSimple.NULL);
-      path = [];
     } else {
-      items.push(CborSimple.TRUE);
-      path = _parsePath(hierPart);
+      const hierPath = hierPart.startsWith('/')
+        ? hierPart
+        : _normalizeRootlessPath(hierPart);
+      if (hierPath.startsWith('/')) {
+        items.push(CborSimple.NULL);
+        path = _parseRootedPath(hierPath, false);
+      } else if (hierPath === '') {
+        // `true` requires a path (§2.3). `null` is the default, left out at the end
+        if (query !== null || fragment !== null) items.push(CborSimple.NULL);
+        path = [];
+      } else {
+        items.push(CborSimple.TRUE);
+        path = _parsePath(hierPath).segments;
+      }
     }
   } else if (rest.startsWith('//')) {
     // Network-path reference: //authority/path
@@ -474,48 +541,31 @@ function uriToCriItems(str: string): CborItem[] {
   } else if (rest.startsWith('/')) {
     // Absolute-path reference: /path
     items.push(CborSimple.TRUE);
-    path = _parsePath(rest.slice(1));
+    path = _parseRootedPath(rest, false);
   } else if (rest === '') {
     // Same-document reference (only query/fragment differ from base)
     items.push(new CborUint(0n));
     path = [];
   } else {
-    // Relative-path reference: count leading ../ sequences
-    let discard = 1n;
-    let pathRest = rest;
-    let hasDotSlash = false;
-    if (pathRest.startsWith('./')) {
-      hasDotSlash = true;
-      pathRest = pathRest.slice(2);
-    }
-    while (pathRest.startsWith('../')) {
-      discard++;
-      pathRest = pathRest.slice(3);
-    }
-    // Handle lone '..' or '.' at end
-    if (pathRest === '..') {
-      discard++;
-      pathRest = '';
-    } else if (pathRest === '.') {
-      pathRest = '';
-    }
+    // Relative-path reference
     // RFC 3986 §3.3 path-noscheme: the first segment of a relative-path reference
-    // must not contain ':' unless the path was explicitly prefixed with "./"
-    // (which disambiguates it from a scheme). Without "./" the colon makes the
-    // reference look like an absolute URI to parsers, and is most likely a typo.
-    // This check applies only when discard=1 (same-directory) and no "./" was given.
-    // For discard≥2 (e.g. "../foo:bar") the leading "../" already disambiguates.
-    if (discard === 1n && !hasDotSlash && pathRest !== '') {
-      const firstSeg = pathRest.split('/')[0];
-      if (firstSeg.includes(':'))
-        throw new SyntaxError(
-          `cri: invalid relative-path reference — first segment must not contain ':' without a './' prefix (RFC 3986 §3.3): ${JSON.stringify(str)}`
-        );
-    }
+    // must not contain ':', which would make the reference look like an absolute
+    // URI to parsers, and is most likely a typo. A segment before it, such as in
+    // "./foo:bar" or "../foo:bar", disambiguates it from a scheme.
+    if (rest.split('/', 1)[0].includes(':'))
+      throw new SyntaxError(
+        `cri: invalid relative-path reference — first segment must not contain ':' without a './' prefix (RFC 3986 §3.3): ${JSON.stringify(str)}`
+      );
+    const { segments, excess } = _parsePath(rest);
+    const discard = BigInt(excess + 1);
+    if (discard > MAX_DISCARD)
+      throw new SyntaxError(
+        `cri: discard count ${discard} exceeds ${MAX_DISCARD}`
+      );
     items.push(new CborUint(discard));
     // Never empty: "../" goes to a directory, and its path ends with a "/". So
     // an empty segment has to replace the last one that is not discarded.
-    path = _parsePath(pathRest);
+    path = segments;
   }
 
   // ── 4. The sections after that, up to the last one that is set ─────────────
@@ -564,12 +614,6 @@ function _criSuffix(
       : '#' + encodeTextOrPet(fragment, isFragmentAllowed))
   );
 }
-
-/**
- * The largest discard count to spell out. Each level takes a `../`, so a few
- * bytes of CBOR could otherwise ask for gigabytes of text.
- */
-const MAX_DISCARD = 127n;
 
 /**
  * Convert CRI array items → URI string.
