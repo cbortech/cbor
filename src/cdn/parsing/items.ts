@@ -542,6 +542,10 @@ export class CDNParser {
     const names = eRefExtension && eRefNames.get(eRefExtension);
     const unreadable: Unreadable = {
       canRead: (prefix) => isReadBy(extByPrefix.get(prefix), prefix),
+      hasReader: (prefix, isSequence) => {
+        const ext = extByPrefix.get(prefix);
+        return !!(isSequence ? ext?.parseAppSequence : ext?.parseAppString);
+      },
       canReadRef: (name, value) => names?.get(name) === value,
       canReadUnresolved: (prefix) =>
         unresolvedExtension === 'cpa999' && !extByPrefix.has(prefix),

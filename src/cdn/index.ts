@@ -9,9 +9,9 @@
  * result has its own dedicated notation (regenerated from a resolved value,
  * the way `dt'...'`/`ip'...'`/`cri'...'` do) can support `preserveAppSeqSource`
  * too, instead of always discarding the original `` prefix`...` ``,
- * non-canonical `prefix'...'`, or raw-tag `N(...)` source spelling. See the
- * `dt`/`ip`/`cri` extension sources for the pattern these are meant to be
- * used in.
+ * non-canonical `prefix'...'`, or raw-tag `N(...)` source spelling.
+ * `renderAppLiteral()` does all of that; the functions it is made of are there
+ * for notations that it doesn't fit.
  */
 
 import { Tokenizer, type Token, type EdnComment } from './tokenizer';
@@ -21,6 +21,7 @@ import { readTokens, readTokensLenient } from '../utils/tokenize';
 export type { Token, TokenType, EdnComment } from './tokenizer';
 export { CdnSyntaxError } from './errors';
 
+export { renderAppLiteral, type AppLiteralNotation } from './extension-literal';
 export {
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,

@@ -37,6 +37,11 @@ export const NO_EXTENSION_LITERAL: unique symbol = Symbol('noExtensionLiteral');
 export interface Unreadable {
   /** Whether an extension of the library reads what it writes as `prefix'...'`. */
   canRead: (prefix: string) => boolean;
+  /**
+   * Whether any extension reads `prefix<<...>>`, if `isSequence`, or else
+   * `prefix'...'`. It can have a method for only one of them.
+   */
+  hasReader: (prefix: string, isSequence: boolean) => boolean;
   /** Whether `e'name'` is `value`, which depends on the schema. */
   canReadRef: (name: string, value: bigint) => boolean;
   /**
@@ -184,6 +189,19 @@ export function canWritePrefix(
   prefix: string
 ): boolean {
   return unreadableFor(options)?.canRead(prefix) !== false;
+}
+
+/**
+ * Whether the class of another extension can write `prefix'...'` with these
+ * options, or `prefix<<...>>` if `isSequence`. That is for its own prefix, of
+ * which the library knows nothing.
+ */
+export function hasReaderFor(
+  options: object | undefined,
+  prefix: string,
+  isSequence: boolean
+): boolean {
+  return unreadableFor(options)?.hasReader(prefix, isSequence) !== false;
 }
 
 /** Whether `node` can be written as `e'...'` with these options. */

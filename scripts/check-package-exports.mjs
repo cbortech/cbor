@@ -34,10 +34,12 @@ const cdn = await import('@cbortech/cbor/cdn');
 assert.equal(typeof cdn.tokenize, 'function');
 assert.equal(typeof cdn.tokenizeLenient, 'function');
 assert.equal(typeof cdn.CdnSyntaxError, 'function');
+assert.equal(typeof cdn.renderAppLiteral, 'function');
 assert.equal('Tokenizer' in cdn, false);
 
 const cdnCjs = require('@cbortech/cbor/cdn');
 assert.equal(typeof cdnCjs.tokenizeLenient, 'function');
+assert.equal(typeof cdnCjs.renderAppLiteral, 'function');
 
 assert.equal(existsSync('dist/cddl/index.d.ts'), true);
 

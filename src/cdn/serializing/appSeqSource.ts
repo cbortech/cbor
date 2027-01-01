@@ -368,13 +368,21 @@ export function adjustAppSeqIndicator(
  * @param indicator - The encoding indicator to put behind the notation.
  * @param literal - The notation without the indicator; `undefined` if the
  *   node has a content that it can't stand for.
+ * @param canWrite - Whether what `literal()` returns can be read back, going by
+ *   its prefix and whether that is followed by `<<`. It is another function for
+ *   the extensions of others: see `extension-literal.ts`.
  */
 export function renderAppLiteral(
   node: CborItem,
   options: ToCDNOptions | undefined,
   tagSource: string | undefined,
   indicator: () => string,
-  literal: () => string | undefined
+  literal: () => string | undefined,
+  canWrite: (
+    options: ToCDNOptions | undefined,
+    prefix: string,
+    isSequence: boolean
+  ) => boolean = canWritePrefix
 ): string | undefined {
   if (options?.appPrefix === false) return undefined;
   const source = node.appSeqSource;
@@ -411,7 +419,10 @@ export function renderAppLiteral(
       const text = literal();
       if (text === undefined) return undefined;
       const prefix = /^[^'`<]*/.exec(text)![0];
-      return canWritePrefix(options, prefix) ? text + indicator() : undefined;
+      const isSequence = text[prefix.length] === '<';
+      return canWrite(options, prefix, isSequence)
+        ? text + indicator()
+        : undefined;
     }
   }
 }
