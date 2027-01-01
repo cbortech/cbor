@@ -4,7 +4,7 @@
 
 import type { CborItem } from '../../ast/CborItem';
 import type { CborTag } from '../../ast/CborTag';
-import { checkedDepth } from '../../ast/nesting';
+import { checkedLimit } from '../../ast/nesting';
 import { OPTION_NAMES, ownOptions } from '../../utils/options';
 
 export interface ValidateOptions {
@@ -15,7 +15,12 @@ export interface ValidateOptions {
    * Anything but a non-negative integer is a `RangeError`.
    */
   maxDepth?: number;
-  /** Total backtracking step budget (default 1e6). */
+  /**
+   * Total backtracking step budget (default 1e6). `Infinity` means no limit:
+   * with some schemas, validation can then take very long, even for a small
+   * item.
+   * Anything but a non-negative integer or `Infinity` is a `RangeError`.
+   */
   maxSteps?: number;
   /** Feature names accepted by the `.feature` control operator. */
   features?: string[];
@@ -51,14 +56,24 @@ export interface ItemValidateOptions extends ValidateOptions {
  * be no limit.
  */
 export function maxTypeDepthOf(options: ValidateOptions | undefined): number {
-  return checkedDepth(options?.maxDepth, 256, 'maxDepth of CDDL validation');
+  return checkedLimit(options?.maxDepth, 256, 'maxDepth of CDDL validation');
+}
+
+/** The `maxSteps` that `options` ask for. A `NaN` would be no limit, too. */
+export function maxStepsOf(options: ValidateOptions | undefined): number {
+  return checkedLimit(
+    options?.maxSteps,
+    1_000_000,
+    'maxSteps of CDDL validation',
+    true
+  );
 }
 
 /** Also the internal one, which a `validate()` of a schema can pass on. */
 const NAMES = [...OPTION_NAMES.cddlValidate, 'maxItemDepth'] as const;
 
 /**
- * `options` as they are now, with a `maxDepth` that has been checked. The entry
+ * `options` as they are now, with limits that have been checked. The entry
  * points call this before they look at any input, and validate with the result
  * only: a getter can return something else the next time, and an extension can
  * change the options while the input is read.
@@ -96,6 +111,7 @@ export function settledCopy(
 
 function checked<T extends ValidateOptions>(settled: T): T {
   maxTypeDepthOf(settled);
+  maxStepsOf(settled);
   if (settled.features) settled.features = [...settled.features];
   return settled;
 }

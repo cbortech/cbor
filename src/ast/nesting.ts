@@ -29,24 +29,27 @@ const DEFAULT_MAX_DEPTH = 512;
  * before anything else: with a `NaN`, for example, there would be no limit.
  */
 export function maxDepthOf(options: { maxDepth?: number } | undefined): number {
-  return checkedDepth(options?.maxDepth, DEFAULT_MAX_DEPTH, 'maxDepth');
+  return checkedLimit(options?.maxDepth, DEFAULT_MAX_DEPTH, 'maxDepth');
 }
 
 /**
- * The limit that `depth` stands for: `byDefault` if there is none. Anything
- * that isn't a limit is a `RangeError`, which calls it `name`.
+ * The limit that `limit` stands for: `byDefault` if there is none. Anything
+ * that isn't a limit is a `RangeError`, which calls it `name`. `Infinity` is
+ * one only if `canBeInfinite`: not for what the call stack has to take.
  */
-export function checkedDepth(
-  depth: unknown,
+export function checkedLimit(
+  limit: unknown,
   byDefault: number,
-  name: string
+  name: string,
+  canBeInfinite = false
 ): number {
-  if (depth === undefined) return byDefault;
-  if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 0)
+  if (limit === undefined) return byDefault;
+  if (canBeInfinite && limit === Infinity) return limit;
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0)
     throw new RangeError(
-      `${name} must be a non-negative integer, not ${describe(depth)}`
+      `${name} must be a non-negative integer${canBeInfinite ? ' or Infinity' : ''}, not ${describe(limit)}`
     );
-  return depth;
+  return limit;
 }
 
 /** `value` for a message. Not every object can be converted to a string. */

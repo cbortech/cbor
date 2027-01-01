@@ -936,6 +936,66 @@ describe('validate: maxDepth', () => {
   });
 });
 
+describe('validate: maxSteps', () => {
+  test.each([
+    ...[NaN, 1.5, -1, -Infinity].map((n) => [String(n), n]),
+    ['"3"', '3'],
+    ['"Infinity"', 'Infinity'],
+    ['null', null],
+    ['false', false],
+    ['3n', 3n],
+    ['an object', Object.create(null)],
+  ] as [string, number][])(
+    'has to be a non-negative integer or Infinity, not %s',
+    (shown, maxSteps) => {
+      const message = `maxSteps of CDDL validation must be a non-negative integer or Infinity, not ${shown}`;
+      const schema = CDDL.compile('a = int');
+      // Also if the input is invalid
+      for (const input of ['1', '[', Uint8Array.of(1), Uint8Array.of(0x81)]) {
+        const run = () => schema.validate(input, { maxSteps });
+        expect(run).toThrow(RangeError);
+        expect(run).toThrow(message);
+      }
+    }
+  );
+
+  test('is read once', () => {
+    let reads = 0;
+    class Options {
+      get maxSteps() {
+        return ++reads === 1 ? 0 : 256;
+      }
+    }
+    const { errors } = CDDL.compile('r = int').validate('1', new Options());
+    expect(errors[0]!.message).toContain('step budget of 0 exceeded');
+    expect(reads).toBe(1);
+  });
+
+  test('any other limit is still possible', () => {
+    const schema = CDDL.compile('a = [* int]');
+    for (const maxSteps of [0, 1, 5]) {
+      const { valid, errors } = schema.validate('[1, 2, 3, 4, 5, 6]', {
+        maxSteps,
+      });
+      expect(valid).toBe(false);
+      expect(errors[0]!.message).toContain(
+        `step budget of ${maxSteps} exceeded`
+      );
+    }
+  });
+
+  test('is 1,000,000 by default, and Infinity is no limit', () => {
+    const ones = Array.from({ length: 400_000 }, () => 1);
+    const item = CBOR.fromCDN(`[${ones.join(',')}]`);
+    const schema = CDDL.compile('a = [* int]');
+    for (const options of [undefined, {}, { maxSteps: undefined }]) {
+      const { errors } = schema.validate(item, options);
+      expect(errors[0]!.message).toContain('step budget of 1000000 exceeded');
+    }
+    expect(schema.validate(item, { maxSteps: Infinity }).valid).toBe(true);
+  });
+});
+
 describe('validate: types in parentheses', () => {
   const parens = (n: number, type: string, choice = '') =>
     '('.repeat(n) + type + `${choice})`.repeat(n);

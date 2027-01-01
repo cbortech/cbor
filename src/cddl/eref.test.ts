@@ -2262,5 +2262,8 @@ describe('annotateERefKeys(): options to validate with', () => {
     const run = () =>
       annotateERefKeys(CBOR.fromCDN('1'), schema, { maxDepth: NaN });
     expect(run).toThrow(RangeError);
+    const steps = () =>
+      annotateERefKeys(CBOR.fromCDN('1'), schema, { maxSteps: NaN });
+    expect(steps).toThrow(RangeError);
   });
 });

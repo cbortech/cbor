@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { CBOR, CddlMismatchError } from './index';
 import type { FromCDNOptions, FromJSOptions } from './index';
+import { CborUint } from './ast/index';
 import { CDDL, CddlSyntaxError, CddlSemanticError } from './cddl/index';
 
 const PERSON_CDDL = 'person = { name: tstr, ? age: uint }';
@@ -187,7 +188,7 @@ describe('cddl option', () => {
     });
   });
 
-  describe('maxDepth in cddlValidationOptions', () => {
+  describe('limits in cddlValidationOptions', () => {
     type Options = FromCDNOptions & FromJSOptions;
     const ONE = Uint8Array.of(1);
     const replacer = (_: unknown, value: unknown) => value;
@@ -229,7 +230,7 @@ describe('cddl option', () => {
     ];
 
     test.each([...entries, ...unreadable])(
-      'has to be a non-negative integer: %s',
+      'maxDepth has to be a non-negative integer: %s',
       (_, run) => {
         for (const maxDepth of [NaN, 1.5, -1, Infinity, '3', null]) {
           const options = {
@@ -243,6 +244,32 @@ describe('cddl option', () => {
         }
       }
     );
+
+    test.each([...entries, ...unreadable])(
+      'maxSteps has to be a non-negative integer or Infinity: %s',
+      (_, run) => {
+        for (const maxSteps of [NaN, 1.5, -1, -Infinity, '3', null]) {
+          const options = {
+            cddl: 'r = int',
+            cddlValidationOptions: { maxSteps: maxSteps as number },
+          };
+          expect(() => run(options)).toThrow(RangeError);
+          expect(() => run(options)).toThrow(
+            /^maxSteps of CDDL validation must be/
+          );
+        }
+      }
+    );
+
+    test.each(entries)('maxSteps is used: %s', (_, run) => {
+      const withSteps = (maxSteps: number) =>
+        outcome(() =>
+          run({ cddl: 'r = int', cddlValidationOptions: { maxSteps } })
+        );
+      expect(withSteps(0)).toContain('step budget of 0 exceeded');
+      expect(withSteps(Infinity)).toBe(withSteps(1000));
+      expect(withSteps(Infinity)).not.toContain('step budget');
+    });
 
     test.each(entries)('is read once: %s', (_, run) => {
       for (const later of [256, NaN]) {
@@ -310,9 +337,11 @@ describe('cddl option', () => {
     });
 
     test('is ignored without the cddl option', () => {
-      const options = { cddlValidationOptions: { maxDepth: NaN } };
-      expect(CBOR.parse('1', options)).toBe(1);
-      expect(CBOR.validate(ONE, options).valid).toBe(true);
+      for (const limit of [{ maxDepth: NaN }, { maxSteps: NaN }]) {
+        const options = { cddlValidationOptions: limit };
+        expect(CBOR.parse('1', options)).toBe(1);
+        expect(CBOR.validate(ONE, options).valid).toBe(true);
+      }
     });
   });
 
@@ -696,17 +725,44 @@ describe('cddl option', () => {
     });
   });
 
-  test('maxDepth is not taken for a method', () => {
-    const maxDepth = Object.assign(() => 1, { bind: () => 256 }) as unknown;
-    class Options {
-      maxDepth = maxDepth as number;
+  test.each(['maxDepth', 'maxSteps'])(
+    '%s is not taken for a method',
+    (name) => {
+      const limit = Object.assign(() => 1, { bind: () => 256 });
+      class Options {
+        constructor() {
+          Object.assign(this, { [name]: limit });
+        }
+      }
+      const message = /^max.* must be .*, not a function$/;
+      expect(() =>
+        CDDL.compile('r = int').validate('1', new Options())
+      ).toThrow(message);
+      const options = { cddl: 'r = int', cddlValidationOptions: new Options() };
+      expect(() => CBOR.fromCDN('1', options)).toThrow(message);
     }
-    const message = 'non-negative integer, not a function';
-    expect(() => CDDL.compile('r = int').validate('1', new Options())).toThrow(
-      message
-    );
-    const options = { cddl: 'r = int', cddlValidationOptions: new Options() };
-    expect(() => CBOR.fromCDN('1', options)).toThrow(message);
+  );
+
+  test('maxSteps() of options for something else is a method', () => {
+    class Options {
+      #budget = 42;
+      maxSteps = function (this: Options) {
+        return this.#budget;
+      };
+      extensions = [
+        {
+          fromJS: (_: unknown, options: unknown) =>
+            new CborUint(BigInt((options as Options).maxSteps())),
+        },
+      ];
+    }
+    const options = new Options();
+    const defaults = new CBOR(options);
+    expect(CBOR.fromJS(1, options).toCDN()).toBe('42');
+    expect(CBOR.encode(1, options)).toEqual(Uint8Array.of(0x18, 42));
+    expect(CBOR.stringify(1, options)).toBe('42');
+    expect(defaults.stringify(1)).toBe('42');
+    expect(new CBOR().stringify(1, options)).toBe('42');
   });
 
   test('CBOR.validate() passes maxDepth on as it is given', () => {
