@@ -181,6 +181,42 @@ describe('tokenizeLenient', () => {
   });
 });
 
+describe('the sequence option', () => {
+  const sequence = true;
+
+  test('takes record separators between tokens as blank space', () => {
+    const text = '\x1e1\n\x1e[2,\x1e"a"] # b\x1ec\n\x1e';
+    const blanked = tokenize(' 1\n [2, "a"] # b\x1ec\n ');
+    expect(tokenize(text, { sequence })).toEqual(blanked);
+    expect(tokenizeLenient(text, { sequence })).toEqual(blanked);
+  });
+
+  test.each(['"a\x1eb"', "'a\x1eb'", '`a\x1eb`', "h'00\x1e01'", "dt'\x1e'"])(
+    'leaves them an error within a literal: %j',
+    (literal) => {
+      const text = `\x1e1\x1e${literal}`;
+      expect(() => tokenize(text, { sequence })).toThrow(CdnSyntaxError);
+      const { tokens, error } = tokenizeLenient(text, { sequence });
+      expect(error).toBeInstanceOf(CdnSyntaxError);
+      expect(tokens.map((t) => [t.type, t.offset, t.endOffset])).toEqual([
+        ['INTEGER', 1, 2],
+        ['ERROR', 2, text.length],
+      ]);
+      expect(() => [...CBOR.fromCDNSeq(text)]).toThrow(error!.message);
+    }
+  );
+
+  test('is off by default: they are an error, as for fromCDN()', () => {
+    for (const options of [undefined, {}, { sequence: false }]) {
+      expect(() => tokenize('1\x1e2', options)).toThrow(CdnSyntaxError);
+      const { tokens, error } = tokenizeLenient('1\x1e2', options);
+      expect(tokens.map((t) => t.raw)).toEqual(['1', '\x1e2']);
+      expect(error).toMatchObject({ offset: 1, line: 1, column: 2 });
+    }
+    expect(() => CBOR.fromCDN('1\x1e2')).toThrow(CdnSyntaxError);
+  });
+});
+
 describe('CdnSyntaxError from the parser', () => {
   test('fromCDN throws CdnSyntaxError with the offending token position', () => {
     let caught: unknown;

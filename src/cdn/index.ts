@@ -32,6 +32,14 @@ export {
   canonicalEncodingWidth,
 } from './serializing/indicators';
 
+export interface TokenizeOptions {
+  /**
+   * Read the text as a CDN Sequence, the way `CBOR.fromCDNSeq()` does: record
+   * separators (U+001E, RFC 7464) between tokens are blank space, not errors.
+   */
+  sequence?: boolean;
+}
+
 export interface TokenizeResult {
   /** Scanned tokens in source order, excluding the final EOF token. */
   tokens: Token[];
@@ -51,8 +59,11 @@ export interface TokenizeLenientResult extends TokenizeResult {
 /**
  * Tokenize CDN text. Throws {@link CdnSyntaxError} on invalid input.
  */
-export function tokenize(text: string): TokenizeResult {
-  return readTokens(new Tokenizer(text));
+export function tokenize(
+  text: string,
+  options?: TokenizeOptions
+): TokenizeResult {
+  return readTokens(new Tokenizer(text, { skipRS: options?.sequence }));
 }
 
 /**
@@ -61,6 +72,10 @@ export function tokenize(text: string): TokenizeResult {
  * remainder of the input is covered by a single synthetic `ERROR` token and
  * the failure is reported in `error`.
  */
-export function tokenizeLenient(text: string): TokenizeLenientResult {
-  return readTokensLenient(new Tokenizer(text), text, CdnSyntaxError);
+export function tokenizeLenient(
+  text: string,
+  options?: TokenizeOptions
+): TokenizeLenientResult {
+  const tokenizer = new Tokenizer(text, { skipRS: options?.sequence });
+  return readTokensLenient(tokenizer, text, CdnSyntaxError);
 }

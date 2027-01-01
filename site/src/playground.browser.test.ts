@@ -286,7 +286,7 @@ describe('playground', () => {
       byId('format-btn').click();
       expect(cmText('editor')).toBe('# a\n\n// b\n/ c /');
 
-      // A record separator is blank space, but not for the tokenizer
+      // A record separator is blank space
       const separated = '\x1e# a\n\x1e# b';
       await uploadTo(
         'cdn-import-input',

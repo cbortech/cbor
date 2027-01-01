@@ -216,9 +216,8 @@ function formatComments(
   const placeholder = 'null';
   let cdn = '';
   let prevEnd: number | null = null;
-  // Blank space in a sequence, but not for the tokenizer
-  const scanned = text.replaceAll('\x1e', ' ');
-  for (const { start, end } of tokenizeLenient(scanned).comments) {
+  const { comments } = tokenizeLenient(text, { sequence: true });
+  for (const { start, end } of comments) {
     const comment = CBOR.fromCDN(`${text.slice(start, end)}\n${placeholder}`, {
       preserveComments: true,
     })
@@ -227,7 +226,8 @@ function formatComments(
       .trimEnd();
     if (comment === '') continue; // Not to be written with these options
     if (prevEnd !== null) {
-      const between = scanned.slice(prevEnd, start);
+      // Record separators are blank space in a sequence
+      const between = text.slice(prevEnd, start).replaceAll('\x1e', ' ');
       cdn += preserveBlankLines && BLANK_LINE_RE.test(between) ? '\n\n' : '\n';
     }
     cdn += comment;
