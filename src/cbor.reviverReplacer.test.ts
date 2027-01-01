@@ -16,6 +16,7 @@ import { CBOR } from './cbor';
 import { fromJS } from './js/fromJS';
 import { MapEntries } from './mapEntries';
 import { Tag } from './tag';
+import type { CborExtension, FromJSOptions } from './types';
 
 // ─── reviver — entry points ───────────────────────────────────────────────────
 
@@ -582,5 +583,503 @@ describe('CBOR.OMIT sentinel — replacer', () => {
   test('root replacer returning CBOR.OMIT → fromJS does not throw', () => {
     const ast = fromJS({ a: 1 }, { replacer: (_key, _val) => CBOR.OMIT });
     expect(ast.toJS()).toBeUndefined();
+  });
+});
+
+// ─── replacer: Map / Set / Date ───────────────────────────────────────────────
+
+describe('options that { ...options } loses', () => {
+  const identity = (_: unknown, v: unknown) => v;
+  const wrappers: [string, (options: object) => object][] = [
+    [
+      'not enumerable',
+      (options) =>
+        Object.defineProperties(
+          {},
+          Object.fromEntries(
+            Object.entries(options).map(([key, value]) => [key, { value }])
+          )
+        ),
+    ],
+    [
+      'only known to a Proxy',
+      (options) =>
+        new Proxy(
+          {},
+          { get: (_, key) => Reflect.get(options, key) as unknown }
+        ),
+    ],
+  ];
+
+  test.each(wrappers)('the replacer gets them if they are %s', (_, wrap) => {
+    for (const replacer of [identity, ['a']])
+      for (const maxDepth of [0, NaN])
+        expect(() =>
+          CBOR.stringify({ a: 1 }, wrap({ replacer, maxDepth }))
+        ).toThrow(RangeError);
+    expect(
+      CBOR.stringify(
+        { a: undefined },
+        wrap({ replacer: identity, undefinedOmits: true })
+      )
+    ).toBe('{}');
+    const date = new Date(0);
+    expect(
+      CBOR.stringify(
+        { a: date },
+        wrap({
+          replacer: (_: unknown, v: unknown) =>
+            v instanceof Date ? { time: v.getTime() } : v,
+          extensions: [CBOR.dt_as_Date],
+        })
+      )
+    ).toBe('{"a":{"time":0}}');
+  });
+
+  test.each(wrappers)('the conversion gets them if they are %s', (_, wrap) => {
+    const { dt_as_Date } = CBOR;
+    const mapExtension = {
+      fromJS: (v: unknown) => (v instanceof Map ? CBOR.fromJS('m') : undefined),
+      isJSType: (v: unknown) => v instanceof Map,
+    };
+    const cases: [value: () => unknown, options: FromJSOptions][] = [
+      [() => new Date(0), { extensions: [dt_as_Date] }],
+      [() => [new Date(0)], { builtinExtensions: [dt_as_Date] }],
+      [() => new Map([[1, 2]]), { extensions: [mapExtension] }],
+      [() => new Map([[1, 2]]), { maxDepth: 0 }],
+      [() => Tag.set({ a: 1 }, 100n), { maxDepth: 1 }],
+      [() => [new Uint8Array([1])], { uint8ArrayAs: 'array' }],
+      [() => [5, 5n], { encodeIntegerAs: 'float' }],
+      [() => ({ n: 1 }), { cddl: 'm = {&(n: 1) => int}' }],
+      [
+        () => ({ n: 1 }),
+        { cddl: 'm = {&(n: 1) => int} / {n: int}', eRefKeys: false },
+      ],
+      [() => 1, { cddl: 'm = #6.100(int) / int', implicitTags: false }],
+      [() => ({ a: undefined }), { undefinedOmits: true }],
+    ];
+    const converts = [
+      (v: unknown, o: FromJSOptions) => CBOR.stringify(v, o),
+      (v: unknown, o: FromJSOptions) => CBOR.fromJS(v, o).toCDN(),
+      (v: unknown, o: FromJSOptions) => String(CBOR.encode(v, o)),
+    ];
+    const resultOf = (action: () => string) => {
+      try {
+        return action();
+      } catch (e) {
+        return String(e);
+      }
+    };
+    for (const [create, others] of cases)
+      for (const replacer of [identity, ['n', 'a']])
+        for (const convert of converts) {
+          const options = { replacer, ...others };
+          expect(resultOf(() => convert(create(), wrap(options)))).toBe(
+            resultOf(() => convert(create(), options))
+          );
+        }
+    const date = wrap({ replacer: identity, extensions: [dt_as_Date] });
+    for (const convert of converts.slice(0, 2))
+      expect(convert(new Date(0), date)).toBe(`DT'1970-01-01T00:00:00Z'`);
+  });
+
+  const converts = [
+    (v: unknown, o: FromJSOptions) => CBOR.stringify(v, o),
+    (v: unknown, o: FromJSOptions) => CBOR.fromJS(v, o).toCDN(),
+    (v: unknown, o: FromJSOptions) =>
+      CBOR.decompile(CBOR.encode(v, o), { extensions: [CBOR.dt_as_Date] }),
+  ];
+
+  /** Options with getters that count, for the values that `get` returns. */
+  const counting = (
+    values: Record<string, (reads: number) => unknown>,
+    enumerable: boolean
+  ) => {
+    const reads: Record<string, number> = {};
+    const options = Object.defineProperties(
+      {},
+      Object.fromEntries(
+        Object.entries(values).map(([key, get]) => [
+          key,
+          {
+            enumerable,
+            get: () => get((reads[key] = (reads[key] ?? 0) + 1)),
+          },
+        ])
+      )
+    );
+    return { options: options as FromJSOptions, reads };
+  };
+
+  test.each([true, false])(
+    'the conversion gets what the replacer got (enumerable: %s)',
+    (enumerable) => {
+      const first = (value: unknown) => (reads: number) =>
+        reads === 1 ? value : undefined;
+      for (const convert of converts)
+        for (const replacer of [identity, ['a']]) {
+          for (const name of ['extensions', 'builtinExtensions']) {
+            const { options, reads } = counting(
+              { replacer: first(replacer), [name]: first([CBOR.dt_as_Date]) },
+              enumerable
+            );
+            expect(convert(new Date(0), options)).toBe(
+              `DT'1970-01-01T00:00:00Z'`
+            );
+            expect(reads).toEqual({ replacer: 1, [name]: 1 });
+          }
+          const { options, reads } = counting(
+            {
+              replacer: () => replacer,
+              maxDepth: first(1),
+              undefinedOmits: () => true,
+            },
+            enumerable
+          );
+          expect(() => convert(Tag.set({ a: 1 }, 100n), options)).toThrow(
+            RangeError
+          );
+          expect(reads).toEqual({
+            replacer: 1,
+            maxDepth: 1,
+            undefinedOmits: 1,
+          });
+        }
+    }
+  );
+
+  test('a list of extensions can be changed by the replacer', () => {
+    const redact: CborExtension = {
+      isJSType: (v: unknown): v is Map<unknown, unknown> => v instanceof Map,
+      fromJS: (v: unknown) =>
+        v instanceof Map ? CBOR.fromJS('redacted') : undefined,
+    };
+    const value = new Map([['user', { secret: 'hidden', id: 1 }]]);
+    for (const convert of converts)
+      for (const name of ['extensions', 'builtinExtensions'] as const) {
+        const list = [redact];
+        const replacer = (key: unknown, v: unknown) => {
+          if (key === '') list.length = 0;
+          return key === 'secret' ? CBOR.OMIT : v;
+        };
+        expect(convert(value, { [name]: list, replacer })).toBe('"redacted"');
+        // One that is added doesn't get what the replacer was applied to
+        const added: CborExtension[] = [];
+        const adding = (key: unknown, v: unknown) => {
+          if (key === '') added.push(redact);
+          return key === 'secret' ? CBOR.OMIT : v;
+        };
+        expect(convert(value, { [name]: added, replacer: adding })).toBe(
+          '{"user":{"id":1}}'
+        );
+      }
+  });
+
+  test('a schema is checked with the options that the replacer got', () => {
+    // Content that is decoded to check it. The limit for that is at least the
+    // default of 512 levels
+    const levels = 600;
+    const value = new Uint8Array(levels + 1).fill(0x81);
+    value[levels] = 1;
+    const expected = CBOR.stringify(value);
+    for (const convert of converts) {
+      const options: FromJSOptions = {
+        cddl: 'm = bytes .cbor any',
+        maxDepth: 2 * levels,
+        replacer: (_, v) => {
+          options.maxDepth = 1;
+          return v;
+        },
+      };
+      expect(convert(value, options)).toBe(expected);
+      const { options: changing } = counting(
+        {
+          cddl: () => 'm = bytes .cbor any',
+          maxDepth: (reads) => (reads === 1 ? 2 * levels : 1),
+          replacer: () => identity,
+        },
+        true
+      );
+      expect(convert(value, changing)).toBe(expected);
+    }
+  });
+
+  test('options that are not needed are not read', () => {
+    const unused = [
+      'cddlValidationOptions',
+      'eRefKeys',
+      'encodeIntegerAs',
+      'implicitTags',
+      'uint8ArrayAs',
+    ];
+    for (const convert of converts)
+      for (const replacer of [identity, []]) {
+        const { options, reads } = counting(
+          Object.fromEntries(
+            ['cddl', ...unused].map((name) => [name, () => undefined])
+          ),
+          false
+        );
+        Object.assign(options, { replacer });
+        convert('a', options);
+        expect(reads).toEqual({ cddl: 1 });
+      }
+  });
+
+  test('an extension gets the options without the replacer', () => {
+    const received: FromJSOptions[] = [];
+    const extension: CborExtension = {
+      fromJS: (v, options) => {
+        received.push(options);
+        // Was possible for a copy, so it still is
+        options.uint8ArrayAs = 'array';
+        return v === 'x'
+          ? CBOR.fromJS(new Uint8Array([1]), options)
+          : undefined;
+      },
+    };
+    const extensions = [extension];
+    for (const convert of converts) {
+      received.length = 0;
+      expect(
+        convert('x', { extensions, maxDepth: 5, replacer: identity })
+      ).toBe('[1]');
+      expect({ ...received[0] }).toEqual({
+        extensions,
+        maxDepth: 5,
+        uint8ArrayAs: 'array',
+      });
+      expect(received[0]!.replacer).toBeUndefined();
+    }
+  });
+
+  test('an extension can check whether an option is given', () => {
+    const names = ['encodeIntegerAs', 'maxDepth', 'replacer'];
+    for (const given of [{}, { encodeIntegerAs: 'int', maxDepth: 5 } as const])
+      for (const replacer of [undefined, identity, []])
+        for (const convert of converts) {
+          const found = new Set<string>();
+          const extension: CborExtension = {
+            fromJS: (_, options) => {
+              for (const name of names)
+                if (Object.hasOwn(options, name) || name in options)
+                  found.add(name);
+              return undefined;
+            },
+          };
+          const options = { extensions: [extension], ...given };
+          convert(1, replacer ? { ...options, replacer } : options);
+          expect([...found]).toEqual(Object.keys(given));
+        }
+  });
+
+  test('an extension can derive options without changing the others', () => {
+    const extension: CborExtension = {
+      fromJS: (v, options) => {
+        if (v !== 1) return undefined;
+        const derived = Object.create(options) as FromJSOptions;
+        derived.encodeIntegerAs = 'float';
+        expect(derived.encodeIntegerAs).toBe('float');
+        return CBOR.fromJS('x');
+      },
+    };
+    const hidden = Object.defineProperty({}, 'encodeIntegerAs', {
+      get: () => 'int',
+    });
+    for (const options of [{}, hidden])
+      for (const replacer of [identity, []])
+        for (const convert of converts)
+          expect(
+            convert(
+              [1, 2],
+              Object.assign(options, { extensions: [extension], replacer })
+            )
+          ).toBe('["x",2]');
+  });
+
+  test('are only read for what is needed if the root is dropped', () => {
+    const read: string[] = [];
+    const options = new Proxy(
+      { replacer: () => CBOR.OMIT, indent: 2 },
+      {
+        get(target, key, receiver) {
+          read.push(String(key));
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      }
+    );
+    expect(CBOR.stringify(1, options)).toBeUndefined();
+    expect(read).toContain('replacer');
+    expect(read).not.toContain('indent');
+  });
+});
+
+describe('replacer with Map / Set / Date', () => {
+  test('is called for the entries of a Map, with the Map as `this`', () => {
+    const inner = new Map<unknown, unknown>([
+      [1, 'a'],
+      ['b', 2],
+    ]);
+    const calls: [unknown, unknown, unknown][] = [];
+    const text = CBOR.stringify({ m: inner }, function (key, value) {
+      calls.push([this, key, value]);
+      return typeof value === 'number' ? value * 2 : value;
+    });
+    expect(text).toBe('{"m":{1:"a","b":4}}');
+    expect(calls.slice(1)).toEqual([
+      [{ m: inner }, 'm', inner],
+      [inner, 1, 'a'],
+      [inner, 'b', 2],
+    ]);
+    expect(calls[2]![0]).toBe(inner);
+    expect(inner.get('b')).toBe(2);
+  });
+
+  test('removes entries of a Map', () => {
+    const map = new Map<unknown, unknown>([
+      [1, 'keep'],
+      [2, 'drop'],
+      [3, undefined],
+    ]);
+    const replacer = (_: unknown, value: unknown) =>
+      value === 'drop' ? CBOR.OMIT : value;
+    expect(CBOR.stringify(map, replacer)).toBe('{1:"keep",3:undefined}');
+    expect(CBOR.stringify(map, { replacer, undefinedOmits: true })).toBe(
+      '{1:"keep"}'
+    );
+  });
+
+  test('a list keeps all the entries of a Map but filters the values', () => {
+    const map = new Map([[1, { a: 1, b: new Map([[2, { a: 3, c: 4 }]]) }]]);
+    expect(CBOR.stringify(map, ['a'])).toBe('{1:{"a":1}}');
+    expect(CBOR.stringify(map, ['a', 'b'])).toBe('{1:{"a":1,"b":{2:{"a":3}}}}');
+  });
+
+  test('is applied to a Map with a tag, which it keeps', () => {
+    const create = () =>
+      new Map<unknown, unknown>([
+        ['keep', { a: 1, b: 2 }],
+        ['skip', 2],
+      ]);
+    const map = create();
+    CBOR.Tag.set(map, 100n);
+    const skip = (key: unknown, value: unknown) =>
+      key === 'skip' ? CBOR.OMIT : value;
+    for (const [replacer, expected] of [
+      [skip, '100({"keep":{"a":1,"b":2}})'],
+      [['a'], '100({"keep":{"a":1},"skip":2})'],
+    ] as const) {
+      const options = { replacer: replacer as typeof skip };
+      expect(CBOR.stringify(map, options)).toBe(expected);
+      expect(CBOR.stringify(map, options.replacer)).toBe(expected);
+      expect(CBOR.fromJS(map, options).toCDN()).toBe(expected);
+      expect(CBOR.fromCBOR(CBOR.encode([map], options)).toCDN()).toBe(
+        `[${expected}]`
+      );
+    }
+    expect([...map]).toEqual([...create()]);
+
+    // An extension still gets the original
+    const extension = {
+      isJSType: (value: unknown) => value === map,
+      fromJS: (value: unknown) =>
+        value === map ? CBOR.fromJS('x') : undefined,
+    };
+    for (const replacer of [skip, ['a']])
+      expect(CBOR.stringify([map], { extensions: [extension], replacer })).toBe(
+        '["x"]'
+      );
+  });
+
+  test('isJSType() is not called for other values with a tag', () => {
+    const isJSType = vi.fn(() => false);
+    const extensions = [{ isJSType, fromJS: () => undefined }];
+    const values = [{ x: 1 }, [1], CBOR.MapEntries.from([[1, 2]]), 5n];
+    for (const value of values)
+      CBOR.stringify(CBOR.Tag.set(value, 100n), {
+        extensions,
+        replacer: (_, v) => v,
+      });
+    CBOR.stringify(CBOR.Tag.set({ x: 1 }, 100n), { extensions, replacer: [] });
+    expect(isJSType).not.toHaveBeenCalled();
+    for (const replacer of [(_: unknown, v: unknown) => v, []])
+      CBOR.stringify(CBOR.Tag.set(new Map(), 100n), { extensions, replacer });
+    expect(isJSType).toHaveBeenCalledTimes(2);
+  });
+
+  test('ends if the Map gets new entries meanwhile', () => {
+    /** Moves an entry to the end, where it would be reached again. */
+    const move = (map: Map<unknown, unknown>, key: unknown) => {
+      if (++moves > 100) throw new Error('goes on forever');
+      const value = map.get(key);
+      map.delete(key);
+      map.set(key, value);
+    };
+    let moves = 0;
+    const map = new Map<unknown, unknown>([
+      [1, 'a'],
+      [2, 'b'],
+    ]);
+    const text = CBOR.stringify(map, function (key, value) {
+      if (this === map) move(map, key);
+      return value;
+    });
+    expect(text).toBe('{1:"a",2:"b"}');
+    expect(moves).toBe(2);
+
+    map.clear();
+    map.set(1, {
+      toJSON() {
+        move(map, 1);
+        return { a: 1, b: 2 };
+      },
+    });
+    moves = 0;
+    expect(CBOR.stringify(map, ['a'])).toBe('{1:{"a":1}}');
+    expect(moves).toBe(1);
+  });
+
+  test('a Map that contains itself is an error', () => {
+    const map = new Map<unknown, unknown>();
+    map.set(1, map);
+    for (const replacer of [(_: unknown, value: unknown) => value, ['a']])
+      expect(() => CBOR.fromJS(map, { replacer })).toThrow(
+        'a value contains itself'
+      );
+  });
+
+  test('can convert a Set or Date, which is an error otherwise', () => {
+    const value = { a: new Set([1]), b: new Date(0) };
+    expect(
+      CBOR.stringify(value, (_, v) =>
+        v instanceof Set ? [...v] : v instanceof Date ? v.getTime() : v
+      )
+    ).toBe('{"a":[1],"b":0}');
+    for (const replacer of [(_: unknown, v: unknown) => v, ['a'], ['b']])
+      expect(() => CBOR.fromJS(value, { replacer })).toThrow(
+        'requires an extension'
+      );
+    // Not reached
+    expect(CBOR.stringify(value, ['c'])).toBe('{}');
+  });
+
+  test('a Map, Set or Date is left as it is for an extension', () => {
+    const seen: unknown[] = [];
+    const values = [new Map([[1, 2]]), new Set([1]), new Date(0)];
+    const extension = {
+      isJSType: (value: unknown) => values.includes(value as Date),
+      fromJS(value: unknown) {
+        if (!values.includes(value as Date)) return undefined;
+        seen.push(value);
+        return CBOR.fromJS('x');
+      },
+    };
+    for (const replacer of [(_: unknown, v: unknown) => v, []]) {
+      seen.length = 0;
+      expect(
+        CBOR.stringify(values, { extensions: [extension], replacer })
+      ).toBe('["x","x","x"]');
+      expect(seen.every((value, i) => value === values[i])).toBe(true);
+    }
   });
 });

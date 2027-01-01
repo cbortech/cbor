@@ -880,12 +880,12 @@ export interface FromJSOptions {
    * Pre-encoding replacer function or key allowlist, applied before the
    * JavaScript value is converted to a CBOR AST node.
    *
-   * - Function: called for every key/value pair (including `MapEntries`
-   *   entries with non-string keys).  Return `CBOR.OMIT` to remove the entry.
+   * - Function: called for every key/value pair (including entries of a
+   *   `MapEntries` or `Map` with non-string keys).  Return `CBOR.OMIT` to remove the entry.
    *   When `undefinedOmits` is `true`, returning `undefined` also removes it.
    * - Array of strings/numbers: allowlist of object keys to include.
-   *   `MapEntries` entries retain all entries; their values are recursively
-   *   filtered.
+   *   A `MapEntries` or `Map` retains all entries; their values are
+   *   recursively filtered.
    *
    * Note: this option is honoured by `fromJS()` and the `CBOR.*` shortcut
    * methods.
@@ -948,9 +948,8 @@ export interface FromJSOptions {
    * and can't resolve).
    *
    * Only applies to a plain object's own properties (`Object.entries()`), not
-   * to a `MapEntries` key, which is preserved exactly as given (a native
-   * `Map` is not currently recognized by `fromJS()` at all — see its own
-   * doc — independent of `eRefKeys`) — a `MapEntries` entry's *value* still
+   * to a key of a `MapEntries` or `Map`, which is preserved exactly as
+   * given — the *value* of such an entry still
    * gets a nested scope when its own key is a string naming a known map
    * property, the same way an ordinary property's value does, so a nested
    * object reached this way still converts correctly; an array element

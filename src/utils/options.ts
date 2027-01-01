@@ -205,6 +205,78 @@ export function ownOptions<T extends object | undefined>(
   return own as T;
 }
 
+/** The options that both a replacer and the conversion after it need. */
+export type ReplacerSettings = Pick<
+  FromJSOptions,
+  'extensions' | 'undefinedOmits' | 'builtinExtensions' | 'maxDepth'
+>;
+
+/**
+ * Reads them once, for both. The lists are copies: if the replacer changed one,
+ * the conversion would lack the extension that a value was left to.
+ */
+export function replacerSettings(options: FromJSOptions): ReplacerSettings {
+  const copyOf = <T>(list: T): T =>
+    Array.isArray(list) ? ([...(list as unknown[])] as T) : list;
+  return {
+    extensions: copyOf(options.extensions),
+    undefinedOmits: options.undefinedOmits,
+    builtinExtensions: copyOf(options.builtinExtensions),
+    maxDepth: options.maxDepth,
+  };
+}
+
+/**
+ * The options for the conversion after the replacer, with `settings` as they
+ * were for it. A mere `{ ...options }` would lack those which aren't
+ * enumerable, or which only the `get()` of a `Proxy` knows. They aren't
+ * enumerable here either, and only read when they are needed, as it is without
+ * a replacer.
+ */
+export function withoutReplacer<T extends FromJSOptions>(
+  options: T,
+  settings: ReplacerSettings
+): Omit<T, 'replacer'> {
+  const rest = {};
+  const define = (name: PropertyKey, property: PropertyDescriptor) =>
+    Object.defineProperty(rest, name, { configurable: true, ...property });
+  for (const key of Reflect.ownKeys(options)) {
+    if (key === 'replacer') continue;
+    if (!Object.getOwnPropertyDescriptor(options, key)?.enumerable) continue;
+    const from = hasOwn(settings, key) ? settings : options;
+    const value: unknown = Reflect.get(from, key);
+    define(key, { value, writable: true, enumerable: true });
+  }
+  for (const name of OPTION_NAMES.fromJS) {
+    if (name === 'replacer' || hasOwn(rest, name)) continue;
+    const isShared = hasOwn(settings, name);
+    const read = () =>
+      Reflect.get(isShared ? settings : options, name) as unknown;
+    // Not given: an extension can check that. Only a `Proxy` can still know it
+    if (!(name in options) && read() === undefined) continue;
+    if (isShared) define(name, { value: read(), writable: true });
+    else
+      define(name, {
+        get: read,
+        // An extension may change the options that it gets, or an object that
+        // inherits from them
+        set(this: object, value: unknown) {
+          Object.defineProperty(this, name, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+  }
+  return rest as Omit<T, 'replacer'>;
+}
+
+function hasOwn(object: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
 /** `options` with `defaults` for those that aren't given. */
 export function withDefaults<D extends object, T extends object>(
   defaults: D | undefined,

@@ -1167,6 +1167,31 @@ console.log(CBOR.stringify(entries));
 // {1:"one",1:"uno"}
 ```
 
+JavaScript の `Map` も CBOR の map に変換されます。キーの型は問いません。
+[`map` 拡張](#set--map)を使うと、代わりにタグ付きの `MAP<<{...}>>` になります。
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+console.log(
+  CBOR.stringify(
+    new Map([
+      [1, 'one'],
+      [2, 'two'],
+    ])
+  )
+);
+// {1:"one",2:"two"}
+```
+
+`Set` と `Date` の変換には拡張が必要で、ない場合はエラーになります。
+[`set` 拡張](#set--map)または [`CBOR.dt_as_Date`](#日時) を使ってください。
+
+`Proxy` で包んだ `Map`・`Set`・`Date` は、元のオブジェクトを取り出してから変換してください。
+`Proxy` で包むと、そのメソッドが動く場合でも、ライブラリが元の値を認識できない、または
+読み取れないことがあります。その場合はエラーになるか、オブジェクト自身のプロパティだけが
+変換されます。
+
 ## Hex Dump
 
 `CBOR.toHex()` / `CBOR.fromHex()` がショートカット入口です（[クイック例](#cbor-バイト列から-hex-dump-へ) 参照）。

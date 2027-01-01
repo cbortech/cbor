@@ -19,6 +19,14 @@ describe('README examples', () => {
     expect(CBOR.decode(bytes)).toEqual({ hello: 'world', n: 42 });
   });
 
+  test('Map to CDN', () => {
+    const map = new Map([
+      [1, 'one'],
+      [2, 'two'],
+    ]);
+    expect(CBOR.stringify(map)).toBe('{1:"one",2:"two"}');
+  });
+
   test('comments stay inside a tag', () => {
     expect(
       CBOR.format("[IP<<'192.0.2.1'>>, 52(/* gateway */ h'c0000201')]", {

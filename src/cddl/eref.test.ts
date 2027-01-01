@@ -500,8 +500,7 @@ describe('post-validation e-ref annotation', () => {
 
   test('fromJS also annotates a non-text (numeric) key', () => {
     // Plain JS objects only ever have string keys — a non-text key needs
-    // `MapEntries` to round-trip through `fromJS()` (a native `Map` is not
-    // recognized by `fromJS()` at all — see the `eRefKeys` test group below).
+    // `MapEntries` (or a `Map`) to round-trip through `fromJS()`.
     const item = CBOR.fromJS(MapEntries.from([[-1, 'oops']]), {
       cddl: PROBLEM_DETAILS_CDDL,
     });
@@ -1592,17 +1591,20 @@ describe('fromJS() eRefKeys (default true) — the reverse (JS → CBOR/CDN) dir
     ).toThrow(CddlMismatchError);
   });
 
-  test('a native Map is not recognized by fromJS() at all, independent of eRefKeys', () => {
-    // Documents the pre-existing (unrelated to this feature) gap called out
-    // in the `FromJSOptions.eRefKeys` doc: fromJS() has no dedicated `Map`
-    // branch, so its entries fall through to `Object.entries()` and are
-    // silently lost. Not something eRefKeys introduces or could fix on its
-    // own — `MapEntries` is the supported non-text-key round-trip type.
-    const item = CBOR.fromJS(new Map([['title', 'x']]), {
-      cddl: `l = {* any => any}\n${PROBLEM_DETAILS_CDDL}`,
-      eRefKeys: true,
-    });
-    expect(item.toCDN()).toBe('{}');
+  test('a native Map converts like MapEntries, nested scopes included', () => {
+    const cddl =
+      'm = {1: inner, &(sub: 2) => inner, t: inner}\n' +
+      'inner = {&(x: -1) => int}';
+    const entries: [unknown, unknown][] = [
+      [1, { x: 42 }],
+      [2, new Map([[-1, 43]])],
+      ['t', { x: 44 }],
+    ];
+    const viaMap = CBOR.fromJS(new Map(entries), { cddl }).toCDN();
+    expect(viaMap).toBe(`{1:{e'x':42},e'sub':{e'x':43},"t":{e'x':44}}`);
+    expect(viaMap).toBe(
+      CBOR.fromJS(MapEntries.from(entries), { cddl }).toCDN()
+    );
   });
 });
 
