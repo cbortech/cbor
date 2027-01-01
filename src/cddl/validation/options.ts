@@ -4,12 +4,15 @@
 
 import type { CborItem } from '../../ast/CborItem';
 import type { CborTag } from '../../ast/CborTag';
+import { checkedDepth } from '../../ast/nesting';
+import { OPTION_NAMES, ownOptions } from '../../utils/options';
 
 export interface ValidateOptions {
   /**
    * Recursion guard for rule references and nested groups (default 256). With
    * a higher value, validation can fail with the error that the JavaScript
    * engine throws when the call stack is used up.
+   * Anything but a non-negative integer is a `RangeError`.
    */
   maxDepth?: number;
   /** Total backtracking step budget (default 1e6). */
@@ -41,6 +44,60 @@ export interface ItemValidateOptions extends ValidateOptions {
    * the types. Content of byte strings (`.cbor`) is decoded with it.
    */
   readonly maxItemDepth?: number;
+}
+
+/**
+ * The `maxDepth` that `options` ask for. With a `NaN`, for example, there would
+ * be no limit.
+ */
+export function maxTypeDepthOf(options: ValidateOptions | undefined): number {
+  return checkedDepth(options?.maxDepth, 256, 'maxDepth of CDDL validation');
+}
+
+/** Also the internal one, which a `validate()` of a schema can pass on. */
+const NAMES = [...OPTION_NAMES.cddlValidate, 'maxItemDepth'] as const;
+
+/**
+ * `options` as they are now, with a `maxDepth` that has been checked. The entry
+ * points call this before they look at any input, and validate with the result
+ * only: a getter can return something else the next time, and an extension can
+ * change the options while the input is read.
+ */
+export function settledOptions(
+  options: ItemValidateOptions | undefined
+): ItemValidateOptions {
+  const given = options as Record<string, unknown> | undefined;
+  const settled: Record<string, unknown> = {};
+  for (const name of NAMES) {
+    const value = given?.[name];
+    if (value !== undefined) settled[name] = value;
+  }
+  return checked(settled);
+}
+
+/**
+ * The same with unknown options, for a schema with a `validate()` that someone
+ * else has written.
+ */
+export function settledCopy(
+  options: ValidateOptions | undefined
+): ValidateOptions {
+  const names = OPTION_NAMES.cddlValidate;
+  const own = ownOptions(options, names) as Record<string, unknown> | undefined;
+  const copy = { ...own };
+  // Also those that aren't enumerable
+  for (const name of names) {
+    if (name in copy) continue;
+    const value = own?.[name];
+    if (value !== undefined) copy[name] = value;
+  }
+  return checked(copy);
+}
+
+function checked<T extends ValidateOptions>(settled: T): T {
+  maxTypeDepthOf(settled);
+  if (settled.features) settled.features = [...settled.features];
+  return settled;
 }
 
 /**

@@ -12,7 +12,7 @@ import { getPreludeRules } from './prelude';
 import { formatCddl, type CddlFormatOptions } from './writer';
 import type { CddlComment } from './tokenizer';
 import { validateItem } from './validator';
-import type { ValidateOptions } from './validation/options';
+import { settledOptions, type ValidateOptions } from './validation/options';
 import { CborItem } from '../ast/CborItem';
 import { decodeCBOR } from '../cbor/decoder';
 import { OPTION_NAMES, ownOptions } from '../utils/options';
@@ -134,13 +134,14 @@ export class CddlSchema {
     input: CborItem | Uint8Array | string,
     options?: ValidateOptions
   ): ValidationResult {
+    const settled = settledOptions(options);
     const item =
       input instanceof CborItem
         ? input
         : typeof input === 'string'
           ? parseCDN(input)
           : decodeCBOR(input);
-    return validateItem(this, item, options);
+    return validateItem(this, item, settled);
   }
 }
 

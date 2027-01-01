@@ -24,10 +24,11 @@ import { CdnSyntaxError } from './cdn/errors';
 import { CddlMismatchError } from './cddl/errors';
 import { compile as compileCDDL, CddlSchema } from './cddl/schema';
 import { validateItem } from './cddl/validator';
-import type {
-  TagTracing,
-  ItemValidateOptions,
-  ValidateOptions as CddlValidateOptions,
+import {
+  settledCopy,
+  type TagTracing,
+  type ItemValidateOptions,
+  type ValidateOptions as CddlValidateOptions,
 } from './cddl/validation/options';
 import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
@@ -50,14 +51,33 @@ import { OPTION_NAMES, ownOptions, withDefaults } from './utils/options';
 const compiledCddlCache = new Map<string, CddlSchema>();
 const COMPILED_CDDL_CACHE_MAX = 64;
 
+/** What the `cddl` and `cddlValidationOptions` options ask for. */
+interface ResolvedCddl {
+  readonly schema: CddlSchema;
+  readonly validateOptions: CddlValidateOptions;
+}
+
 /**
  * Resolve the `cddl` option to a compiled schema: pass compiled schemas
- * through, compile (and cache) CDDL source text.
+ * through, compile (and cache) CDDL source text. If there is a schema, the
+ * options to validate with come with it, as they are now.
+ *
+ * To be called before any input is read: a mistake in the options isn't one of
+ * the input, and is an error even if there is nothing to validate.
  */
 function resolveCddl(
-  cddl: CddlSchema | string | undefined
-): CddlSchema | undefined {
-  if (typeof cddl !== 'string') return cddl;
+  options: Pick<FromCBOROptions, 'cddl' | 'cddlValidationOptions'> | undefined
+): ResolvedCddl | undefined {
+  const cddl = options?.cddl;
+  const schema = typeof cddl === 'string' ? compiledCddl(cddl) : cddl;
+  if (!schema) return undefined;
+  return {
+    schema,
+    validateOptions: settledCopy(options?.cddlValidationOptions),
+  };
+}
+
+function compiledCddl(cddl: string): CddlSchema {
   let schema = compiledCddlCache.get(cddl);
   if (!schema) {
     schema = compileCDDL(cddl);
@@ -70,7 +90,7 @@ function resolveCddl(
 }
 
 /**
- * Validate an item against a resolved schema (if any) and throw
+ * Validate an item against the resolved schema (if any) and throw
  * {@link CddlMismatchError} on mismatch. On success, also annotates any map
  * key the schema names via `e'...'` external-reference resolution (see
  * `extensions/eref.ts`'s `annotateERefKeys()`) so the item's own `toCDN()`
@@ -80,15 +100,15 @@ function resolveCddl(
  */
 function assertCddl(
   item: CborItem,
-  schema: CddlSchema | undefined,
-  validationOptions?: CddlValidateOptions,
+  cddl: ResolvedCddl | undefined,
   decodeOptions?: Pick<
     FromCBOROptions,
     'extensions' | 'builtinExtensions' | 'maxDepth'
   >
 ): CborItem {
-  if (schema) {
-    const validateOptions = withItemDepth(validationOptions, decodeOptions);
+  if (cddl) {
+    const { schema } = cddl;
+    const validateOptions = withItemDepth(cddl, decodeOptions);
     const tracing: TagTracing = { trail: [] };
     const result = validateItem(schema, item, validateOptions, tracing);
     if (!result.valid) {
@@ -106,35 +126,34 @@ function assertCddl(
   return item;
 }
 
-/** `_fromJS()` with the checks for `schema`, if there is one. */
+/** `_fromJS()` with the checks for the schema, if there is one. */
 function convertJS(
   value: unknown,
   options: FromJSOptions | undefined,
-  schema: CddlSchema | undefined
+  cddl: ResolvedCddl | undefined
 ): CborItem {
-  if (!schema) return _fromJS(value, options);
-  const { cddlValidationOptions, implicitTags } = options ?? {};
+  if (!cddl) return _fromJS(value, options);
+  const { schema, validateOptions } = cddl;
+  const implicitTags = options?.implicitTags;
   // A converted JS value may leave out tags the schema implies (see
   // `cddl/implicitTags.ts`); add them before validating.
-  const item = _fromJS(value, options, schema, (item, makeTag) => {
+  const scope = { schema, rule: validateOptions.rule };
+  const item = _fromJS(value, options, scope, (item, makeTag) => {
     if (implicitTags === false) return item;
-    const validateOptions = withItemDepth(cddlValidationOptions, options);
-    item = inferImplicitTags(schema, item, validateOptions, makeTag);
+    const itemOptions = withItemDepth(cddl, options);
+    item = inferImplicitTags(schema, item, itemOptions, makeTag);
     if (isTooDeep(item, maxDepthOf(options))) failTooDeep(options);
     return item;
   });
-  return assertCddl(item, schema, cddlValidationOptions, options);
+  return assertCddl(item, cddl, options);
 }
 
 /** What the validator needs besides `cddlValidationOptions`. */
 function withItemDepth(
-  options: CddlValidateOptions | undefined,
+  cddl: ResolvedCddl,
   readOptions: { maxDepth?: number } | undefined
 ): ItemValidateOptions {
-  return {
-    ...ownOptions(options, OPTION_NAMES.cddlValidate),
-    maxItemDepth: readOptions?.maxDepth,
-  };
+  return { ...cddl.validateOptions, maxItemDepth: readOptions?.maxDepth };
 }
 
 /**
@@ -153,28 +172,6 @@ function withERefExtension<T extends { extensions?: CborExtension[] }>(
     ...options,
     extensions: [createERefExtension(schema), ...(options?.extensions ?? [])],
   } as T;
-}
-
-/**
- * When a CDDL schema is supplied via the `cddl` option, validate the item
- * against it and throw {@link CddlMismatchError} on mismatch.
- */
-function checkCddl(
-  item: CborItem,
-  options?: {
-    cddl?: CddlSchema | string;
-    cddlValidationOptions?: CddlValidateOptions;
-    maxDepth?: number;
-    extensions?: CborExtension[];
-    builtinExtensions?: CborExtension[] | false;
-  }
-): CborItem {
-  return assertCddl(
-    item,
-    resolveCddl(options?.cddl),
-    options?.cddlValidationOptions,
-    options
-  );
 }
 
 /**
@@ -526,15 +523,16 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions
   ): CborItem {
-    return checkCddl(decodeCBOR(input, options), options);
+    const cddl = resolveCddl(options);
+    return assertCddl(decodeCBOR(input, options), cddl, options);
   }
 
   /** Parse a CDN text string into an AST node. */
   static fromCDN(text: string, options?: FromCDNOptions): CborItem {
     const own = ownOptions(options, OPTION_NAMES.fromCDN);
-    const schema = resolveCddl(own?.cddl);
-    const item = parseCDN(text, withERefExtension(own, schema));
-    return assertCddl(item, schema, own?.cddlValidationOptions, own);
+    const cddl = resolveCddl(own);
+    const item = parseCDN(text, withERefExtension(own, cddl?.schema));
+    return assertCddl(item, cddl, own);
   }
 
   /**
@@ -551,6 +549,8 @@ export class CBOR {
     text: string,
     options?: FromHexDumpOptions
   ): Generator<CborItem> {
+    const own = ownOptions(options, OPTION_NAMES.fromCBORSeq);
+    const cddl = resolveCddl(own);
     const bytes: number[] = [];
     const uncommented = stripHexDumpComments(text);
     const tokens = uncommented.trim().split(/\s+/).filter(Boolean);
@@ -566,7 +566,8 @@ export class CBOR {
         );
       }
     }
-    yield* CBOR.fromCBORSeq(new Uint8Array(bytes), options);
+    maxDepthOf(own);
+    yield* decodeSeqItems(new Uint8Array(bytes), own, cddl);
   }
 
   /** CBOR Sequence (RFC 8742) を item ごとにデコードするジェネレータ。 */
@@ -577,8 +578,8 @@ export class CBOR {
     // Check the options up front so that invalid ones (e.g. CDDL source text)
     // throw even when the sequence turns out to be empty.
     const own = ownOptions(options, OPTION_NAMES.fromCBORSeq);
+    const cddl = resolveCddl(own);
     maxDepthOf(own);
-    const cddlSchema = resolveCddl(own?.cddl);
     const bytes =
       input instanceof ArrayBuffer ||
       (typeof SharedArrayBuffer !== 'undefined' &&
@@ -589,16 +590,7 @@ export class CBOR {
             (input as ArrayBufferView).byteOffset,
             (input as ArrayBufferView).byteLength
           );
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const item = decodeCBOR(bytes, {
-        ...own,
-        offset,
-        allowTrailing: true,
-      });
-      yield assertCddl(item, cddlSchema, own?.cddlValidationOptions, own);
-      offset = item.end!;
-    }
+    yield* decodeSeqItems(bytes, own, cddl);
   }
 
   /**
@@ -616,24 +608,21 @@ export class CBOR {
     // Resolve up front so invalid CDDL source text throws even when the
     // sequence turns out to be empty.
     const own = ownOptions(options, OPTION_NAMES.fromCDNSeq);
-    const cddlSchema = resolveCddl(own?.cddl);
+    const cddl = resolveCddl(own);
     const items = parseCDNSeq(
       text,
-      withERefExtension(own, cddlSchema) ?? {},
+      withERefExtension(own, cddl?.schema) ?? {},
       (warning) => emitCDNSeqWarning(warning, own)
     );
-    for (const item of items)
-      yield assertCddl(item, cddlSchema, own?.cddlValidationOptions, own);
+    for (const item of items) yield assertCddl(item, cddl, own);
   }
 
   /** Convert a JavaScript value into an AST node. */
   static fromJS(value: unknown, options?: FromJSOptions): CborItem {
     const own = ownOptions(options, OPTION_NAMES.fromJS);
-    // Resolved up front (rather than via checkCddl(), which resolves after
-    // conversion) so `options.eRefKeys` can be honored during conversion
-    // itself — see `_fromJS()`'s own doc in `js/fromJS.ts`.
-    const schema = resolveCddl(own?.cddl);
-    return convertJS(value, own, schema);
+    // `options.eRefKeys` needs the schema during conversion itself — see
+    // `_fromJS()`'s own doc in `js/fromJS.ts`.
+    return convertJS(value, own, resolveCddl(own));
   }
 
   /**
@@ -648,6 +637,7 @@ export class CBOR {
    * Lines with no hex content before the comment marker are ignored.
    */
   static fromHexDump(text: string, options?: FromHexDumpOptions): CborItem {
+    const cddl = resolveCddl(options);
     const bytes: number[] = [];
     const uncommented = stripHexDumpComments(text);
     const tokens = uncommented.trim().split(/\s+/).filter(Boolean);
@@ -663,7 +653,8 @@ export class CBOR {
         );
       }
     }
-    return checkCddl(decodeCBOR(new Uint8Array(bytes), options), options);
+    const item = decodeCBOR(new Uint8Array(bytes), options);
+    return assertCddl(item, cddl, options);
   }
 
   // ─── Shortcut API ───────────────────────────────────────────────────────────
@@ -797,9 +788,12 @@ export class CBOR {
     const warnings: (DecodeWarning | ParseWarning)[] = [];
     const hints: ParseWarning[] = [];
     let fatal: ParseWarning | undefined;
-    // A mistake in the options isn't one of the input
-    maxDepthOf(options);
-    const schema = resolveCddl(options?.cddl);
+    // A mistake in the options isn't one of the input. Extensions get the
+    // `maxDepth` as it was given, without the default.
+    const maxDepth = options?.maxDepth;
+    maxDepthOf({ maxDepth });
+    const cddl = resolveCddl(options);
+    const schema = cddl?.schema;
     // `cddl` is deliberately not forwarded to the Seq generators (a mismatch
     // must be collected below, not thrown from inside the generator), but
     // `e'...'` still needs to parse as CDN text when a schema is given — see
@@ -810,7 +804,7 @@ export class CBOR {
         ? [createERefExtension(schema), ...(options?.extensions ?? [])]
         : options?.extensions,
       builtinExtensions: options?.builtinExtensions,
-      maxDepth: options?.maxDepth,
+      maxDepth,
       onWarning: (w: DecodeWarning | ParseWarning) => {
         if ('hint' in w && w.hint) {
           hints.push(w);
@@ -825,13 +819,11 @@ export class CBOR {
     };
     const cddlErrors: CddlValidationError[] = [];
     const cddlWarnings: CddlValidationWarning[] = [];
-    const validateOptions = withItemDepth(
-      options?.cddlValidationOptions,
-      options
-    );
+    const validateOptions = cddl && withItemDepth(cddl, { maxDepth });
     const checkItem = (item: CborItem) => {
-      if (!schema) return;
-      const result = schema.validate(item, validateOptions);
+      if (!cddl) return;
+      // Not `validateItem()`: the schema can have a `validate()` of its own
+      const result = cddl.schema.validate(item, validateOptions);
       cddlErrors.push(...result.errors);
       if (result.warnings) cddlWarnings.push(...result.warnings);
     };
@@ -1024,10 +1016,7 @@ export class CBOR {
       OPTION_NAMES.fromJS,
       OPTION_NAMES.toCDN
     );
-    // Resolved up front (rather than via checkCddl(), which resolves after
-    // conversion) so `opts.eRefKeys` can be honored during conversion
-    // itself — mirrors `CBOR.fromJS()`; see `_fromJS()`'s own doc.
-    const schema = resolveCddl(opts?.cddl);
+    const cddl = resolveCddl(opts);
     if (opts?.replacer) {
       const replaced = _applyReplacer(
         value,
@@ -1040,14 +1029,28 @@ export class CBOR {
       if (replaced === undefined || replaced === CBOR_OMIT)
         return undefined as unknown as string;
       const { replacer: _r, ...restFromJS } = opts;
-      return convertJS(replaced, restFromJS, schema).toCDN(opts);
+      return convertJS(replaced, restFromJS, cddl).toCDN(opts);
     }
-    return convertJS(value, opts, schema).toCDN(opts);
+    return convertJS(value, opts, cddl).toCDN(opts);
   }
 
   /** Normalize a CDN text string by parsing and re-serializing it. */
   static format(text: string, options?: FromCDNOptions & ToCDNOptions): string {
     return CBOR.fromCDN(text, options).toCDN(options);
+  }
+}
+
+/** The items of a CBOR Sequence, for options that have been checked. */
+function* decodeSeqItems(
+  bytes: Uint8Array,
+  options: FromCBORSeqOptions | undefined,
+  cddl: ResolvedCddl | undefined
+): Generator<CborItem> {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const item = decodeCBOR(bytes, { ...options, offset, allowTrailing: true });
+    yield assertCddl(item, cddl, options);
+    offset = item.end!;
   }
 }
 

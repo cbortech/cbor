@@ -179,20 +179,20 @@ const TWO_TO_64 = 2 ** 64;
  * converted by its own enumerable properties, of which it normally has none.
  */
 /**
- * `schema` is an already-resolved (compiled, and — for string `cddl` —
+ * `cddl.schema` is an already-resolved (compiled, and — for string `cddl` —
  * cached) CDDL schema, supplied by `cbor.ts`'s `CBOR.fromJS()` when
  * `options.cddl` is set; this internal entry point never resolves `options.
  * cddl` itself (`cbor.ts` owns the compile-and-cache step, same as it does
  * for `fromCDN()`'s `e'...'` extension registration — see `resolveCddl()`
- * there). Only consulted when `schema` is defined at all (i.e. `options.
+ * there). Only consulted when `cddl` is defined at all (i.e. `options.
  * cddl` was set) — `options.eRefKeys` defaults to `true` and only an
  * explicit `false` turns this back off — see `FromJSOptions.eRefKeys`.
  * The scope this starts from is the schema's own root rule, or
- * `options.cddlValidationOptions.rule` when set — the same rule
+ * `cddl.rule` (`cddlValidationOptions.rule`) when set — the same rule
  * `assertCddl()`'s own subsequent validation will actually check the
  * result against (see `cddl/eRefScope.ts`'s own module doc).
  *
- * `complete` can still replace nodes, for the tags that `schema` implies (see
+ * `complete` can still replace nodes, for the tags that the schema implies (see
  * `FromJSOptions.implicitTags`). `makeTag` wraps `inner` in a tag exactly as
  * converting a JS value carrying that tag would (`parseTag()` hooks first, so
  * e.g. tag 1 becomes the `dt` extension's `DT'…'` node).
@@ -200,7 +200,7 @@ const TWO_TO_64 = 2 ** 64;
 export function fromJS(
   value: unknown,
   options?: FromJSOptions,
-  schema?: CddlSchema,
+  cddl?: { readonly schema: CddlSchema; readonly rule: string | undefined },
   complete?: (
     item: CborItem,
     makeTag: (tag: bigint, inner: CborItem) => CborItem
@@ -223,8 +223,8 @@ export function fromJS(
       Object.keys(rest).length > 0 ? (rest as FromJSOptions) : undefined;
   }
   const eRefScope: ActiveERefScope | undefined =
-    options?.eRefKeys !== false && schema
-      ? resolveActiveScope(schema, options?.cddlValidationOptions?.rule)
+    options?.eRefKeys !== false && cddl
+      ? resolveActiveScope(cddl.schema, cddl.rule)
       : undefined;
   const conversion = {
     ...resolveExtensions(options),

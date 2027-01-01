@@ -140,8 +140,17 @@ export const OPTION_NAMES = {
 
 // ─── Copying ──────────────────────────────────────────────────────────────────
 
-/** Called with a `this` that isn't the options, as with `JSON`. */
-const HAS_OWN_THIS = new Set(['reviver', 'replacer']);
+/**
+ * Functions that aren't methods of the options, so they stay as they are: some
+ * are called with another `this`, as with `JSON`. The others are values, and
+ * `bind()` would lose the properties of a function.
+ */
+const NOT_METHODS = new Set([
+  'reviver',
+  'replacer',
+  'maxDepth',
+  'cddlValidationOptions',
+]);
 
 /** Whether `proto` is the end of a prototype chain: also that of an iframe. */
 function isObjectPrototype(proto: object): boolean {
@@ -171,7 +180,7 @@ export function ownOptions<T extends object | undefined>(
   const own: Record<PropertyKey, unknown> = {};
   const add = (key: PropertyKey, value: unknown) => {
     own[key] =
-      typeof value === 'function' && !HAS_OWN_THIS.has(key as string)
+      typeof value === 'function' && !NOT_METHODS.has(key as string)
         ? value.bind(options)
         : value;
   };
@@ -199,5 +208,30 @@ export function withDefaults<D extends object, T extends object>(
   ...names: (readonly string[])[]
 ): (D & T) | T | undefined {
   const own = ownOptions(options, ...names);
-  return defaults ? { ...ownOptions(defaults, ...names), ...(own as T) } : own;
+  if (!defaults) return own;
+  const ownDefaults = ownOptions(defaults, ...names);
+  // The defaults are copied first: this is the order in which getters run
+  const base = { ...ownDefaults };
+  const given = { ...own };
+  const merged = { ...base, ...given } as Record<string, unknown>;
+  // Whether and how items are validated must not get lost without notice. So
+  // these are also taken if they aren't enumerable, or if only the `get` trap
+  // of a `Proxy` knows them, but not read if they have no effect.
+  const addHidden = (name: string) => {
+    if (name in given) return;
+    let value = hidden(own, name);
+    if (value === undefined && !(name in merged))
+      value = hidden(ownDefaults, name);
+    if (value !== undefined) merged[name] = value;
+  };
+  if (names.some((list) => list.includes('cddl'))) {
+    addHidden('cddl');
+    if (merged.cddl) addHidden('cddlValidationOptions');
+  }
+  return merged as D & T;
+}
+
+/** The option `name`, which a copy of `options` doesn't have. */
+function hidden(options: object | undefined, name: string): unknown {
+  return (options as Record<string, unknown> | undefined)?.[name];
 }

@@ -594,9 +594,17 @@ describe('content of byte strings that a CDDL schema describes', () => {
 });
 
 describe('maxDepth', () => {
-  test.each([NaN, 1.5, -1, Infinity, -Infinity, '3' as unknown as number])(
-    'has to be a non-negative integer: %s',
-    (maxDepth) => {
+  test.each([
+    ...[NaN, 1.5, -1, Infinity, -Infinity].map((n) => [String(n), n]),
+    ['"3"', '3'],
+    ['null', null],
+    ['false', false],
+    ['3n', 3n],
+    ['an object', Object.create(null)],
+    ['a function', () => 3],
+  ] as [string, number][])(
+    'has to be a non-negative integer, not %s',
+    (shown, maxDepth) => {
       const options = { maxDepth, strict: false, silent: true };
       const replacer = () => CBOR.OMIT;
       const none = new Uint8Array();
@@ -617,7 +625,9 @@ describe('maxDepth', () => {
       ]) {
         const error = getError(run);
         expect(error).toBeInstanceOf(RangeError);
-        expect(error.message).toMatch(/^maxDepth must be/);
+        expect(error.message).toBe(
+          `maxDepth must be a non-negative integer, not ${shown}`
+        );
       }
     }
   );
