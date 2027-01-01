@@ -54,6 +54,27 @@ jobs:
       - run: npm run test:exports
       - run: npm test
 
+  bun:
+    name: Bun
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # For npm, which installs the packages and builds
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: npm ci
+      - run: npm run build
+      - run: bun scripts/check-package-exports.mjs
+      - run: npm run test:bun
+
   vectors:
     name: Third-party test vectors
     runs-on: ubuntu-24.04
@@ -98,7 +119,7 @@ jobs:
   # `needs`.
   ci-ok:
     name: CI OK
-    needs: [check, test, vectors, browser]
+    needs: [check, test, bun, vectors, browser]
     # Not skipped when a job fails: GitHub takes a skipped check as passed
     if: always()
     runs-on: ubuntu-24.04
