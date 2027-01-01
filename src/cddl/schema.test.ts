@@ -110,6 +110,7 @@ describe('CDDL.compile', () => {
     }
     // A parenthesized plain type is still a type; later rules may be groups.
     expect(CDDL.compile('p = (int)').warnings).toBeUndefined();
+    expect(CDDL.compile('p = ((int))').warnings).toBeUndefined();
     expect(
       CDDL.compile('start = int\ng = (a: 1, b: 2)').warnings
     ).toBeUndefined();

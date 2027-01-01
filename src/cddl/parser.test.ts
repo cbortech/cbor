@@ -275,6 +275,29 @@ describe('CDDL parser: groups', () => {
     expect(t1.op).toEqual({ kind: 'ctl', name: 'size' });
   });
 
+  test('so is one in several parentheses', () => {
+    const t1 = type1Of('t = (((int / tstr))) .size 1');
+    expect(t1.op).toEqual({ kind: 'ctl', name: 'size' });
+    expect(t1.target).toMatchObject({
+      kind: 'paren',
+      start: 4,
+      end: 20,
+      type: {
+        start: 5,
+        end: 19,
+        alternatives: [{ target: { kind: 'paren', start: 5, end: 19 } }],
+      },
+    });
+    for (const cddl of [
+      't = {((int)) => 1}',
+      't = {((int)) ^ => 1}',
+      't = {* (((int) / tstr)) => 1}',
+      't = [((int)) / tstr]',
+      't = ((1))..5',
+    ])
+      expect(() => parseCDDL(cddl), cddl).not.toThrow();
+  });
+
   test('a trailing comma is recorded and marks the expression as a group', () => {
     const body = rule1('a = (int,)').body;
     expect(body.kind).toBe('entry-group');
@@ -292,6 +315,10 @@ describe('CDDL parser: groups', () => {
 
   test('group syntax inside an operator-adjacent paren is rejected', () => {
     expect(() => parseCDDL('t = (a: 1) .size 2')).toThrow(CddlSyntaxError);
+    for (const group of ['', 'a: 1', '? 1', '1,', '1, 2', '1 // 2']) {
+      const cddl = `t = {((${group})) => 1}`;
+      expect(() => parseCDDL(cddl), cddl).toThrow(CddlSyntaxError);
+    }
   });
 
   test('member value types may contain choices', () => {

@@ -32,6 +32,8 @@ test.each([
   ['g<h<T>>', 'g<h<U>>'],
   ['g<(T .size 3)>', 'g<(U .size 3)>'],
   ['g<~h<T>>', 'g<~h<U>>'],
+  ['g<~T>', 'g<~U>'],
+  ['g<[~T]>', 'g<[~U]>'],
   ['g<&h<T>>', 'g<&h<U>>'],
   ['g<#6.<T>(U)>', 'g<#6.<U>(T)>'],
 ])('%s is the same as %s', (a, b) => {
@@ -58,10 +60,10 @@ test.each([
   ['g<[T, T // W]>', 'g<[T // T, W]>'],
   ['g<1..2>', 'g<1...2>'],
   ['g<#6.1(T)>', 'g<#6.2(T)>'],
+  ['g<~T>', 'g<~W>'],
+  ['g<~T>', 'g<T>'],
   // Always the rules `T` and `U`, whatever the parameters stand for
-  ['g<~T>', 'g<~U>'],
   ['g<&T>', 'g<&U>'],
-  ['g<[~T]>', 'g<[~U]>'],
   // Not named the same
   ['g<{T => int}>', 'g<{int => int}>'],
 ])('%s is not the same as %s', (a, b) => {
@@ -99,8 +101,16 @@ test('only parameters count, not rules of the same name', () => {
     expect(a === b).toBe(c === d);
     return a !== b;
   };
-  for (const type of ['T', '{T => int}', '{a: [T]}', '~h<T>', '&h<[T]>'])
+  for (const type of [
+    'T',
+    '{T => int}',
+    '{a: [T]}',
+    '~T',
+    '[~T]',
+    '~h<T>',
+    '&h<[T]>',
+  ])
     expect(differs(type)).toBe(true);
-  for (const type of ['int', '~T', '&T', 'T<int>', '{T: int}', '"T"', '[~T]'])
+  for (const type of ['int', '&T', 'T<int>', '{T: int}', '"T"', '[&T]'])
     expect(differs(type)).toBe(false);
 });

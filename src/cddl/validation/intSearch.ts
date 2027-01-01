@@ -9,10 +9,10 @@ import type { Ctx, Env } from './context';
 import { resolveValue } from './literals';
 import {
   bindGenericsForDef,
-  isPlainTypeEntry,
   plainChoices,
   resolveGroupRef,
   ruleDefs,
+  typeOfEntry,
 } from './rules';
 
 /**
@@ -94,7 +94,8 @@ function findIntInRange(
       return null;
     }
     case 'paren':
-      return findIntInRangeType(t2.type, min, max, env, ctx, depth + 1);
+      // Doesn't count for the depth: there are no others right inside of it
+      return findIntInRangeType(t2.type, min, max, env, ctx, depth);
     case 'ref': {
       const binding = env?.get(t2.name);
       if (binding && !t2.genericArgs)
@@ -111,19 +112,13 @@ function findIntInRange(
       let sawUnknown = false;
       let best: bigint | null = null;
       for (const def of defs) {
-        if (!isPlainTypeEntry(def.body)) {
+        const type = typeOfEntry(def.body);
+        if (!type) {
           sawUnknown = true;
           continue;
         }
         const defEnv = bindGenericsForDef(def, t2.genericArgs, env);
-        const r = findIntInRangeType(
-          def.body.value,
-          min,
-          max,
-          defEnv,
-          ctx,
-          depth + 1
-        );
+        const r = findIntInRangeType(type, min, max, defEnv, ctx, depth + 1);
         if (typeof r === 'bigint' && (best === null || r < best)) best = r;
         if (r === undefined) sawUnknown = true;
       }
@@ -172,7 +167,7 @@ function findIntInRangeType(
 ): bigint | null | undefined {
   let sawUnknown = false;
   let best: bigint | null = null;
-  for (const alt of type.alternatives) {
+  for (const alt of ctx.alternativesOf(type)) {
     const r = findIntInRangeType1(alt, min, max, env, ctx, depth);
     if (typeof r === 'bigint' && (best === null || r < best)) best = r;
     if (r === undefined) sawUnknown = true;

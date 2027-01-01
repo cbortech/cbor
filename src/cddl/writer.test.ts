@@ -145,6 +145,11 @@ socketed = {$$ext}
     ).toBe('start = int\ng = (a: 1,)\nm = {x: int,}\narr = [1, 2,]\n');
   });
 
+  test('nested parentheses are kept', () => {
+    const text = 'a = {((int)) => 1, ((1))..5 => ((tstr))}\nb = ((int))\n';
+    expect(roundtrips(text)).toBe(text);
+  });
+
   test('empty containers', () => {
     expect(roundtrips('a = {}\nb = []\nc = ()')).toBe(
       'a = {}\nb = []\nc = ()\n'

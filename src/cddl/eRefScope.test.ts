@@ -1347,20 +1347,24 @@ test('an array of another length costs no more than one that fits', () => {
   expect(steps).toBeLessThan(10);
 });
 
-describe('`~name` and `&name` mean the rule, not a generic parameter', () => {
+describe('`~name` can mean a generic parameter, `&name` only a rule', () => {
   const RULES =
     'A<T> = M<~T>\nB<U> = M<~U>\nM<K> = { &(title: 1) => int, ? K => int }\n' +
     'T = #6.1("other")\nU = #6.1("title")\n';
   const label = (cddl: string): string =>
     CBOR.fromCDN('{1:1}', { cddl }).toCDN();
 
+  // `~T` is what is in the tag given for `T`, not in that of the rule `T`
+  const OTHER = 'A<#6.1("other")>';
+  const TITLE = 'A<#6.1("title")>';
   test.each([
-    ['A<int>', `{e'title':1}`],
-    ['B<int>', '{1:1}'],
-    ['A<int> / B<int>', '{1:1}'],
-    ['B<int> / A<int>', '{1:1}'],
+    [OTHER, `{e'title':1}`],
+    [TITLE, '{1:1}'],
+    [`${OTHER} / ${TITLE}`, '{1:1}'],
+    [`${TITLE} / ${OTHER}`, '{1:1}'],
   ])('~ in %s', (root, cdn) => {
-    expect(label(`root = ${root}\n${RULES}`)).toBe(cdn);
+    for (const rules of [RULES, RULES.replace('"other"', '"title"')])
+      expect(label(`root = ${root}\n${rules}`)).toBe(cdn);
   });
 
   test.each(['A<int> / B<int>', 'B<int> / A<int>'])('& in %s', (root) => {

@@ -8,7 +8,7 @@ import { bytesEqual } from '../../utils/bytes';
 import type { CddlType1, CddlType2, CddlValue } from '../ast';
 import { byteValue, describeInt, intValueOf, textValue } from '../nodeValues';
 import type { Ctx, Env, PathSeg } from './context';
-import { bindGenericsForDef, isPlainTypeEntry, ruleDefs } from './rules';
+import { bindGenericsForDef, ruleDefs, soleTarget, typeOfEntry } from './rules';
 
 export function matchesLiteral(item: CborItem, v: CddlValue): boolean {
   switch (v.type) {
@@ -45,10 +45,9 @@ export function resolveValue(
   if (depth > 32) return undefined;
   if (t2.kind === 'value') return t2;
   if (t2.kind === 'paren') {
-    const only =
-      t2.type.alternatives.length === 1 ? t2.type.alternatives[0] : undefined;
-    if (!only || only.op) return undefined;
-    return resolveValue(only.target, env, ctx, depth + 1);
+    // Only references to rules count for the depth
+    const target = soleTarget(t2.type, ctx);
+    return target && resolveValue(target, env, ctx, depth);
   }
   if (t2.kind !== 'ref') return undefined;
   const binding = env?.get(t2.name);
@@ -58,13 +57,11 @@ export function resolveValue(
   }
   const defs = ruleDefs(ctx, t2.name);
   if (!defs || defs.length !== 1) return undefined;
-  const body = defs[0]!.body;
-  if (!isPlainTypeEntry(body) || body.value.alternatives.length !== 1)
-    return undefined;
-  const only = body.value.alternatives[0]!;
-  if (only.op) return undefined;
+  const type = typeOfEntry(defs[0]!.body);
+  const target = type && soleTarget(type, ctx);
+  if (!target) return undefined;
   const newEnv = bindGenericsForDef(defs[0]!, t2.genericArgs, env);
-  return resolveValue(only.target, newEnv, ctx, depth + 1);
+  return resolveValue(target, newEnv, ctx, depth + 1);
 }
 
 export function matchRange(
