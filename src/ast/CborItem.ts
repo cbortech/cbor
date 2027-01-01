@@ -28,6 +28,7 @@ import {
   showsComments,
   ADDED_COMMENTS,
   IN_CHAIN,
+  IN_RETRY,
   type RenderedCdn,
 } from '../cdn/serializing/comments';
 import { CborWriter } from '../cbor/encode';
@@ -570,10 +571,12 @@ function toReadonlyCdnOptions(options: ToCDNOptions): ReadonlyToCDNOptions {
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
     [ADDED_COMMENTS]?: unknown;
     [IN_CHAIN]?: unknown;
+    [IN_RETRY]?: unknown;
   };
   delete rest[CDN_OVERRIDE_TRACKER];
   delete rest[ADDED_COMMENTS];
   delete rest[IN_CHAIN];
+  delete rest[IN_RETRY];
   deleteInternalOptions(rest);
   return textStringFormat
     ? { ...rest, textStringFormat: [...textStringFormat] }
@@ -670,7 +673,8 @@ export abstract class CborItem {
    * spelling instead of always regenerating `prefix'...'` notation from the
    * resolved value. Left `undefined` for nodes not parsed from one of these
    * forms, and if the text may not say what the node is: with an encoding
-   * indicator that was ignored in it, or one that is outside of it.
+   * indicator that was ignored in it, or one that is outside of it. Nor is it
+   * set if the text can only be read with `strict: false`, due to a `... + 1`.
    */
   appSeqSource?: string;
 

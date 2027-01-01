@@ -232,12 +232,11 @@ function findMatchingClose(
  *   `+`-concatenation chain (`"a" + "b" + h'63'`, `"a" + ...`, `... + "b"`,
  *   ...) is consumed as this one item — a chain never continues past any
  *   other atom. **Except**: when the chain's own first atom is `ELLIPSIS`,
- *   `src/cdn/parsing/items.ts` reads each `+`-joined continuation via
- *   its *general* value parser (`parseValue()`), not the restricted
- *   string/byte-literal-only rule that governs every other chain — so
- *   `... + (_ "a")`, `... + [1, 2]`, `... + 100(2)`, even `... + ...`, are
- *   all valid, and each continuation's extent is found by recursing into
- *   this same function instead of checking `CHAIN_ATOM_TYPES` membership.
+ *   `src/cdn/parsing/items.ts` also takes `<<...>>`, `prefix<<...>>` and
+ *   `prefix'...'` after a `+`, not just the string/byte literals that every
+ *   other chain is restricted to, so each continuation's extent is found by
+ *   recursing into this same function instead of checking `CHAIN_ATOM_TYPES`
+ *   membership.
  */
 function consumeOneItem(
   tokens: Token[],
@@ -265,9 +264,8 @@ function consumeOneItem(
   if (p < end && tokens[p].type === 'ENCODING_INDICATOR') p++;
 
   if (tokens[start].type === 'ELLIPSIS') {
-    // An elision-chain start: each continuation after a `+` may be *any*
-    // value shape (a tag, container, indefinite-length string group,
-    // app-sequence, ...), not just a string/byte
+    // An elision-chain start: each continuation after a `+` may also be
+    // `<<...>>`, an app-sequence or an app-string, not just a string/byte
     // literal — so find its extent generically by recursing, rather than
     // checking `CHAIN_ATOM_TYPES` membership the way every other chain
     // shape does below.

@@ -92,6 +92,24 @@ export abstract class CborIndefiniteString<
       : [];
   }
 
+  /** Whether to write `ilbs<<...>>` or `ilts<<...>>` instead of `(_ ...)`. */
+  private _usesPrefix(options: ToCDNOptions | undefined): boolean {
+    return !!options?.modernStreamSyntax && options.appPrefix !== false;
+  }
+
+  /**
+   * @internal
+   * Whether this is written as something that can follow `... +`, which
+   * `(_ ...)` can't.
+   */
+  _isChainPart(options: ToCDNOptions | undefined): boolean {
+    return (
+      options?.encodingIndicators === 'never' ||
+      this.chunks.length === 0 ||
+      this._usesPrefix(options)
+    );
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -103,8 +121,7 @@ export abstract class CborIndefiniteString<
     // `ilbs<<...>>` or `ilts<<...>>` replaces the legacy `(_ ...)` marker
     // notation; falls back to it when `appPrefix` disables app-string
     // notation entirely.
-    const usePrefix =
-      !!options?.modernStreamSyntax && options?.appPrefix !== false;
+    const usePrefix = this._usesPrefix(options);
     if (!usePrefix && this.chunks.length === 0) return empty;
     const basePath = path ?? [];
     const dispatch = needsCdnItemDispatch(options);

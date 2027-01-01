@@ -231,7 +231,7 @@ describe('the same depth for CBOR, CDN and JavaScript', () => {
     // More levels in the encoding than in the notation
     ['...', 1],
     ['["a" + ...]', 4],
-    ['[... + [1]]', 4],
+    ["[... + IP'192.0.2.0/24']", 5],
     ["[h'01...02']", 4],
     ['[18446744073709551616]', 2],
     ["[DT'2020-01-01T00:00:00Z']", 2],

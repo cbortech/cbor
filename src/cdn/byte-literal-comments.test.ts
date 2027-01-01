@@ -9,10 +9,12 @@ import type { ToCDNOptions } from '../types';
 // agree on where they are. `String.raw` shows the source as it is.
 const { raw } = String;
 const extensions = [b32, h32];
+// `... + 888_2(null)` is an error otherwise
+const lenient = { strict: false, silent: true };
 const hex = (text: string) =>
-  bytesToHex(CBOR.fromCDN(text, { extensions }).toCBOR());
+  bytesToHex(CBOR.fromCDN(text, { extensions, ...lenient }).toCBOR());
 const format = (text: string, options: ToCDNOptions) =>
-  CBOR.format(text, { extensions, ...options });
+  CBOR.format(text, { extensions, ...lenient, ...options });
 
 describe('leaving out the comments in a preserved literal', () => {
   test.each([

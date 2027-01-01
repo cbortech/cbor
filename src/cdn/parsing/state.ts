@@ -35,7 +35,7 @@ import type { LiteralFeatures } from './notation';
 import { syntaxErrorAt, tokenPosition } from './positions';
 
 /** Tokens that no item starts with. */
-const NOT_AN_ITEM: ReadonlySet<TokenType> = new Set<TokenType>([
+export const NOT_AN_ITEM: ReadonlySet<TokenType> = new Set<TokenType>([
   'RBRACKET',
   'RBRACE',
   'RPAREN',
@@ -99,8 +99,11 @@ export class ParserState {
   /** What `onWarning()` threw, in an object as it can be anything. */
   private _thrownByCaller: { readonly error: unknown } | undefined;
 
-  /** Where the last indicator is that was reported and isn't in the result. */
-  ignoredIndicatorOffset = -1;
+  /**
+   * Where the last thing is that must not be written again: an indicator that
+   * was reported and isn't in the result, or a `... + 1`.
+   */
+  staleSourceOffset = -1;
 
   /** Prefixes for which a missing-extension hint has already been emitted. */
   readonly hintedPrefixes = new Set<string>();
@@ -159,16 +162,16 @@ export class ParserState {
   }
 
   /**
-   * Whether the notation from `tok` on has an indicator that was ignored. Its
-   * source must not be kept then, as `toCDN()` would write that indicator.
+   * Whether there is something in the notation from `tok` on that must not be
+   * written again. Its source must not be kept then, as `toCDN()` would do that.
    */
-  hasIgnoredIndicatorSince(tok: Token): boolean {
-    return this.ignoredIndicatorOffset >= tok.offset;
+  hasStaleSourceSince(tok: Token): boolean {
+    return this.staleSourceOffset >= tok.offset;
   }
 
   /** `warnOrFail()` for an indicator at `tok` that isn't used. */
   ignoreIndicator(msg: string, tok: Token): void {
-    this.ignoredIndicatorOffset = tok.offset;
+    this.staleSourceOffset = tok.offset;
     this.warnOrFail(msg, tok);
   }
 
@@ -321,7 +324,7 @@ export class ParserState {
       // It is a tag, but the indicator isn't meant for the number of that.
       // Valid notation, so no violation: indicators have to be accepted, with a
       // warning if ignored (draft-ietf-cbor-edn-literals-27 §4).
-      this.ignoredIndicatorOffset = tok.offset;
+      this.staleSourceOffset = tok.offset;
       this._hint(
         `encoding indicator _${ew} of an unresolved app-extension literal is ignored`,
         tok

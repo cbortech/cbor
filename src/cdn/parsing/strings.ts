@@ -230,6 +230,32 @@ export function isBytesToken(type: string): boolean {
   return type === 'BYTES_HEX' || type === 'SQSTR' || type === 'BYTES_B64';
 }
 
+/** Whether this token is a string literal, also one with a `...` in it. */
+export function isStringLiteralToken(type: string): boolean {
+  return (
+    type === 'TSTR' ||
+    type === 'RAWSTRING' ||
+    type === 'BYTES_HEX_ELIDED' ||
+    isBytesToken(type)
+  );
+}
+
+/**
+ * Whether this token starts a `string1` of draft-25 §5.1, which is all that can
+ * be joined to a `...` by `+`. That includes any `prefix'...'` and
+ * `prefix<<...>>`, whatever they stand for, and `<<...>>`, but not `(_ ...)`.
+ */
+export function isString1Token(type: string): boolean {
+  return (
+    isStringLiteralToken(type) ||
+    type === 'APP_STRING' ||
+    type === 'APP_SEQUENCE' ||
+    type === 'LT_LT' ||
+    type === 'EMPTY_INDEF_BYTES' ||
+    type === 'EMPTY_INDEF_TEXT'
+  );
+}
+
 /**
  * Decode a hex payload, converting the codec's plain SyntaxError (e.g. odd
  * length) into a CdnSyntaxError carrying the token's position.

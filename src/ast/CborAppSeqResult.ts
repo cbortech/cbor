@@ -115,8 +115,11 @@ export class CborAppSeqResult extends CborItem {
     this.inner._encode(writer, options);
   }
 
-  /** Whether to write the source, unless an `itemOptions` callback objects. */
-  private _sourceEligible(options: ToCDNOptions | undefined): boolean {
+  /**
+   * @internal
+   * Whether to write the source, unless an `itemOptions` callback objects.
+   */
+  _sourceEligible(options: ToCDNOptions | undefined): boolean {
     return (
       options?.appPrefix !== false &&
       (options?.encodingIndicators ?? 'auto') === 'auto' &&

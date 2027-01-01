@@ -235,7 +235,8 @@ const staleSource = new HiddenValue<string>();
 /**
  * Remember that `source`, if there is one, isn't what was read for `node`:
  * because of an encoding indicator that comes after it, as in `same<<1(2)>>_1`
- * for the `1(2)`, or of one in it that was ignored. It is the `ednSource` of a
+ * for the `1(2)`, or of one in it that was ignored. Or it can't be read again
+ * without `strict: false`, due to a `... + 1` in it. It is the `ednSource` of a
  * `CborAppSeqResult`, or would be the `appSeqSource` of another node. That is
  * public, so it must not be set then: an extension may just write it.
  */
