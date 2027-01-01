@@ -77,12 +77,7 @@ export function rangeAtChar(
   ranges: NodeRange[],
   pos: number
 ): NodeRange | undefined {
-  let best: NodeRange | undefined;
-  for (const r of ranges) {
-    if (pos < r.charStart || pos >= r.charEnd) continue;
-    if (!best || r.depth > best.depth) best = r;
-  }
-  return best;
+  return deepest(ranges, (r) => pos >= r.charStart && pos < r.charEnd);
 }
 
 /** Deepest range containing the given byte position. */
@@ -90,10 +85,15 @@ export function rangeAtByte(
   ranges: NodeRange[],
   pos: number
 ): NodeRange | undefined {
+  return deepest(ranges, (r) => pos >= r.byteStart && pos < r.byteEnd);
+}
+
+function deepest(
+  ranges: NodeRange[],
+  contains: (range: NodeRange) => boolean
+): NodeRange | undefined {
   let best: NodeRange | undefined;
-  for (const r of ranges) {
-    if (pos < r.byteStart || pos >= r.byteEnd) continue;
-    if (!best || r.depth > best.depth) best = r;
-  }
+  for (const r of ranges)
+    if (contains(r) && (!best || r.depth > best.depth)) best = r;
   return best;
 }

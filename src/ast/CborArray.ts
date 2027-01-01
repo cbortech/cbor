@@ -19,9 +19,11 @@ import {
 import {
   formatTrailingComments,
   hasPreservedComments,
-  pushAll,
-  serializeContainer,
-} from '../cdn/serialize-utils';
+  ADDED_COMMENTS,
+  type AddedComments,
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { pushAll } from '../utils/arrays';
 import { byteToHexUpper, bytesToSpacedHexUpper } from '../utils/hex';
 
 /** CBOR Major Type 4 — array (definite- or indefinite-length). */
@@ -55,6 +57,10 @@ export class CborArray extends CborItem {
     for (const item of this.items) item._encode(writer, options);
   }
 
+  override get _holdsComments(): boolean {
+    return true;
+  }
+
   override _toCDN(
     options: ToCDNOptions | undefined,
     depth: number,
@@ -73,6 +79,9 @@ export class CborArray extends CborItem {
             parent: this,
           })
         : options;
+    const added = (
+      options as { [ADDED_COMMENTS]?: AddedComments } | undefined
+    )?.[ADDED_COMMENTS];
     return serializeContainer({
       node: this,
       options,
@@ -82,22 +91,38 @@ export class CborArray extends CborItem {
       count: this.items.length,
       indefiniteLength: this.indefiniteLength,
       encodingWidth: this.encodingWidth,
-      hasEntryComments: (i) => hasPreservedComments(this.items[i]),
+      hasEntryComments: (i) =>
+        hasPreservedComments(this.items[i]) || !!added?.has(this.items[i]),
       renderEntry: (i) =>
-        this.items[i]._toCDN(
+        this.items[i]._render(
           childOptions(i),
           depth + 1,
           dispatch ? [...basePath, i] : undefined
         ),
       entryIsLeaf: (i) => !this.items[i]._containsCdnContainer,
-      entryIsMultiWordText: (i) =>
-        this.items[i]._isMultiWordText(
-          childOptions(i),
-          true,
-          dispatch ? [...basePath, i] : undefined
-        ),
-      entryLeadingNode: (i) => this.items[i],
-      entryTrailing: (i, style) => formatTrailingComments(this.items[i], style),
+      entryIsMultiWordText: (i, text) =>
+        this.items[i]._isMultiWordText(childOptions(i), true, text),
+      entryLeadingNode: (i) => {
+        const item = this.items[i];
+        const leading = added?.get(item)?.leading;
+        if (!leading?.length) return item;
+        return {
+          blankLineBefore: item.blankLineBefore,
+          comments: {
+            leading: [...(item.comments?.leading ?? []), ...leading],
+          },
+        };
+      },
+      entryTrailing: (i, unwritten, options, indent) => {
+        const item = this.items[i];
+        const trailing = added?.get(item)?.trailing;
+        return formatTrailingComments(
+          item,
+          trailing ? [...unwritten, ...trailing] : unwritten,
+          options,
+          indent
+        );
+      },
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

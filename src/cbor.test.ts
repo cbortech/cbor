@@ -730,7 +730,7 @@ describe('CBOR.format()', () => {
 
   test('comment stripping never touches an unrecognized app-string prefix', () => {
     // The parser propagates ednSource to *any* extension whose
-    // parseAppString returns a plain CborByteString (see parser.ts),
+    // parseAppString returns a plain CborByteString (see parsing/items.ts),
     // regardless of what that extension's own content syntax is. A `#`/`/`
     // there could be the extension's own ordinary data — stripping must not
     // guess at comment syntax for a prefix it doesn't specifically know.
@@ -750,7 +750,7 @@ describe('CBOR.format()', () => {
 
   test('comment stripping is not fooled by a user extension overriding a built-in prefix', () => {
     // A user extension registered under the same prefix as a built-in
-    // (`b32`) overrides it (see parser.ts's extension registration) — the
+    // (`b32`) overrides it (see `ParserState`'s constructor) — the
     // resolved extension is this custom one, not the real b32, so its
     // content must not be treated as hex/b32 comment syntax.
     const textEncoder = new TextEncoder();
@@ -1097,6 +1097,31 @@ describe('CBOR.format()', () => {
     ).toBe("b1<<h'01', h'02'>>");
   });
 
+  test('modernConcat: true is as deep as what it is in, if it has comments', () => {
+    expect(
+      CBOR.format('[["a" + /c/ "b", h\'01\' + /d/ h\'02\']]', {
+        indent: 2,
+        preserveComments: true,
+        preserveByteString: true,
+        preserveConcatenation: true,
+        modernConcat: true,
+      })
+    ).toBe(`[
+  [
+    t1<<
+      "a",
+      /c/
+      "b"
+    >>,
+    b1<<
+      h'01',
+      /d/
+      h'02'
+    >>
+  ]
+]`);
+  });
+
   test('modernConcat: true falls back to + when appPrefix is false', () => {
     expect(
       CBOR.format('"a" + "b"', {
@@ -1140,7 +1165,157 @@ describe('CBOR.format()', () => {
         preserveConcatenation: true,
         preserveComments: true,
       })
-    ).toBe('"a" +\n  # note\n  "b"');
+    ).toBe('"a" + # note\n  "b"');
+  });
+
+  test('keeps own-line and end-of-line comments between text parts apart', () => {
+    const src = '"a" + // one\n  // two\n  /* three */\n  "b"';
+    expect(
+      CBOR.format(src, {
+        indent: 2,
+        preserveConcatenation: true,
+        preserveComments: true,
+      })
+    ).toBe(src);
+  });
+
+  test.each([
+    [
+      'block comment before `+`, line comment after',
+      '"a" /* one */ + // two\n  "b"',
+      '"a" + /* one */ // two\n  "b"',
+    ],
+    [
+      'block comment ending the line of a `+`',
+      '"a" /* one */ +\n  "b"',
+      '"a" + /* one */\n  "b"',
+    ],
+    [
+      'block comment starting the line of a leading `+`',
+      '"a"\n  /* one */ + // two\n  "b"',
+      '"a" +\n  /* one */ // two\n  "b"',
+    ],
+    [
+      'line comment before `+`, block comment after',
+      '"a" // one\n  + /* two */\n  "b"',
+      '"a" + // one\n  /* two */\n  "b"',
+    ],
+    [
+      'line comments on both sides of `+`',
+      '"a" // one\n  + // two\n  "b"',
+      '"a" + // one\n  // two\n  "b"',
+    ],
+    [
+      'block comments with the next part on the same line',
+      '"a" /* one */ + /* two */ "b"',
+      '"a" +\n  /* one */\n  /* two */\n  "b"',
+    ],
+  ])('comments around `+`: %s', (_name, src, expected) => {
+    const options = {
+      indent: 2,
+      preserveConcatenation: true,
+      preserveComments: true,
+    } as const;
+    expect(CBOR.format(src, options)).toBe(expected);
+    expect(CBOR.format(expected, options)).toBe(expected);
+  });
+
+  test('an empty block comment does not become a line comment in cdn-style', () => {
+    const options = {
+      indent: 2,
+      preserveConcatenation: true,
+      comments: 'cdn-style',
+    } as const;
+    const chain = CBOR.format(
+      '"a" + /**/ /* hello\n"c" + // */\n  "b"',
+      options
+    );
+    expect(CBOR.fromCDN(chain).toJS()).toBe('ab');
+    expect(CBOR.format('/**/ 1', options)).toBe('/ / 1');
+    expect(CBOR.format('100(/**/ 1)', options)).toContain('/ / 1');
+  });
+
+  test('a block comment ending in a backslash does not extend past its end in cdn-style', () => {
+    const out = CBOR.format('"[" + /*path\\*/\n"1," + /*#*/\n"2]"', {
+      indent: 2,
+      preserveConcatenation: true,
+      splitCdn: true,
+      comments: 'cdn-style',
+    });
+    expect(out).toContain('/*path\\*/');
+    expect(CBOR.fromCDN(out).toJS()).toBe('[1,2]');
+  });
+
+  describe('splitCdn keeps comments between concatenated parts', () => {
+    const options = {
+      indent: 2,
+      preserveComments: true,
+      preserveConcatenation: true,
+      splitCdn: true,
+      splitNewline: true,
+      inlineLeafContainers: true,
+    } as const;
+
+    test('an already formatted chain is left unchanged', () => {
+      const src = [
+        '{',
+        '  "value": "{" +',
+        '      "\\"mode\\":\\"log\\"," + // off / log',
+        '      "\\"max\\":{" + // limits',
+        '        "\\"mfa\\":1000" + // per request',
+        '        // "\\"other\\":1" + // unused',
+        '      "}" +',
+        '    "}"',
+        '}',
+      ].join('\n');
+      expect(CBOR.format(src, options)).toBe(src);
+    });
+
+    test('only brackets around a comment are kept expanded', () => {
+      expect(CBOR.format('"[[1,2]," + // c\n "[3,4]]"', options)).toBe(
+        '"[" +\n    "[1,2]," + // c\n    "[3,4]" +\n  "]"'
+      );
+    });
+
+    test('a comment in the middle of an entry gets its own part boundary', () => {
+      expect(CBOR.format('"{\\"a\\":" + // c\n "1}"', options)).toBe(
+        '"{" +\n    "\\"a\\":" + // c\n      "1" +\n  "}"'
+      );
+    });
+
+    test.each([
+      ['empty first part', '"" + // c\n  "[1]"'],
+      ['empty last part', '"[1]" + // c\n  ""'],
+      ['content without structure', '"12" + // c\n  "3"'],
+      [
+        'whitespace-only part between two comments',
+        '"[" + // first\n  " " + // second\n  "1]"',
+      ],
+      [
+        'empty part between two comments',
+        '"[" + // first\n  "" + // second\n  "1]"',
+      ],
+    ])('falls back to the preserved parts: %s', (_name, src) => {
+      expect(CBOR.format(src, options)).toBe(src);
+    });
+
+    test('empty brackets with a comment inside', () => {
+      expect(CBOR.format('"[" +\n// c\n"]"', options)).toBe(
+        '"[" +\n    // c\n  "]"'
+      );
+    });
+  });
+
+  test('splitCdn does not print warnings for text that is not CDN', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(CBOR.format('"1.30.0"', { indent: 2, splitCdn: true })).toBe(
+        '"1.30.0"'
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('preserves comments in each gap of a 3-part text string chain', () => {
@@ -1412,6 +1587,24 @@ describe('CBOR.format()', () => {
         inlineLeafContainers: true,
       })
     ).toBe('"[" +\n    "100(\\"two words\\")" +\n  "]"');
+  });
+
+  test('splitCdn + inlineLeafContainers: an indefinite-length string after a number is not the content of a tag', () => {
+    const format = (cdn: string) =>
+      CBOR.fromJS(cdn).toCDN({
+        indent: 2,
+        splitCdn: true,
+        inlineLeafContainers: true,
+      });
+    expect(format('[1 (_ "two words")]')).toBe(
+      '"[" +\n    "1 (_ " +\n      "\\"two words\\"" +\n    ")" +\n  "]"'
+    );
+    // The same as after a number that cannot be a tag number
+    for (const start of ['', '... + ', '"x" '])
+      for (const chunks of ['"a"', '"two words"', "h'01', h'02'"])
+        expect(format(`[${start}1 (_ ${chunks}) "z"]`)).toBe(
+          format(`[${start}9.5 (_ ${chunks}) "z"]`).replace('9.5', '1')
+        );
   });
 
   test('splitCdn + inlineLeafContainers: a `+`-concatenation chain inside the embedded CDN is checked by its combined content', () => {
@@ -1816,7 +2009,7 @@ describe('CBOR.format()', () => {
 
   test('inlineLeafContainers: an elision chain may also *start* with `...`, not just continue with it', () => {
     // consumeOneItem's chain-continuation check (round 8) accepted ELLIPSIS
-    // only as the token *after* a `+` — but src/cdn/parser.ts's own
+    // only as the token *after* a `+` — but src/cdn/parsing/items.ts's own
     // `+`-chain grammar also lets a value *start* with ELLIPSIS
     // (`... + "b"`, an unknown prefix concatenated with a known suffix).
     // Previously, the leading `...` was treated as its own independent
@@ -1854,7 +2047,7 @@ describe('CBOR.format()', () => {
     // unconditionally for *any* BYTES_HEX/etc token, even one that's really
     // just a continuation of an already-merging text-leading chain — so
     // `"a" + h'62'` (merges to "ab", one word) was wrongly disqualified
-    // under the strict rule despite serialize-utils.ts's isMultiWordTokenRange
+    // under the strict rule despite multiWord.ts's isMultiWordTokenRange
     // correctly reporting it as not multi-word. The unconditional check now
     // only applies when this token actually fixes the chain's element type
     // (byte-leading, or standalone) — not when it's a continuation of a
@@ -1868,7 +2061,7 @@ describe('CBOR.format()', () => {
     ).toBe('"[\\"a\\" + h\'62\']"');
     // The same fix also makes a leading-ellipsis chain with a byte
     // continuation correctly indeterminate *by word count* under the
-    // strict rule too, matching serialize-utils.ts — but it still
+    // strict rule too, matching multiWord.ts — but it still
     // disqualifies here, for the unrelated "elision chain is secretly a
     // nested container" reason a later round adds (see the elision-chain
     // container test below), so this still ends up multi-line overall.
@@ -1890,29 +2083,19 @@ describe('CBOR.format()', () => {
     ).toBe('"[" +\n    "h\'\' + \'two words\'" +\n  "]"');
   });
 
-  test("inlineLeafContainers: an elision chain's continuation may be any value shape, not just a string/byte literal", () => {
-    // consumeOneItem's ELLIPSIS-start handling (added in the previous round)
-    // still used the string/byte-literal-only CHAIN_ATOM_TYPES rule for
-    // each continuation after `+` — but src/cdn/parser.ts's own grammar
-    // reads an elision chain's continuations with the *general* value
-    // parser (parseValue()), so any value shape is valid there: a tag, a
-    // container, an indefinite-length string group, an app-sequence, even
-    // a nested ellipsis chain. `... + (_ "a")` (an indefinite-length text
-    // string group as the continuation) previously made consumeOneItem
-    // return null (LPAREN isn't in CHAIN_ATOM_TYPES), which made
-    // splitTopLevelItems give up on the *entire* app-sequence item list —
-    // so the second, clearly multi-word item was never reached.
-    expect(
-      CBOR.format('<<t1<<... + (_ "a"), "two words">>>>', {
-        indent: 2,
-        inlineLeafContainers: true,
-        preserveAppPrefix: true,
-        extensions: [t1],
-      })
-    ).toBe('<<\n  t1<<... + (_ "a"), "two words">>\n>>');
-    // A plain string-leading chain keeps the restricted rule as-is —
-    // unaffected by this fix (only an ELLIPSIS-led chain gets the general
-    // value-shape continuation rule).
+  test("inlineLeafContainers: an elision chain's continuation may have brackets, not just be a string/byte literal", () => {
+    // After a leading `...`, `<<...>>` and an app-sequence are parts of a
+    // chain as well. If consumeOneItem can't find where they end,
+    // splitTopLevelItems gives up on the *entire* app-sequence item list, so
+    // the second, clearly multi-word item is never reached.
+    for (const part of ['ilts<<"a">>', '<<"a">>', 'zz<<1, "a">>'])
+      expect(
+        CBOR.format(`<<zz<<... + ${part}, "two words">>>>`, {
+          indent: 2,
+          inlineLeafContainers: true,
+        })
+      ).toBe(`<<\n  zz<<... + ${part}, "two words">>\n>>`);
+    // A plain string-leading chain keeps the restricted rule
     expect(
       CBOR.format('[ilts<<"one " + "word">>]', {
         indent: 2,
@@ -1922,27 +2105,23 @@ describe('CBOR.format()', () => {
     ).toBe('[\n  ilts<<"one " + "word">>\n]');
   });
 
-  test("splitCdn: an elision chain's continuation may be any value shape (collectCdnBreakpoints already handles this via its bracket-frame stack)", () => {
-    // Unlike serialize-utils.ts's flat, index-based consumeOneItem (which
-    // needed an explicit recursive fix above), collectCdnBreakpoints scans
-    // token-by-token with its own bracket-frame stack, so a nested value
-    // like `(_ "a")` is already handled as its own independent
-    // sub-structure regardless of chain state — no code change was needed
-    // here, but this locks in that it stays correct.
+  test("splitCdn: an elision chain's continuation may have brackets", () => {
+    // collectCdnBreakpoints scans token by token with its own stack of
+    // brackets, unlike the index-based consumeOneItem
     expect(
-      CBOR.format('"t1<<... + (_ \\"a\\"), \\"two words\\">>"', {
+      CBOR.format('"zz<<... + <<\\"a\\">>, \\"two words\\">>"', {
         indent: 2,
         splitCdn: true,
         inlineLeafContainers: true,
       })
     ).toBe(
-      '"t1<<" +\n    "... + (_ \\"a\\"), " +\n    "\\"two words\\"" +\n  ">>"'
+      '"zz<<" +\n    "... + <<\\"a\\">>, " +\n    "\\"two words\\"" +\n  ">>"'
     );
   });
 
   test('splitCdn: an elision chain is a synthetic nested container, disqualifying a strict array/map regardless of word count', () => {
     // `"a" + ...` resolves, in the real AST, to a CborEllipsis wrapping a
-    // CborArray of fragments (src/cdn/parser.ts's concatenate()) — a
+    // CborArray of fragments (src/cdn/parsing/strings.ts) — a
     // *container*-shaped node per CborArray._containsCdnContainer (always
     // true) and CborTag._containsCdnContainer (delegates to its content) —
     // even though its own written source has no literal `[`/`{` at all.
@@ -1973,178 +2152,72 @@ describe('CBOR.format()', () => {
     ).toBe('<<t1<<... + "two words">>>>');
   });
 
-  test("splitCdn: an ellipsis-led chain's poisoned state survives a bracketed continuation and resumes if a further `+` follows", () => {
-    // `... + (_ "a") + "two words"` is one continuous elision chain — the
-    // bracketed `(_ "a")` is just one continuation value among several, per
-    // consumeOneItem's recursive handling in serialize-utils.ts. But
-    // collectCdnBreakpoints's chainCanContinueHere didn't treat a bracket
-    // opener as a valid way to keep the chain going, so it finalized right
-    // before `(_ "a")` — losing the poisoned (indeterminate) state — and
-    // then `+ "two words"` afterward looked like a brand-new, unpoisoned
-    // chain, whose own multi-word content wrongly forced a break. Under a
-    // strict parent this was masked by the round-12 synthetic-container
-    // check (which disqualifies regardless), but a loose `<<...>>` — which
-    // ignores that flag — exposed the disagreement directly.
+  test('splitCdn: an ellipsis-led chain goes on after a part that is no literal', () => {
+    // What is hidden makes the number of words of the whole chain unknown. A
+    // part before `"two words"` must not make that a chain of its own, whose
+    // words would count.
     const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + (_ "a") + "two words">>', options)).toBe(
-      '<<... + (_ "a") + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + (_ \\"a\\") + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + (_ \\"a\\") + \\"two words\\">>"');
-    // Independent checks still fire correctly on tokens *inside* the
-    // suspended bracket — a prefixed byte literal there still disqualifies
-    // its own strict frame (an indefinite-length group has no literal
-    // brackets of its own, so this only works if the byte-literal's
-    // unconditional check still ran despite the outer suspension).
-    expect(
-      CBOR.format('"[... + (_ h\'00\')]"', { ...options, splitCdn: true })
-    ).toBe('"[" +\n    "... + (_ " +\n      "h\'00\'" +\n    ")" +\n  "]"');
-  });
-
-  test("splitCdn: an ellipsis-led chain's continuation may be a bare atom or a tag, not just a bracketed value", () => {
-    // Round 13 only suspended chain tracking for OPEN_TOKENS (bracketed)
-    // continuations — but parseValue() (what src/cdn/parser.ts actually
-    // uses to parse an ellipsis-led chain's continuations) also accepts a
-    // bare atom (a number, e.g.) or a tag (`INTEGER [EI] LPAREN ... RPAREN`
-    // — which *starts* with an INTEGER token, not a bracket opener at all).
-    // Neither was suspended, so the chain finalized (losing its
-    // indeterminate state) right before the atom/tag, and the following
-    // `+ "two words"` looked like a fresh, unpoisoned chain whose own
-    // multi-word content wrongly forced a break.
-    const options = { indent: 2, inlineLeafContainers: true };
-    // Bare atom (integer) continuation.
-    expect(CBOR.format('<<... + 1 + "two words">>', options)).toBe(
-      '<<... + 1 + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + 1 + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 1 + \\"two words\\">>"');
-    // Tag continuation — distinguished from a bare integer only by the
-    // token *after* it (`LPAREN` vs. anything else).
-    expect(CBOR.format('<<... + 100("a") + "two words">>', options)).toBe(
-      '<<... + 100("a") + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + 100(\\"a\\") + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 100(\\"a\\") + \\"two words\\">>"');
-    // A chain ending right after a bare atom/tag, with no further `+`,
-    // still correctly finalizes (rather than getting stuck "awaiting").
-    expect(CBOR.format('<<... + 1>>', options)).toBe('<<... + 1>>');
-    expect(CBOR.format('<<... + 100("a")>>', options)).toBe(
-      '<<... + 100("a")>>'
+    for (const part of ['<<"a">>', 'zz<<"a", 1>>', "zz'a'", "b1<<'a'>>_1"]) {
+      const chain = part.startsWith('b1')
+        ? `<<... + ${part} + 'two words'>>`
+        : `<<... + ${part} + "two words">>`;
+      expect(CBOR.format(chain, options)).toBe(chain);
+      const string = JSON.stringify(chain);
+      expect(CBOR.format(string, { ...options, splitCdn: true })).toBe(string);
+      // Neither does it if nothing follows
+      const short = `<<... + ${part}>>`;
+      expect(CBOR.format(short, options)).toBe(short);
+    }
+    // The brackets have an effect of their own on a strict parent
+    expect(CBOR.format('"[... + <<1>>]"', { ...options, splitCdn: true })).toBe(
+      '"[" +\n    "... + <<1>>" +\n  "]"'
     );
   });
 
-  test("splitCdn: a bracketed continuation's own content still gets its own, ordinary multi-word tracking", () => {
-    // Rounds 13/14 suspended chain tracking entirely while inside a
-    // bracketed/tag continuation of an ellipsis-led chain — correctly
-    // freezing the *outer* chain, but as a side effect also skipping the
-    // multi-word tracking that continuation's *own* content needs for
-    // itself: `["two words"]`'s own entry never got checked, so the array
-    // never picked up its own entryForcedBreak, and neither did the outer
-    // `<<...>>` (whose own break depends on the entry's rendering
-    // containing one). Fixed by pushing the outer chain onto a stack and
-    // resetting to a *fresh* chain for the bracket's content — restored
-    // when the bracket closes — rather than freezing tracking altogether.
+  test("splitCdn: the brackets of a continuation have an ordinary multi-word tracking of what's in them", () => {
     const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + ["two words"]>>', options)).toBe(
-      '<<\n  ... + [\n    "two words"\n  ]\n>>'
+    const split = (text: string) =>
+      CBOR.format(JSON.stringify(text), { ...options, splitCdn: true });
+    expect(CBOR.format('<<... + <<"two words">>>>', options)).toBe(
+      '<<\n  ... + <<\n    "two words"\n  >>\n>>'
     );
-    expect(
-      CBOR.format('"<<... + [\\"two words\\"]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "\\"two words\\"" +\n    "]" +\n  ">>"'
+    expect(split('<<... + <<"two words">>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "\\"two words\\"" +\n    ">>" +\n  ">>"'
     );
-    // A single-word entry inside the same shape stays inline — confirms
-    // this is real word-count tracking, not just "always break".
-    expect(CBOR.format('<<... + ["a"]>>', options)).toBe('<<... + ["a"]>>');
-    expect(
-      CBOR.format('"<<... + [\\"a\\"]>>"', { ...options, splitCdn: true })
-    ).toBe('"<<... + [\\"a\\"]>>"');
-    // A plain (non-ellipsis) `+`-chain inside the continuation array is
-    // also tracked correctly on its own — merges to "one word", one word,
-    // but a further check with two genuinely separate words confirms the
-    // merge-then-check still runs inside the pushed context too.
-    expect(
-      CBOR.format('"<<... + [\\"one \\" + \\"word\\"]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "\\"one \\" + \\"word\\"" +\n    "]" +\n  ">>"'
+    // A single word stays inline, also if it is a chain itself
+    for (const text of ['<<... + <<"a">>>>', '<<... + <<["a"]>>>>']) {
+      expect(CBOR.format(text, options)).toBe(text);
+      expect(split(text)).toBe(JSON.stringify(text));
+    }
+    expect(split('<<... + <<"one " + "word">>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "\\"one \\" + \\"word\\"" +\n    ">>" +\n  ">>"'
     );
-  });
-
-  test("splitCdn: a tag continuation's semantic multi-word content must not leak past the ellipsis it belongs to", () => {
-    // Round 15's fix let a bracketed continuation's own content be tracked
-    // normally against its own frame — correct for a container (array/map/
-    // indefinite-length group), which genuinely collapses/expands based on
-    // its entries' word count, producing a *real* newline that should
-    // propagate. But a *tag* never collapses/expands based on content word
-    // count at all (CborTag always renders `tagNum(content)` on one
-    // physical line, deferring entirely to the content's own rendering),
-    // and CborEllipsis's own rendering never delegates to a fragment's
-    // semantic multi-word-ness either — it only ever joins each fragment's
-    // *actual* rendered text. So `100("two words")`'s own semantic
-    // multi-word-ness (which correctly disqualifies a *real* strict
-    // parent, e.g. `[100("two words")]`) must not leak past the ellipsis
-    // when the tag is itself one of its continuation values.
-    const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + 100("two words")>>', options)).toBe(
-      '<<... + 100("two words")>>'
-    );
-    expect(
-      CBOR.format('"<<... + 100(\\"two words\\")>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 100(\\"two words\\")>>"');
-    // A plain (non-ellipsis) tag with multi-word content is unaffected —
-    // still correctly disqualifies a real strict array...
+    // A tag is transparent, both within a chain and without one
     expect(CBOR.format('[100("two words")]', options)).toBe(
       '[\n  100("two words")\n]'
     );
-    expect(
-      CBOR.format('"[100(\\"two words\\")]"', { ...options, splitCdn: true })
-    ).toBe('"[" +\n    "100(\\"two words\\")" +\n  "]"');
-    // ...and a plain (non-ellipsis) tag directly inside `<<...>>` — since
-    // that check isn't gated on strict/loose either.
+    expect(split('[100("two words")]')).toBe(
+      '"[" +\n    "100(\\"two words\\")" +\n  "]"'
+    );
     expect(CBOR.format('<<100("two words")>>', options)).toBe(
       '<<\n  100("two words")\n>>'
     );
-    expect(
-      CBOR.format('"<<100(\\"two words\\")>>"', { ...options, splitCdn: true })
-    ).toBe('"<<" +\n    "100(\\"two words\\")" +\n  ">>"');
-    // A tag *nested inside* an ellipsis's array-continuation still
-    // disqualifies that array normally (isChainContinuationRoot only ever
-    // applies to the outermost bracket/tag of the continuation, not
-    // anything nested deeper within it) — the array's own genuine
-    // collapse/expand decision produces a real newline, which correctly
-    // still propagates all the way out.
-    expect(CBOR.format('<<... + [100("two words")]>>', options)).toBe(
-      '<<\n  ... + [\n    100("two words")\n  ]\n>>'
+    expect(split('<<100("two words")>>')).toBe(
+      '"<<" +\n    "100(\\"two words\\")" +\n  ">>"'
     );
-    expect(
-      CBOR.format('"<<... + [100(\\"two words\\")]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "100(\\"two words\\")" +\n    "]" +\n  ">>"'
+    expect(CBOR.format('<<... + <<[100("two words")]>>>>', options)).toBe(
+      '<<\n  ... + <<\n    [\n      100("two words")\n    ]\n  >>\n>>'
     );
+    expect(split('<<... + <<[100("two words")]>>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "[" +\n        "100(\\"two words\\")" +\n      "]" +\n    ">>" +\n  ">>"'
+    );
+  });
+
+  test("splitCdn: a string with a value that a chain can't have is not CDN", () => {
+    for (const part of ['1', '["two words"]', '100("a")', '(_ "a")']) {
+      const string = JSON.stringify(`[... + ${part}]`);
+      expect(CBOR.format(string, { indent: 2, splitCdn: true })).toBe(string);
+    }
   });
 
   test('splitCdn: <<...>> collapses without inlineLeafContainers; indefinite-length string groups do not', () => {
@@ -2434,7 +2507,7 @@ describe('CBOR.format()', () => {
         indent: 2,
         preserveComments: true,
       })
-    ).toBe('{\n  "a": 1, # value # done\n  "b": 2\n}');
+    ).toBe('{\n  # value\n  "a": 1, # done\n  "b": 2\n}');
   });
 
   test('preserves trailing comment after final map entry comma', () => {
@@ -2462,7 +2535,7 @@ describe('CBOR.format()', () => {
     ).toBe('{\n  "a": 1 / key comment /\n}');
   });
 
-  test('moves comments between map key and value to the entry end', () => {
+  test('moves comments between map key and value out of the entry', () => {
     expect(
       CBOR.format('{ "key": // comment\n"value" }', {
         indent: 2,
@@ -2475,7 +2548,7 @@ describe('CBOR.format()', () => {
         indent: 2,
         preserveComments: true,
       })
-    ).toBe('{\n  "a": 1 # comment1 // comment2\n}');
+    ).toBe('{\n  # comment1\n  "a": 1 // comment2\n}');
   });
 
   test('places dangling map comments before the closing brace', () => {
@@ -2739,6 +2812,27 @@ describe('CBOR.fromCBOR → toCBOR byte-exact round-trip (RFC 8949 Appendix A)',
 
   test('NaN payload appears in toHexDump output', () => {
     expect(CBOR.fromCBOR(hex('f97ef0')).toHexDump()).toContain('F9 7E F0');
+  });
+
+  test.each([
+    ['f97e00', 'NaN'],
+    ['fa7fc00000', 'NaN_2'],
+    ['fb7ff8000000000000', 'NaN_3'],
+    ['f97f82', "float'7f82'"],
+    ['f9fe00', "float'fe00'"],
+    ['fa7fc00001', "float'7fc00001'_2"],
+    ['fa7f800001', "float'7f800001'_2"],
+    ['fb7ff8000000000001', "float'7ff8000000000001'_3"],
+    ['fbfff8000000000000', "float'fff8000000000000'_3"],
+    ['d81843f97f82', "24(<<float'7f82'>>)"],
+  ])('0x%s is kept in CDN', (h, cdn) => {
+    const node = CBOR.fromCBOR(hex(h));
+    expect(node.toCDN()).toBe(cdn);
+    expect(toHex(CBOR.fromCDN(cdn).toCBOR())).toBe(h);
+    // Not when something else is asked for
+    const decimal = cdn.replace(/float'(....).*'/, 'NaN');
+    expect(node.toCDN({ appPrefix: false })).toBe(decimal);
+    expect(node.toCDN({ floatFormat: 'decimal' })).toBe(decimal);
   });
 
   test('canonical NaN still encodes canonically from CDN', () => {

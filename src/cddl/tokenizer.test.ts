@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import { CddlSyntaxError, tokenize, tokenizeLenient } from './index';
+import {
+  CddlSyntaxError,
+  positionAt,
+  tokenize,
+  tokenizeLenient,
+} from './index';
 
 const types = (text: string): string[] =>
   tokenize(text).tokens.map((t) => t.type);
@@ -319,9 +324,64 @@ describe('tokenizeLenient', () => {
     expect(tail.endOffset).toBe(17);
   });
 
+  test('gives the line and column at which the ERROR token starts', () => {
+    const { tokens, comments } = tokenizeLenient('; note\na = 1\r\n  b !x');
+    expect(tokens.at(-1)).toEqual({
+      type: 'ERROR',
+      value: ' !x',
+      raw: ' !x',
+      line: 3,
+      col: 4,
+      offset: 17,
+      endOffset: 20,
+    });
+    expect(comments).toMatchObject([{ text: ' note' }]);
+  });
+
   test('never throws and matches tokenize on valid input', () => {
     const text = 'person = { name: tstr }';
     expect(tokenizeLenient(text).tokens).toEqual(tokenize(text).tokens);
     expect(tokenizeLenient(text).error).toBeUndefined();
+  });
+});
+
+describe('CDDL tokenizer: positions of errors', () => {
+  // The offending range is in between the marks
+  test.each([
+    ['a = 1\nb = [«-»x', "expected a digit after '-'"],
+    ['a = 1\nb = [«0x»]', 'expected hex digits after 0x'],
+    ['a = 1\nb = [«0x1.8»]', "requires a 'p' exponent"],
+    ['a = 1\nb = [«0b»2]', 'expected binary digits after 0b'],
+    ['a = 1\nb = [«0»1]', 'leading zeros'],
+    ['a = 1\nb = [«1.5e»]', "expected exponent digits after 'e'"],
+    ['a = 1\nb = tstr «.»1', 'expected a control operator name'],
+    ['a = 1\nb = "x«\\q»"', 'invalid escape sequence'],
+    ['a = 1\nb = "x«\\u00»x"', 'requires four hex digits'],
+    ['a = 1\nb = "x«\\u{110000}»"', 'above the Unicode code point maximum'],
+    ['a = 1\nb = "x«\\udc00»"', 'lone low surrogate'],
+    ["a = 1\nb = 'x\ny«\\q»'", 'invalid escape sequence'],
+    ["a = 1\nb = «h'4x'»", 'hex'],
+    ['a = 1\nb = «!»1', 'unexpected character'],
+    ['a = 1\nb = "x«»', 'unterminated text string'],
+    ['a = 1\nb = «-0»1', 'leading zeros'],
+    ['a = «😀»', 'unexpected character "😀"'],
+    ['a = «😀»😀', 'unexpected character "😀"'],
+    ['a = 1 «.»😀', 'got "😀"'],
+    ['a = "x«\\😀»y"', 'invalid escape sequence \\😀'],
+    ["a = 'x«\r»y'", 'bare CR'],
+    ["a = 'x«\r»", 'bare CR'],
+  ])('%j', (marked, message) => {
+    const [before, range, after] = marked.split(/[«»]/) as [
+      string,
+      string,
+      string,
+    ];
+    const { error } = tokenizeLenient(before + range + after);
+    expect(error!.message).toContain(message);
+    expect(error!.offset).toBe(before.length);
+    expect(error!.endOffset).toBe(before.length + range.length);
+    expect({ line: error!.line, column: error!.column }).toEqual(
+      positionAt(before + range + after, before.length)
+    );
   });
 });

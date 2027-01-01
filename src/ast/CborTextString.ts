@@ -12,23 +12,28 @@ import { parseCDN } from '../cdn/parser';
 // only needs token offsets so string formatting can split without changing text.
 import { Tokenizer, type TokenType, type SqstrToken } from '../cdn/tokenizer';
 import {
-  escapeString,
-  indentOf,
-  resolveIndent,
+  convertCommentText,
+  commentsOutsideGaps,
+  groupCommentsByGap,
+  shouldEmitComments,
+  keepingCommentedParts,
+  resolveCommentStyle,
+} from '../cdn/serializing/comments';
+import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  danglingCommentsByGap,
-  isMultiWordText,
+} from '../cdn/serializing/indicators';
+import {
+  indentOf,
+  resolveIndent,
   joinAppSeqParts,
-  pushAll,
-  shouldEmitComments,
-  resolveCommentStyle,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/layout';
+import { escapeString } from '../cdn/serializing/literals';
+import { isMultiWordText } from '../cdn/serializing/multiWord';
+import { pushAll } from '../utils/arrays';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+import { textEncoder, utf8Lenient } from '../utils/utf8';
 let didWarnCborEdnTextStringFormat = false;
 
 /** CBOR Major Type 3 — definite-length UTF-8 text string. */
@@ -96,16 +101,25 @@ export class CborTextString extends CborItem {
     this.ednPartSpans = options?.ednPartSpans;
   }
 
-  override _isMultiWordText(
-    _options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
-  ): boolean {
+  override _isMultiWordText(_options: ToCDNOptions | undefined): boolean {
     return isMultiWordText(this.value);
   }
 
   override _encodeTo(writer: CborWriter, _options?: ToCBOROptions): void {
     writer.writeTextString(MT_TEXT, this.value, this.encodingWidth);
+  }
+
+  /** Those between the parts are written there. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = super._unwrittenComments(options);
+    return comments.length === 0
+      ? comments
+      : commentsOutsideGaps(
+          comments,
+          this.ednParts !== undefined ? this.ednPartSpans : undefined
+        );
   }
 
   _toCDN(
@@ -119,7 +133,7 @@ export class CborTextString extends CborItem {
     return formatTextString(
       this.value,
       suffix,
-      options,
+      keepingCommentedParts(options, !!this.comments?.dangling?.length),
       depth,
       this.ednParts,
       this.ednSource,
@@ -189,9 +203,66 @@ function formatTextString(
     return escapeString(value) + suffix;
   }
 
-  const cdnBreakpoints = cdn
-    ? collectCdnBreakpoints(value, !!options?.inlineLeafContainers, newline)
+  // A comment between two `+`-joined parts has no per-part AST node of its
+  // own to attach to — it lands as `dangling` on this whole node instead (see
+  // `ednPartSpans`'s doc) — so re-derive which gap each one belongs to from
+  // each part's own source span.
+  const commentStyle = resolveCommentStyle(options);
+  const gapComments =
+    preservedParts !== undefined && shouldEmitComments(options)
+      ? groupCommentsByGap(dangling, ednPartSpans)
+      : undefined;
+  // The same comments keyed by their gap's offset in `value`, for CDN reflow.
+  // Reflow re-derives its own part boundaries, so it is only usable when each
+  // commented gap still ends up as a boundary of its own: not next to an
+  // empty part, nor (checked below) when the content has no structure to
+  // break at or two of the gaps would merge into one.
+  const commentsByPoint = new Map<number, CborComment[]>();
+  let canReflow = cdn;
+  if (cdn && preservedParts !== undefined && gapComments !== undefined) {
+    let point = 0;
+    for (const [i, comments] of gapComments.entries()) {
+      point += preservedParts[i]!.length;
+      if (comments.length === 0) continue;
+      if (point === 0 || point === value.length || commentsByPoint.has(point))
+        canReflow = false;
+      commentsByPoint.set(point, comments);
+    }
+  }
+
+  let cdnBreakpoints = canReflow
+    ? collectCdnBreakpoints(value, !!options?.inlineLeafContainers, newline, [
+        ...commentsByPoint.keys(),
+      ])
     : null;
+  if (commentsByPoint.size > 0 && cdnBreakpoints?.length === 0)
+    cdnBreakpoints = null;
+
+  const breakpoints = new Map<number, number>();
+  for (const { point, contentDepth } of cdnBreakpoints ?? []) {
+    breakpoints.set(point, contentDepth);
+  }
+  if (newline && (cdnBreakpoints !== null || preservedParts === undefined)) {
+    const newlineBreakpoints =
+      cdnBreakpoints !== null
+        ? collectCdnNewlineBreakpoints(value)
+        : collectNewlineBreakpoints(value, 0);
+    for (const { point, contentDepth } of newlineBreakpoints) {
+      if (!breakpoints.has(point)) {
+        breakpoints.set(point, contentDepth);
+      }
+    }
+  }
+
+  let placedComments: ReadonlyMap<number, CborComment[]> | null = null;
+  if (cdnBreakpoints !== null && commentsByPoint.size > 0) {
+    placedComments = placeCommentsAtBreakpoints(
+      value,
+      breakpoints,
+      commentsByPoint
+    );
+    if (placedComments === null) cdnBreakpoints = null;
+  }
 
   // Preserved concatenation applies unless CDN reflow is applicable (the
   // string content parses as CDN — then structure-aware indentation wins).
@@ -202,17 +273,6 @@ function formatTextString(
     preservedParts !== undefined &&
     (cdnBreakpoints === null || hasPreservedRawPart)
   ) {
-    // A comment between two `+`-joined parts has no per-part AST node of
-    // its own to attach to — it lands as `dangling` on this whole node
-    // instead (see `ednPartSpans`'s doc) — so re-derive which gap each one
-    // belongs to from each part's own source span.
-    const gapComments = shouldEmitComments(options)
-      ? danglingCommentsByGap(
-          dangling,
-          ednPartSpans,
-          resolveCommentStyle(options)
-        )
-      : undefined;
     const parts: StringPart[] = [];
     for (const [i, text] of preservedParts.entries()) {
       const source = partSources?.[i];
@@ -242,7 +302,9 @@ function formatTextString(
       const literals = parts.map(
         ({ text, source }) => source ?? escapeString(text)
       );
-      const midComments = parts.map((p) => p.commentsAfter ?? []);
+      const midComments = parts.map((p) =>
+        (p.commentsAfter ?? []).map((c) => convertCommentText(c, commentStyle))
+      );
       return joinAppSeqParts(
         't1',
         literals,
@@ -252,30 +314,88 @@ function formatTextString(
         midComments
       );
     }
-    return emitParts(parts, suffix, indentStr, depth);
-  }
-
-  const breakpoints = new Map<number, number>();
-  if (cdnBreakpoints !== null) {
-    for (const { point, contentDepth } of cdnBreakpoints) {
-      breakpoints.set(point, contentDepth);
-    }
-  }
-  if (newline) {
-    const newlineBreakpoints =
-      cdnBreakpoints !== null
-        ? collectCdnNewlineBreakpoints(value)
-        : collectNewlineBreakpoints(value, 0);
-    for (const { point, contentDepth } of newlineBreakpoints) {
-      if (!breakpoints.has(point)) {
-        breakpoints.set(point, contentDepth);
-      }
-    }
+    return emitParts(parts, suffix, indentStr, depth, commentStyle);
   }
 
   const parts = splitAtBreakpoints(value, breakpoints);
   if (parts.length <= 1) return escapeString(value) + suffix;
-  return emitParts(parts, suffix, indentStr, depth);
+  if (placedComments !== null) {
+    let end = 0;
+    for (const [i, part] of parts.entries()) {
+      end += part.text.length;
+      part.commentsAfter = placedComments.get(end);
+      // Above a closing bracket, align with the entries it closes — as
+      // serializeContainer does for a real container's dangling comments.
+      const next = parts[i + 1];
+      if (part.commentsAfter && next && /^[\]})>]/.test(next.text))
+        part.commentDepth = next.contentDepth + 1;
+    }
+  }
+  return emitParts(parts, suffix, indentStr, depth, commentStyle);
+}
+
+/**
+ * Resolve each comment of `commentsByPoint` (ascending) to a breakpoint of
+ * reflowed CDN content. A comment moves onto a breakpoint only whitespace
+ * away; one in the middle of an entry gets a breakpoint of its own added to
+ * `breakpoints`, indented like any other continuation of that entry.
+ *
+ * Returns `null` when two of them resolve to the same breakpoint: the part
+ * between them would disappear, leaving their comments run together.
+ */
+function placeCommentsAtBreakpoints(
+  value: string,
+  breakpoints: Map<number, number>,
+  commentsByPoint: ReadonlyMap<number, CborComment[]>
+): Map<number, CborComment[]> | null {
+  const placed = new Map<number, CborComment[]>();
+  const sorted = [...breakpoints.keys()]
+    .filter((point) => point > 0 && point < value.length)
+    .sort((a, b) => a - b);
+  const isSpace = (ch: string | undefined) =>
+    ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+  const midEntry: number[] = [];
+  // Whitespace run around the current point, reused by every point inside it.
+  let runStart = -1;
+  let runEnd = -1;
+  // Index of the first breakpoint at or after the current point.
+  let next = 0;
+  for (const [point, comments] of commentsByPoint) {
+    if (point > runEnd) {
+      runStart = runEnd = point;
+      while (isSpace(value[runStart - 1])) runStart--;
+      while (isSpace(value[runEnd])) runEnd++;
+    }
+    while (next < sorted.length && sorted[next]! < point) next++;
+    const after = sorted[next];
+    const before = sorted[next - 1];
+    let target = point;
+    if (after !== undefined && after <= runEnd) target = after;
+    else if (before !== undefined && before >= runStart) target = before;
+    else midEntry.push(point);
+    if (placed.has(target)) return null;
+    placed.set(target, comments);
+  }
+
+  if (midEntry.length > 0) {
+    // `midEntry` is ascending, so a single token scan covers all of it.
+    const tokenizer = new Tokenizer(value);
+    let nesting = 0;
+    let next = 0;
+    while (next < midEntry.length) {
+      const token = tokenizer.consume();
+      while (
+        next < midEntry.length &&
+        (token.type === 'EOF' || midEntry[next]! <= token.offset)
+      ) {
+        breakpoints.set(midEntry[next++]!, nesting + 1);
+      }
+      if (OPEN_TOKENS.has(token.type)) nesting++;
+      else if (CLOSE_TOKENS.has(token.type)) nesting = Math.max(0, nesting - 1);
+    }
+  }
+  return placed;
 }
 
 /**
@@ -288,7 +408,8 @@ function emitParts(
   parts: readonly StringPart[],
   suffix: string,
   indentStr: string,
-  depth: number
+  depth: number,
+  commentStyle: 'c-style' | 'cdn-style' | undefined
 ): string {
   const literals = parts.map(({ text, source }, i) => {
     const literal = source ?? escapeString(text);
@@ -300,11 +421,24 @@ function emitParts(
       indentStr,
       depth + 1 + parts[i]!.contentDepth
     );
-    result += ' +\n';
-    for (const comment of parts[i - 1]!.commentsAfter ?? []) {
-      result += `${continuationIndent}${comment}\n`;
+    const { commentsAfter = [], commentDepth } = parts[i - 1]!;
+    const commentIndent =
+      commentDepth === undefined
+        ? continuationIndent
+        : indentOf(indentStr, depth + 1 + commentDepth);
+    result += ' +';
+    // A comment that ended a source line stays at the end of the current one;
+    // any other gets a line of its own above the next part. Both sides of the
+    // source's `+` end up after it here, so a line comment on each side can't
+    // share the line — nothing may follow the first one there.
+    let lineIsClosed = false;
+    for (const comment of commentsAfter) {
+      const staysOnLine = comment.sameLine === true && !lineIsClosed;
+      result += staysOnLine ? ' ' : `\n${commentIndent}`;
+      result += convertCommentText(comment, commentStyle);
+      lineIsClosed = comment.kind === 'line';
     }
-    result += `${continuationIndent}${literals[i]}`;
+    result += `\n${continuationIndent}${literals[i]}`;
   }
   return result;
 }
@@ -353,12 +487,13 @@ interface StringPart {
   /** Preserved literal source; emitted verbatim instead of escaping `text`. */
   source?: string;
   /**
-   * Already-converted comment text that sat right after this part in the
-   * source — a genuine `+` boundary this part precedes, not a further split
-   * of the same original preserved part — emitted by `emitParts` right
-   * before the next part.
+   * Comments that sat right after this part in the source — a genuine `+`
+   * boundary this part precedes, not a further split of the same original
+   * preserved part — emitted by `emitParts` right before the next part.
    */
-  commentsAfter?: string[];
+  commentsAfter?: readonly CborComment[];
+  /** Content depth of `commentsAfter`, when not the next part's own. */
+  commentDepth?: number;
 }
 
 function collectNewlineBreakpoints(
@@ -382,13 +517,24 @@ function collectNewlineBreakpoints(
   return points;
 }
 
+/**
+ * Structural breakpoints for `value`, or `null` when it isn't CDN.
+ *
+ * `commentPoints` are the ascending offsets in `value` where a comment sits
+ * outside the string itself, between two `+`-joined parts. Like a comment
+ * inside the content, one within a bracket pair keeps that pair from
+ * collapsing onto a single line.
+ */
 function collectCdnBreakpoints(
   value: string,
   inlineLeafContainers: boolean,
-  newline: boolean
+  newline: boolean,
+  commentPoints: readonly number[]
 ): StringBreakpoint[] | null {
   try {
-    parseCDN(value);
+    // Only a probe — most strings aren't CDN, so nothing it finds is a
+    // problem with the caller's own input worth a console warning.
+    parseCDN(value, { silent: true });
   } catch {
     return null;
   }
@@ -464,33 +610,12 @@ function collectCdnBreakpoints(
   interface CdnFrame {
     kind: TokenType;
     isTagParen: boolean;
-    // `true` for the one frame pushed immediately after `pushChainSuspend`
-    // — the outermost bracket/tag of an ellipsis-led chain's own
-    // continuation value (`... + (_ "a")`, `... + 100("a")`, ...). Used
-    // only to decide, when *this exact* frame closes and is a tag-paren,
-    // whether a purely semantic multi-word signal from its content may
-    // propagate outward — see `entryForcedBreakStructural` and the
-    // `CLOSE_TOKENS` handling below.
-    isChainContinuationRoot: boolean;
     openOffset: number;
     ownCandidates: StringBreakpoint[];
     childCandidates: StringBreakpoint[];
     entryHasContainer: boolean;
     entryForcedBreak: boolean;
     anyForcedBreak: boolean;
-    // Mirrors `entryForcedBreak`/`anyForcedBreak`, but only for a
-    // *structural* reason (a real embedded newline, or an actual forwarded
-    // breakpoint from a nested container that genuinely expanded) — never
-    // for the purely semantic "this content is multi-word" reason. A tag
-    // never collapses/expands based on its content's word count the way a
-    // real container does, and `CborEllipsis`'s own rendering never
-    // delegates to a fragment's semantic multi-word-ness either (it only
-    // ever joins each fragment's *actual* rendered text) — so when an
-    // `isChainContinuationRoot` tag-paren closes, only this structural
-    // signal (not the ordinary one) may propagate to the chain state it's
-    // about to restore.
-    entryForcedBreakStructural: boolean;
-    anyForcedBreakStructural: boolean;
     allOk: boolean;
   }
   const stack: CdnFrame[] = [];
@@ -538,15 +663,12 @@ function collectCdnBreakpoints(
       : !frame.entryHasContainer && !frame.entryForcedBreak;
     frame.allOk = frame.allOk && ok;
     frame.anyForcedBreak = frame.anyForcedBreak || frame.entryForcedBreak;
-    frame.anyForcedBreakStructural =
-      frame.anyForcedBreakStructural || frame.entryForcedBreakStructural;
     frame.entryHasContainer = false;
     frame.entryForcedBreak = false;
-    frame.entryForcedBreakStructural = false;
   };
 
   // Chain-aware multi-word tracking for `+`-concatenation, mirroring
-  // isMultiWordTokenRange's chain handling in serialize-utils.ts:
+  // isMultiWordTokenRange's chain handling in multiWord.ts:
   // `"one " + "word"` denotes one 2-word text string, not two 1-word ones,
   // so checking each TSTR individually (as every other token type in this
   // scan is checked, immediately, in isolation) under-counts. `chainKind`
@@ -572,21 +694,11 @@ function collectCdnBreakpoints(
   let chainBroken = false;
   // Whether the chain currently in progress has seen at least one
   // `ELLIPSIS` link and at least one real `+` — i.e. it's a genuine elision
-  // *chain* (`"a" + ...`, `... + h'00'`, `... + (_ "a")`, ...), not a bare
+  // *chain* (`"a" + ...`, `... + h'00'`, `... + <<1>>`, ...), not a bare
   // standalone `...` with nothing to concatenate at all. See `finalizeChain`
   // for why that distinction matters.
   let chainHasEllipsis = false;
   let chainSawPlus = false;
-  // `true` right after an `INTEGER` was seen as an ellipsis-led chain's
-  // continuation start — `parseValue()` accepts a bare integer *or* a tag
-  // (`INTEGER [ENCODING_INDICATOR] LPAREN ... RPAREN`) there, and the two
-  // aren't distinguishable until the token right after the integer (and its
-  // own possible encoding indicator) is seen: `LPAREN` means it's a tag
-  // (pushes into bracket tracking, same as any other bracketed
-  // continuation, below); anything else means it was just a bare integer,
-  // and that token is re-resolved as an ordinary chain-continuation check
-  // instead.
-  let chainAwaitingTagCheck = false;
 
   interface SavedChainState {
     depth: number;
@@ -595,31 +707,25 @@ function collectCdnBreakpoints(
     broken: boolean;
     hasEllipsis: boolean;
     sawPlus: boolean;
-    awaitingTagCheck: boolean;
   }
   // A stack of *saved* (outer) chain states, one per bracketed value
   // currently being scanned as a continuation of an ellipsis-led chain
-  // (`... + (_ "a")`, `... + [1, 2]`, ...) — only an ellipsis-led chain's
-  // continuations can be arbitrary value shapes at all (the restricted
-  // string/byte-literal-led grammar never allows one), matching
-  // consumeOneItem's recursive handling in serialize-utils.ts. Pushing
+  // (`... + <<1, 2>>`, `... + t1<<"a">>`, ...) — only an ellipsis-led chain's
+  // continuations can have brackets at all (the parser takes only literals
+  // after a string/byte literal), matching
+  // consumeOneItem's recursive handling in multiWord.ts. Pushing
   // saves the outer chain exactly as it was and resets the live
   // `chainKind`/etc. variables to a *fresh*, empty chain — the bracket's own
   // content is scanned completely normally against that fresh chain (its
   // own entries need their own, ordinary multi-word tracking; suspending
   // that entirely, an earlier version of this fix's bug, silently dropped
-  // e.g. `["two words"]`'s own multi-word check). Each entry's `depth` is
+  // e.g. `<<"two words">>`'s own multi-word check). Each entry's `depth` is
   // the `nesting` level from *before* that bracket opened, so its own
   // matching close (nesting back down to this value) can be recognized
   // regardless of further brackets nested inside it — popping then restores
   // the outer chain exactly as it was, so a further `+` after the bracket
   // resumes the *same* chain rather than starting a new one.
   const chainSuspendStack: SavedChainState[] = [];
-  // One-shot: set by `pushChainSuspend`, consumed by the very next
-  // `OPEN_TOKENS` push (which is always the bracket/tag that triggered the
-  // suspend, in the same iteration) to mark that frame
-  // `isChainContinuationRoot`.
-  let nextFrameIsChainContinuationRoot = false;
 
   const pushChainSuspend = (depth: number): void => {
     chainSuspendStack.push({
@@ -629,15 +735,12 @@ function collectCdnBreakpoints(
       broken: chainBroken,
       hasEllipsis: chainHasEllipsis,
       sawPlus: chainSawPlus,
-      awaitingTagCheck: chainAwaitingTagCheck,
     });
     chainKind = 'none';
     chainTexts = [];
     chainBroken = false;
     chainHasEllipsis = false;
     chainSawPlus = false;
-    chainAwaitingTagCheck = false;
-    nextFrameIsChainContinuationRoot = true;
   };
 
   const popChainSuspendIfDepthMatches = (): void => {
@@ -649,15 +752,14 @@ function collectCdnBreakpoints(
       chainBroken = saved.broken;
       chainHasEllipsis = saved.hasEllipsis;
       chainSawPlus = saved.sawPlus;
-      chainAwaitingTagCheck = saved.awaitingTagCheck;
     }
   };
 
   const finalizeChain = (): void => {
     if (chainHasEllipsis && chainSawPlus) {
       // An elision chain resolves, in the real AST, to a `CborEllipsis`
-      // wrapping a `CborArray` of fragments (see `src/cdn/parser.ts`'s
-      // `concatenate()`) — a *container*-shaped node per
+      // wrapping a `CborArray` of fragments (see
+      // `src/cdn/parsing/strings.ts`) — a *container*-shaped node per
       // `CborArray._containsCdnContainer` (always `true`) and
       // `CborTag._containsCdnContainer` (delegates to its content) — even
       // though its own written source has no literal `[`/`{` of its own.
@@ -686,7 +788,6 @@ function collectCdnBreakpoints(
     chainBroken = false;
     chainHasEllipsis = false;
     chainSawPlus = false;
-    chainAwaitingTagCheck = false;
   };
 
   for (;;) {
@@ -701,76 +802,43 @@ function collectCdnBreakpoints(
     // `ENCODING_INDICATOR` trailing an individual part, straight into the
     // next chained literal or elision-chain `...` link, or (for an
     // ellipsis-led chain specifically, whose continuations aren't
-    // restricted to string/byte literals at all — `parseValue()` in
-    // src/cdn/parser.ts accepts *any* value there) into a bracketed value,
-    // a tag, or a bare atom — anything else means it's over, and must be
+    // restricted to string/byte literals — see `isString1Token()` in
+    // src/cdn/parsing/strings.ts) into `<<...>>`, `prefix<<...>>` or
+    // `prefix'...'` — anything else means it's over, and must be
     // resolved before this token's own handling (e.g. a closing bracket
     // popping the frame the chain's break belongs on). This always
     // operates on whatever the *current* chain is — the outer one, or (see
     // `chainSuspendStack`) a bracketed continuation's own fresh one, once
     // pushed — never anything that needs its own suspension.
-    let chainContinuationResolved = false;
-    if (chainAwaitingTagCheck) {
-      if (token.type === 'ENCODING_INDICATOR') {
-        // Still deciding — this is the integer's own encoding indicator;
-        // wait for what follows it.
-        chainContinuationResolved = true;
-      } else if (token.type === 'LPAREN') {
-        // It's a tag after all (`100(...)`, `100_1(...)`): push into the
-        // same bracket tracking as any other bracketed continuation —
-        // `nesting` is incremented for this same `LPAREN` by the ordinary
-        // `OPEN_TOKENS` handling below, in this same iteration.
-        chainAwaitingTagCheck = false;
-        pushChainSuspend(nesting);
-        chainContinuationResolved = true;
+    const chainCanContinueHere =
+      token.type === 'PLUS' ||
+      token.type === 'ENCODING_INDICATOR' ||
+      (prevType === 'PLUS' &&
+        (STRINGISH_CHAIN_TYPES.has(token.type) || token.type === 'ELLIPSIS'));
+    if (chainKind !== 'none' && !chainCanContinueHere) {
+      if (prevType === 'PLUS' && chainHasEllipsis) {
+        if (OPEN_TOKENS.has(token.type)) {
+          // An ellipsis-led chain's continuation may itself have brackets
+          // (`... + <<1, 2>>`, `... + t1<<"a">>`, ...) — push a fresh chain
+          // for this bracket's own content (handled entirely normally below,
+          // on its own frame, exactly like a standalone entry — it needs its
+          // *own* ordinary multi-word tracking, e.g. `<<"two words">>`'s own
+          // entry, not a suspension that would silently skip it) rather than
+          // finalizing the outer one.
+          pushChainSuspend(nesting);
+        }
+        // Otherwise this is `prefix'...'`: the continuation is exactly this
+        // one token (plus an optional trailing encoding indicator, already
+        // deferred by the unconditional `ENCODING_INDICATOR` clause above),
+        // so just don't finalize here, and let the *next* token's own check
+        // (this token's type becomes the new `prevType`, not `PLUS`) decide
+        // normally whether the chain continues (`+`) or ends.
       } else {
-        // Just a bare integer after all — fall through to the ordinary
-        // check below for this same token, as if nothing special had
-        // intervened (mirrors consumeOneItem's own "not a tag, return
-        // p" — the integer's own extent already ended).
-        chainAwaitingTagCheck = false;
+        finalizeChain();
       }
     }
-    if (!chainContinuationResolved) {
-      const chainCanContinueHere =
-        token.type === 'PLUS' ||
-        token.type === 'ENCODING_INDICATOR' ||
-        (prevType === 'PLUS' &&
-          (STRINGISH_CHAIN_TYPES.has(token.type) || token.type === 'ELLIPSIS'));
-      if (chainKind !== 'none' && !chainCanContinueHere) {
-        if (prevType === 'PLUS' && chainHasEllipsis) {
-          if (OPEN_TOKENS.has(token.type)) {
-            // An ellipsis-led chain's continuation may itself be an
-            // arbitrary bracketed value (`... + (_ "a")`, `... + [1, 2]`,
-            // ...) — push a fresh chain for this bracket's own content
-            // (handled entirely normally below, on its own frame, exactly
-            // like a standalone entry — it needs its *own* ordinary
-            // multi-word tracking, e.g. `["two words"]`'s own entry, not a
-            // suspension that would silently skip it) rather than
-            // finalizing the outer one.
-            pushChainSuspend(nesting);
-          } else if (token.type === 'INTEGER') {
-            // Could be a bare integer continuation, or the start of a tag
-            // (`100(...)`) — not distinguishable yet; resolved on the next
-            // token, above.
-            chainAwaitingTagCheck = true;
-          }
-          // Any other bare atom (a float, a simple value, ...): the
-          // continuation is exactly this one token (plus an optional
-          // trailing encoding indicator, already deferred by the
-          // unconditional `ENCODING_INDICATOR` clause above) — nothing to
-          // track, since none of the chain-state-mutating branches below
-          // match any of these token types anyway; just don't finalize
-          // here, and let the *next* token's own check (this token's type
-          // becomes the new `prevType`, not `PLUS`) decide normally
-          // whether the chain continues (`+`) or ends.
-        } else {
-          finalizeChain();
-        }
-      }
-      if (token.type === 'PLUS' && chainKind !== 'none') {
-        chainSawPlus = true;
-      }
+    if (token.type === 'PLUS' && chainKind !== 'none') {
+      chainSawPlus = true;
     }
 
     if (!sawToken) {
@@ -794,7 +862,8 @@ function collectCdnBreakpoints(
       } else if (
         pending.kind === 'opener' &&
         CLOSE_TOKENS.has(token.type) &&
-        hasOnlyWhitespaceBetween(value, pending.point, token.offset)
+        hasOnlyWhitespaceBetween(value, pending.point, token.offset) &&
+        !hasPointBetween(commentPoints, pending.point, token.offset)
       ) {
         skipClosePoint = true;
       } else {
@@ -817,19 +886,19 @@ function collectCdnBreakpoints(
       };
       stack.push({
         kind: token.type,
-        isTagParen: token.type === 'LPAREN' && prevType === 'INTEGER',
-        isChainContinuationRoot: nextFrameIsChainContinuationRoot,
+        // In `1 (_ "a")` the paren starts an item of its own
+        isTagParen:
+          token.type === 'LPAREN' &&
+          prevType === 'INTEGER' &&
+          !tokenizer.parenStartsChunks(),
         openOffset: token.offset,
         ownCandidates: [],
         childCandidates: [],
         entryHasContainer: false,
         entryForcedBreak: false,
         anyForcedBreak: false,
-        entryForcedBreakStructural: false,
-        anyForcedBreakStructural: false,
         allOk: true,
       });
-      nextFrameIsChainContinuationRoot = false;
     } else if (CLOSE_TOKENS.has(token.type)) {
       nesting = Math.max(0, nesting - 1);
       // If this closes the bracket that pushed a fresh chain for an
@@ -870,7 +939,8 @@ function collectCdnBreakpoints(
             tokenizer.comments,
             frame.openOffset,
             token.endOffset
-          );
+          ) &&
+          !hasPointBetween(commentPoints, frame.openOffset + 1, token.offset);
         // Child-inherited breakpoints always forward, regardless of what
         // this frame decided for its own brackets — they represent breaks
         // some descendant already determined were unavoidable.
@@ -888,28 +958,9 @@ function collectCdnBreakpoints(
           // Even when nothing here produced a breakpoint of its own to
           // carry forward (a suppressed tag paren whose content still had
           // a forced break somewhere inside it), the break itself still
-          // happened and still needs to reach the parent — *unless* this
-          // frame is the outermost bracket/tag of an ellipsis-led chain's
-          // continuation (`isChainContinuationRoot`) and a tag-paren
-          // specifically: closing it is about to restore the chain state
-          // it was pushed to protect, and only a *structural* reason (a
-          // real newline, or an actual forwarded breakpoint) should reach
-          // that restored chain — a purely semantic "my content is
-          // multi-word" signal has no real analogue there (see
-          // `entryForcedBreakStructural`'s doc; `CborEllipsis`'s own
-          // rendering never delegates to a fragment's semantic
-          // multi-word-ness, only its actual rendered text).
-          const hasStructuralBreak =
-            forwarded.length > 0 || frame.anyForcedBreakStructural;
-          const shouldPropagate =
-            frame.isChainContinuationRoot && frame.isTagParen
-              ? hasStructuralBreak
-              : forwarded.length > 0 || frame.anyForcedBreak;
-          if (shouldPropagate) {
+          // happened and still needs to reach the parent.
+          if (forwarded.length > 0 || frame.anyForcedBreak) {
             parent.entryForcedBreak = true;
-          }
-          if (hasStructuralBreak) {
-            parent.entryForcedBreakStructural = true;
           }
         } else {
           for (const candidate of forwarded) {
@@ -949,11 +1000,6 @@ function collectCdnBreakpoints(
         const top = stack[stack.length - 1];
         if (top) {
           top.entryForcedBreak = true;
-          // A real, literal newline — unlike the multi-word check just
-          // below — is a genuinely structural fact that would show up in
-          // the actual rendered text regardless of what wraps it; see
-          // `entryForcedBreakStructural`'s doc.
-          top.entryForcedBreakStructural = true;
         }
       }
       // Multi-word-ness (mirrors serializeContainer's `entryIsMultiWordText`
@@ -963,7 +1009,7 @@ function collectCdnBreakpoints(
       // Always operates on whichever chain is *current* (see
       // `chainSuspendStack`) — a bracketed continuation's own fresh chain
       // needs this exact same tracking for its own entries (e.g. a plain
-      // `"two words"` inside `... + ["two words"]`), not a suspension that
+      // `"two words"` inside `... + <<["two words"]>>`), not a suspension that
       // would silently skip it.
       if (prevType === 'PLUS' && chainKind === 'text') {
         chainTexts.push(token.value);
@@ -989,7 +1035,7 @@ function collectCdnBreakpoints(
         // no-op: part of an already-exempt byte-leading chain
       } else {
         const bytes = (token as SqstrToken)._sqstrBytes;
-        const decoded = bytes ? textDecoder.decode(bytes) : null;
+        const decoded = bytes ? utf8Lenient.decode(bytes) : null;
         if (prevType === 'PLUS' && chainKind === 'text') {
           if (decoded === null) chainBroken = true;
           else chainTexts.push(decoded);
@@ -1014,7 +1060,7 @@ function collectCdnBreakpoints(
         // text-leading chain doesn't get its own independent say — the
         // combined word count, computed once the chain ends, is what
         // decides it, exactly like isMultiWordTokenRange's chain decoding
-        // in serialize-utils.ts (`"a" + h'62'` merges to `"ab"`, one word,
+        // in multiWord.ts (`"a" + h'62'` merges to `"ab"`, one word,
         // and must not be disqualified just because one part happened to
         // be spelled as `h'62'`). APP_STRING never participates in
         // concatenation (draft-25 §5.1), so it never continues one; `BYTES_HEX_ELIDED`'s
@@ -1023,9 +1069,9 @@ function collectCdnBreakpoints(
         let decoded: string | null = null;
         try {
           if (token.type === 'BYTES_HEX') {
-            decoded = textDecoder.decode(hexToBytes(token.value));
+            decoded = utf8Lenient.decode(hexToBytes(token.value));
           } else if (token.type === 'BYTES_B64') {
-            decoded = textDecoder.decode(base64ToBytes(token.value));
+            decoded = utf8Lenient.decode(base64ToBytes(token.value));
           }
         } catch {
           decoded = null;
@@ -1049,7 +1095,7 @@ function collectCdnBreakpoints(
         // stands alone — a byte-leading chain is never re-spelled as one
         // bare `sqstr`, so it disqualifies the same way a lone prefixed
         // literal already does, independent of chain length (see
-        // serialize-utils.ts's isMultiWordTokenRange for the same
+        // multiWord.ts's isMultiWordTokenRange for the same
         // reasoning) — but *not* when it's really a continuation of a
         // text-leading chain, handled above instead.
         const top = stack[stack.length - 1];
@@ -1075,7 +1121,7 @@ function collectCdnBreakpoints(
       // An elision-chain link (`"a" + ...`, or leading — `... + "b"`, an
       // unknown prefix concatenated with a known suffix — CDN's notation
       // for a value with a part deliberately omitted; see
-      // serialize-utils.ts's `CHAIN_ATOM_TYPES` for the same grammar,
+      // multiWord.ts's `CHAIN_ATOM_TYPES` for the same grammar,
       // accepted both as a chain's own first value and as any later
       // continuation). Either way its missing content makes the *combined*
       // word count of the whole chain unknowable, never just this part's —
@@ -1219,7 +1265,7 @@ const CLOSE_TOKENS = new Set<TokenType>([
 ]);
 
 // Token types that can appear as one part of a `+`-concatenation chain
-// (draft-25 §5.1) — mirrors `STRINGISH_TYPES` in serialize-utils.ts.
+// (draft-25 §5.1) — like `CHAIN_ATOM_TYPES` in multiWord.ts, without `ELLIPSIS`.
 const STRINGISH_CHAIN_TYPES = new Set<TokenType>([
   'TSTR',
   'RAWSTRING',
@@ -1239,6 +1285,22 @@ function hasCommentBetween(
   return comments.some(
     (comment) => comment.start >= start && comment.end <= end
   );
+}
+
+/** Whether any of `points` (ascending) lies in the closed range [start, end]. */
+function hasPointBetween(
+  points: readonly number[],
+  start: number,
+  end: number
+): boolean {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid]! < start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < points.length && points[lo]! <= end;
 }
 
 function hasOnlyWhitespaceBetween(

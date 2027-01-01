@@ -433,8 +433,17 @@ function formatType1(type1: CddlType1, ctx: Ctx, depth: number): string {
   const target = formatType2(type1.target, ctx, depth);
   if (!type1.op || !type1.controller) return target;
   const controller = formatType2(type1.controller, ctx, depth);
-  if (type1.op.kind === 'range')
-    return `${target}${type1.op.inclusive ? '..' : '...'}${controller}`;
+  if (type1.op.kind === 'range') {
+    const op = type1.op.inclusive ? '..' : '...';
+    // `min..max` is a single name, not a range (RFC 8610 §2.2.2.1), and in
+    // `#7..5` the first dot would start a head-number: anything but a literal
+    // that ends in a name character needs spaces around the operator.
+    const needsSpace =
+      type1.target.kind !== 'value' && /[A-Za-z0-9@_$]$/.test(target);
+    return needsSpace
+      ? `${target} ${op} ${controller}`
+      : `${target}${op}${controller}`;
+  }
   return `${target} .${type1.op.name} ${controller}`;
 }
 

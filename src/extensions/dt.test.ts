@@ -4,6 +4,7 @@ import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborFloat } from '../ast/CborFloat';
 import { CborTag } from '../ast/CborTag';
+import type { CborItem } from '../ast/CborItem';
 import {
   CborEpochDtExtUint,
   CborEpochDtExtNint,
@@ -14,6 +15,7 @@ import {
   epochToRfc3339,
 } from './dt';
 import { decodeCBOR } from '../cbor/decoder';
+import { CdnSyntaxError } from '../cdn/errors';
 import { fromJS } from '../js/fromJS';
 import { Tag } from '../tag';
 
@@ -119,6 +121,27 @@ describe('dt — toCDN', () => {
   test("appPrefix:false — DT'…' falls back to integer tag notation", () => {
     const n = CBOR.fromCDN("DT'1969-07-21T02:56:16Z'");
     expect(n.toCDN({ appPrefix: false })).toBe('1(-14159024)');
+  });
+});
+
+describe('dt — encodingIndicators: always', () => {
+  // The width of a negative integer is that of its argument, -1 - value
+  test.each([
+    [23, 'i'],
+    [24, '0'],
+    [255, '0'],
+    [256, '1'],
+    [-24, 'i'],
+    [-25, '0'],
+    [-256, '0'],
+    [-257, '1'],
+    [-65536, '1'],
+    [-65537, '2'],
+  ])('epoch %i is written with _%s', (seconds, width) => {
+    const source = `dt'${epochToRfc3339(seconds)}'`;
+    const cdn = CBOR.fromCDN(source).toCDN({ encodingIndicators: 'always' });
+    expect(cdn).toBe(`${source}_${width}`);
+    expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(CBOR.fromCDN(source).toCBOR());
   });
 });
 
@@ -965,5 +988,294 @@ describe('dt — non-canonical inner encoding falls back to generic tag notation
     const cdn = n.toCDN();
     expect(cdn).toBe('1(1_0)');
     expect(CBOR.fromCDN(cdn).toCBOR()).toEqual(bytes);
+  });
+});
+
+// ─── Lossless notation ────────────────────────────────────────────────────────
+
+const toHex = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (hex: string) =>
+  Uint8Array.from(hex.match(/../g)!, (h) => parseInt(h, 16));
+
+describe('dt — CBOR → CDN → CBOR keeps value and type', () => {
+  test.each([
+    // [content of tag 1, CDN]
+    ['f93c00', "DT'1970-01-01T00:00:01.000Z'"], // 1.0, not the integer 1
+    ['f90000', "DT'1970-01-01T00:00:00.000Z'"],
+    ['f98000', '1(-0.0)'],
+    ['f97e00', '1(NaN)'],
+    ['f97c00', '1(Infinity)'],
+    ['f9fc00', '1(-Infinity)'],
+    ['fb7e37e43c8800759c', '1(1e+300)'],
+    ['1b0000003afff4417f', "DT'9999-12-31T23:59:59Z'"],
+    ['1b0000003afff44180', '1(253402300800)'], // year 10000
+    ['3b0000000e79747bff', "DT'0000-01-01T00:00:00Z'"],
+    ['3b0000000e79747c00', '1(-62167219201)'], // before year 0
+    ['1bffffffffffffffff', '1(18446744073709551615)'],
+    ['3bffffffffffffffff', '1(-18446744073709551616)'],
+    ['fb3e7ad7f29abcaf48', '1(1e-7)'],
+    ['fb3e8421f5f40d8376', '1(1.5e-7)'],
+    ['fbbe7ad7f29abcaf48', '1(-1e-7)'],
+    ['fb0000000000000001', '1(5e-324)'],
+    ['fb41da12da8007e6b7', "DT'2025-06-13T00:00:00.1234567Z'"],
+  ])('c1%s → %s', (content, cdn) => {
+    const node = CBOR.fromCBOR(fromHex('c1' + content));
+    expect(node.toCDN()).toBe(cdn);
+    expect(toHex(CBOR.fromCDN(cdn).toCBOR())).toBe('c1' + content);
+  });
+
+  test("untagged dt'…' falls back to the plain number", () => {
+    const cdn = (s: string) => CBOR.fromCDN(s).toCDN();
+    expect(cdn("dt'1970-01-01T00:00:01.0Z'")).toBe(
+      "dt'1970-01-01T00:00:01.000Z'"
+    );
+    expect(cdn("dt'1970-01-01T00:00:00.0000001Z'")).toBe('1e-7');
+    // The offset puts this instant before year 0.
+    expect(cdn("dt'0000-01-01T00:00:00+01:00'")).toBe('-62167222800');
+  });
+
+  test.each([
+    // [content of tag 1, CDN, CDN without `appPrefix`]
+    ['f97f82', "1(float'7f82')", '1(NaN)'],
+    ['f9fe00', "1(float'fe00')", '1(NaN)'],
+    ['fa7fc00001', "1(float'7fc00001'_2)", '1(NaN_2)'],
+    ['fbfff8000000000000', "1(float'fff8000000000000'_3)", '1(NaN_3)'],
+  ])('c1%s → %s, a NaN with a payload', (content, cdn, raw) => {
+    const extensions = [dt_as_Date];
+    const nodes = [
+      CBOR.fromCBOR(fromHex('c1' + content)),
+      CBOR.fromCDN(cdn),
+      CBOR.fromCDN(cdn, { extensions }),
+      CBOR.fromCDN(`1(float<<h'${content.slice(2)}'>>)`),
+    ];
+    for (const node of nodes) {
+      expect(toHex(node.toCBOR())).toBe('c1' + content);
+      expect(node.toCDN()).toBe(cdn);
+      expect(node.toCDN({ preserveAll: true })).toMatch(/^1\(float/);
+      expect(node.toCDN({ appPrefix: false })).toBe(raw);
+    }
+  });
+
+  test('the content stays a plain number if it could be a dt literal', () => {
+    for (const cdn of ['1(1.5_3)', '1(1_3)', '1(-1_3)'])
+      expect(CBOR.fromCDN(cdn).toCDN()).toBe(cdn);
+  });
+
+  test('NaN payload survives decoding and re-encoding', () => {
+    for (const hex of ['c1f97e01', 'c1fb7ff8000000000001'])
+      expect(toHex(CBOR.fromCBOR(fromHex(hex)).toCBOR())).toBe(hex);
+  });
+
+  test('sweep over magnitudes, signs and fraction lengths', () => {
+    let seed = 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    for (let i = 0; i < 3000; i++) {
+      const magnitude = 10 ** (random() * 22 - 8);
+      const raw = (random() < 0.5 ? -1 : 1) * magnitude;
+      const value = i % 3 === 0 ? raw : Number(raw.toFixed(i % 10));
+      const bytes = new CborTag(1n, new CborFloat(value)).toCBOR();
+      const cdn = CBOR.fromCBOR(bytes).toCDN();
+      expect(toHex(CBOR.fromCDN(cdn).toCBOR()), cdn).toBe(toHex(bytes));
+    }
+  });
+});
+
+describe('dt — nonexistent dates and times', () => {
+  const invalid = [
+    '2020-02-30T00:00:00Z',
+    '2021-02-29T00:00:00Z',
+    '1900-02-29T00:00:00Z',
+    '2020-04-31T00:00:00Z',
+    '2020-00-01T00:00:00Z',
+    '2020-13-01T00:00:00Z',
+    '2020-01-00T00:00:00Z',
+    '2020-01-01T24:00:00Z',
+    '2020-01-01T23:60:00Z',
+    '2016-12-31T23:59:60Z',
+    '2020-01-01T00:00:00+24:00',
+    '2020-01-01T00:00:00+01:60',
+  ];
+
+  test.each(invalid)('%s is rejected with a position', (str) => {
+    for (const prefix of ['dt', 'DT']) {
+      let error: unknown;
+      try {
+        CBOR.fromCDN(`[1, ${prefix}'${str}']`, { onWarning: () => {} });
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(CdnSyntaxError);
+      expect((error as CdnSyntaxError).column).toBe(5);
+    }
+  });
+
+  test.each(invalid)('%s stays unresolved with strict: false', (str) => {
+    const warnings: unknown[] = [];
+    const node = CBOR.fromCDN(`DT'${str}'`, {
+      strict: false,
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(node.toCDN()).toBe(`DT'${str}'`);
+  });
+
+  test('leap days and years 0–99 are accepted', () => {
+    for (const str of [
+      '2020-02-29T00:00:00Z',
+      '2000-02-29T23:59:59Z',
+      '0000-02-29T00:00:00Z',
+      '0099-12-31T00:00:00Z',
+    ])
+      expect(CBOR.format(`DT'${str}'`)).toBe(`DT'${str}'`);
+  });
+
+  test('a date without a time is still read with strict: false', () => {
+    for (const prefix of ['dt', 'DT'])
+      expect(
+        CBOR.fromCDN(`${prefix}'2020-01-01'`, {
+          strict: false,
+          onWarning: () => {},
+        }).toCDN()
+      ).toBe(`${prefix}'2020-01-01T00:00:00Z'`);
+  });
+});
+
+describe('dt_as_Date — Date round trip', () => {
+  const options = { extensions: [dt_as_Date] };
+
+  test.each([
+    1001, // 1.001 * 1000 = 1000.9999999999999
+    -1,
+    1749772800123,
+    4499116513878107, // seconds * 1000 rounds to ….5
+    -4499116513878107,
+    253402300800000, // year 10000
+    -62167219200001, // before year 0
+    8640000000000000, // the last Date
+    -8640000000000000,
+  ])('new Date(%d)', (ms) => {
+    const bytes = CBOR.fromJS(new Date(ms), options).toCBOR();
+    expect((CBOR.decode(bytes, options) as Date).getTime()).toBe(ms);
+  });
+
+  test('sweep over the whole range of Date', () => {
+    const roundTrip = (ms: number) => {
+      const node = CBOR.fromJS(new Date(ms), options);
+      const viaCbor = CBOR.decode(node.toCBOR(), options) as Date;
+      const viaCdn = CBOR.parse(node.toCDN(), options) as Date;
+      return [viaCbor.getTime(), viaCdn.getTime()];
+    };
+    let seed = 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    // From 2^42 s, float64 steps are 0.98 ms; from 2^52 ms, products are
+    // rounded to whole milliseconds. Rounding twice goes wrong in between.
+    const [low, high] = [2 ** 42 * 1000, 2 ** 52];
+    for (let i = 0; i < 2000; i++) {
+      const sign = random() < 0.5 ? -1 : 1;
+      const any = sign * Math.trunc(random() * 8.64e15);
+      const critical = sign * Math.trunc(low + random() * (high - low));
+      for (const ms of [any, critical]) expect(roundTrip(ms)).toEqual([ms, ms]);
+    }
+  });
+
+  test('an invalid Date is rejected', () => {
+    expect(() => CBOR.fromJS(new Date(NaN), options)).toThrow(RangeError);
+  });
+});
+
+describe('dt — appPrefix: false with options from a class', () => {
+  // What a class instance inherits is lost in a copy with `{ ...options }`
+  class Options {
+    appPrefix = false;
+  }
+
+  test.each(['1(/* c */ 2)', "DT<</* c */ '1970-01-01T00:00:02Z'>>"])(
+    'getter of indent: %s',
+    (cdn) => {
+      class Indented extends Options {
+        preserveComments = true;
+        get indent() {
+          return 2;
+        }
+      }
+      const node = CBOR.fromCDN(cdn, { preserveComments: true });
+      const expected = node.toCDN({
+        appPrefix: false,
+        preserveComments: true,
+        indent: 2,
+      });
+      expect(expected).toContain('/* c */');
+      expect(node.toCDN(new Indented())).toBe(expected);
+    }
+  );
+
+  test('getter of encodingIndicators', () => {
+    class NoIndicators extends Options {
+      get encodingIndicators() {
+        return 'never' as const;
+      }
+    }
+    expect(CBOR.fromCDN('1_3(2_1)').toCDN(new NoIndicators())).toBe('1(2)');
+  });
+
+  test('itemOptions method', () => {
+    class Hexadecimal extends Options {
+      // Only for the content: what the tag gets is an own property afterwards
+      itemOptions(node: CborItem) {
+        return node instanceof CborTag
+          ? undefined
+          : { intFormat: 'hex' as const };
+      }
+    }
+    expect(CBOR.fromCDN('1(42)').toCDN(new Hexadecimal())).toBe('1(0x2a)');
+  });
+});
+
+describe('dt — a precision that the value does not fit in', () => {
+  const preserve = { preserveAll: true };
+  test.each([
+    [
+      '2020-01-01T00:00:00.5Z',
+      'single',
+      'fa4ebc17c2',
+      "dt'2020-01-01T00:00:00.000Z'",
+    ],
+    [
+      '1970-01-01T00:00:01.1Z',
+      'single',
+      'fa3f8ccccd',
+      "dt'1970-01-01T00:00:01.100000023841858Z'",
+    ],
+    [
+      '1970-01-01T00:00:01.1Z',
+      'half',
+      'f93c66',
+      "dt'1970-01-01T00:00:01.099609375Z'",
+    ],
+    ['2020-01-01T00:00:00.5Z', 'half', 'f97c00', 'Infinity'],
+  ] as const)('%s, %s', (time, precision, cbor, cdn) => {
+    for (const prefix of ['dt', 'DT'])
+      for (const options of [
+        undefined,
+        preserve,
+        { encodingIndicators: 'always' as const },
+        { appPrefix: false },
+      ]) {
+        const node = CBOR.fromCDN(`${prefix}'${time}'`);
+        const isTagged = node instanceof CborTag;
+        const epoch = (isTagged ? node.content : node) as CborFloat;
+        epoch.precision = precision;
+        const encoded = (isTagged ? 'c1' : '') + cbor;
+        const hex = (item: CborItem) =>
+          Array.from(item.toCBOR(), (b) =>
+            b.toString(16).padStart(2, '0')
+          ).join('');
+        expect(hex(node)).toBe(encoded);
+        const text = node.toCDN(options);
+        expect(hex(CBOR.fromCDN(text))).toBe(encoded);
+        if (!isTagged && options !== undefined && 'preserveAll' in options)
+          expect(text).toBe(cdn);
+      }
   });
 });

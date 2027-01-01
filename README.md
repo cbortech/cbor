@@ -4,7 +4,7 @@
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 [![types](https://img.shields.io/npm/types/%40cbortech%2Fcbor)](https://www.npmjs.com/package/@cbortech/cbor)
 [![license](https://img.shields.io/npm/l/%40cbortech%2Fcbor)](./LICENSE)
-![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Browser-blue)
+![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Bun%20%7C%20Browser-blue)
 
 TypeScript library for converting between [CBOR](#specifications),
 [CDN (CBOR-EDN)](#specifications), and JavaScript values, plus parsing,
@@ -23,6 +23,9 @@ are not part of the documented public API.
 ```bash
 npm install @cbortech/cbor
 ```
+
+The package is tested with Node.js 20 and later, Bun, and current versions of
+Chromium, Firefox, and WebKit.
 
 For command-line conversion and inspection, a companion CLI package is
 available as [@cbortech/cbor-cli](https://www.npmjs.com/package/@cbortech/cbor-cli).
@@ -371,7 +374,15 @@ always joins the parts.
 `preserveConcatenation` interacts with the split options: `splitCdn` takes
 precedence when the string content parses as CDN, while `splitNewline`
 combines with it by further splitting the preserved parts at newline
-characters.
+characters. With `preserveComments`, a part boundary that carries a comment is
+kept even without `preserveConcatenation`, or when `splitCdn` reflows the
+string.
+
+In a text string rendered as a plain `+` chain (no `...` elision, no
+`modernConcat`), a comment at the end of a line stays at the end of a line.
+Because `+` is always emitted before the comments of its boundary, a comment
+that follows a line comment within the same boundary (`"a" // one` ⏎ `+ // two`)
+moves to a line of its own instead.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
@@ -412,6 +423,22 @@ instead — whichever form was used. It has no effect when
 regardless of the original spelling), or on values not parsed from one of
 these forms.
 
+A `dt`/`DT` value that no RFC 3339 string stands for exactly — `NaN`,
+`Infinity`, `-0.0`, a year outside 0000–9999, or a nonzero value
+within a microsecond of the epoch — is written as a plain number or `1(...)`
+instead.
+Likewise, tag 52/54 content that `IP'...'` would not parse back to, such as
+prefix bytes that keep trailing zeros or host bits, stays `52(...)`/`54(...)`.
+A `cri`/`CRI` array that no URI converts back to stays an array or `99(...)`.
+Percent-encoded bytes in a URI that are not UTF-8 become byte strings in that
+array (`text-or-pet` in draft-ietf-core-href): `cri'/a%FF'` is
+`[true, [["a", h'ff']]]`. So do escaped delimiters next to them: `cri'/%FF%3B'`
+is `[true, [[h'ff3b']]]`, unlike `cri'/%FF;'`.
+`.` and `..` segments in the path of a URI are resolved, as a CRI can't contain
+them: `cri'/a/../b'` is `[true, ["b"]]`, and `cri'a/../../b'` is `[2, ["b"]]`.
+A bignum is written as a decimal integer only in its shortest encoding;
+otherwise it stays `2(...)`/`3(...)`.
+
 ```ts
 import { CBOR } from '@cbortech/cbor';
 
@@ -446,6 +473,30 @@ CBOR.format(text, { indent: 2 });
 CBOR.format(text, { indent: 2, preserveComments: true });
 // '{\n  "a": 1\n} # trailing comment'
 ```
+
+A comment stays inside the brackets it was written in. A tag with a comment
+inside keeps its `N(...)` notation, and an app-sequence its `prefix<<...>>`
+notation, because the shorter notation has no place for the comment:
+
+```ts
+CBOR.format("[IP<<'192.0.2.1'>>, 52(/* gateway */ h'c0000201')]", {
+  indent: 2,
+  preserveComments: true,
+});
+// [
+//   IP'192.0.2.1',
+//   52(
+//     /* gateway */ h'c0000201'
+//   )
+// ]
+```
+
+Comments after the last item belong to that item, also in a CDN sequence. A
+comment with no place of its own in the output follows the value it was in:
+one before an encoding indicator (`"a" /* c */ _1`), or in an app-sequence
+whose notation is not kept, e.g. because of `appPrefix: false`. One between a
+map key and its value follows the entry, or goes above it if it is a line
+comment that another one follows.
 
 To normalize every comment's marker instead of keeping the mix as originally
 written, use `comments` — `'c-style'` for `//` and `/* */`, or
@@ -541,9 +592,10 @@ Recoverable violations (e.g. duplicate map keys) are collected into
 `warnings` instead of stopping decoding; truly malformed data is reported via
 `error` instead (for CDN syntax errors, a `CdnSyntaxError` with its position
 fields intact). Informational hints — e.g. an app-string prefix that matches
-a known optional extension which isn't registered — never affect `valid` and
-are collected separately into `hints`. `type` selects the input format:
-`'cbor'` (default), `'cdn'`, or `'hex'`.
+a known optional extension which isn't registered, or an encoding indicator
+that is ignored because the extension is unknown (`unk'a'_1`) — never affect
+`valid` and are collected separately into `hints`. `type` selects the input
+format: `'cbor'` (default), `'cdn'`, or `'hex'`.
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
@@ -564,6 +616,41 @@ CBOR.validate('83  -- Array of length 3\n   01     -- 1\n   02     -- 2', {
 });
 // { valid: false, count: 0, warnings: [], hints: [], error: Error(...) }
 ```
+
+### Limit the nesting depth
+
+Items can be nested 512 levels deep. More is an error, also with
+`strict: false`, so that input can't use up the call stack. Arrays, maps, tags,
+and embedded CBOR (`<<...>>`) are one level each. The limit is the same for CBOR,
+CDN, hex dumps, and JavaScript values, where a value that contains itself is an
+error for this reason. Use `maxDepth` to change it, e.g. for untrusted input:
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+CBOR.fromCDN('[[[1]]]', { maxDepth: 2 });
+// CdnSyntaxError: ... items are nested more than 2 levels deep ...
+```
+
+With a higher value, any operation on such an item can fail with the error that
+the JavaScript engine throws when the call stack is used up (a `RangeError` in
+most of them). How many levels are possible depends on the engine and on the
+item; it can be less than 1,000.
+
+An app-sequence counts as what it stands for: `t1<<"a">>` is a string, so it is no
+level. There is a separate, higher limit for notation like this, which allows
+about 190 app-sequences within each other by default.
+
+Byte strings with embedded CBOR that a CDDL schema describes (`.cbor`,
+`.cborseq`) are no levels either. The limit for their content is `maxDepth`, or
+512 levels if that is more. If the content exceeds it when it is validated,
+validation is aborted without trying other alternatives.
+
+If the limit is exceeded while `fromCDNSeq` with `strict: false` parses CDN, it
+doesn't throw, but reports a warning with `fatal: true` and ends, as with other
+errors.
+
+In CDDL text, brackets can be nested 512 levels deep; this limit is fixed.
 
 ## Working With The AST
 
@@ -788,11 +875,9 @@ console.log(text);
 ```
 
 There is no `reviver` for `toCDN()`, so it can't be called more than once for
-that reason — but it can still be called more than once for a node that's
-also a `toCDN()` layout decision (`inlineLeafContainers`'s one-line collapse
-check, or a tag/app-sequence value's own multi-word check re-render an entry
-purely to answer that question before the real render). Write it as a pure
-function here too.
+that reason — but it can still be called more than once for the same node,
+because the layout of the container around it also depends on the options of the
+node. Write it as a pure function here too.
 
 ## String Concatenation and Indefinite-Length Strings
 
@@ -1128,6 +1213,31 @@ console.log(CBOR.stringify(entries));
 // {1:"one",1:"uno"}
 ```
 
+A JavaScript `Map` is converted to a CBOR map as well, with keys of any type.
+With the [`map` extension](#set--map), it becomes a tagged `MAP<<{...}>>`
+instead.
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+console.log(
+  CBOR.stringify(
+    new Map([
+      [1, 'one'],
+      [2, 'two'],
+    ])
+  )
+);
+// {1:"one",2:"two"}
+```
+
+A `Set` or a `Date` needs an extension, and is an error without one: use the
+[`set` extension](#set--map) or [`CBOR.dt_as_Date`](#dates).
+
+Unwrap a `Map`, `Set`, or `Date` before converting it. A `Proxy` can prevent the
+library from recognizing or reading the wrapped value, even if its methods work.
+Conversion may fail or preserve only the object's own properties.
+
 ## Hex Dumps
 
 `CBOR.toHex()` and `CBOR.fromHex()` are the shortcut entry points (see [Quick Examples](#cbor-bytes-to-hex-dump)).
@@ -1175,6 +1285,10 @@ const lenient = tokenizeLenient('[1, "ab');
 // unscannable tail, plus the failure in lenient.error.
 ```
 
+Both take `{ sequence: true }` to read the text as a CDN Sequence, the way
+`fromCDNSeq()` does: record separators (U+001E, RFC 7464) between tokens are
+then blank space instead of errors.
+
 Syntax errors thrown by `fromCDN`/`parse`/`tokenize` are `CdnSyntaxError`
 instances (a `SyntaxError` subclass, also exported from the main entry) and
 carry `offset`, `line`, `column`, and — where known — `endOffset`.
@@ -1197,7 +1311,13 @@ console.log(schema.validate('{"x": 12, "y": -3}').valid);
 Validation returns a result object rather than throwing. Failures include the
 instance path and source offsets for both the input and schema. Validation uses
 the first rule by default; pass `rule` to select another non-generic type rule.
-Options also include `features`, `maxDepth`, and `maxSteps`.
+Options also include `features`, `maxDepth`, and `maxSteps`. `maxDepth` (256 by
+default) is how deep validation goes into types, separate from the option of the
+same name for [reading items](#limit-the-nesting-depth); high values can use up
+the call stack. `maxSteps` (1,000,000 by default) limits the work that one
+validation can take. `Infinity` turns this limit off, but validation can then
+take very long with some schemas, even for small items. Anything but a
+non-negative integer, or `Infinity` for `maxSteps`, throws a `RangeError`.
 
 All control operators from
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) are implemented, along with
@@ -1269,8 +1389,10 @@ The `CBOR` facade also exposes:
 - `CBOR.OMIT`
 
 Lower-level CDN tokenization lives in `@cbortech/cbor/cdn`
-(`tokenize`, `tokenizeLenient`, `Token`, `TokenType`, `EdnComment`),
-and AST node classes in `@cbortech/cbor/ast`.
+(`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
+`EdnComment`), and AST node classes in `@cbortech/cbor/ast`. Extensions with a
+notation of their own can use `renderAppLiteral` from `@cbortech/cbor/cdn` to
+support the options of `toCDN()`, such as `preserveAppPrefix`.
 
 The CDDL compiler lives in `@cbortech/cbor/cddl`
 (`CDDL`, `CddlSchema`, `CddlSyntaxError`, `CddlSemanticError`,

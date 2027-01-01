@@ -1,6 +1,11 @@
 import type { FromCBOROptions, DecodeWarning, CborExtension } from '../types';
 import type { CborItem } from '../ast/CborItem';
-import { resolveBuiltinExtensions } from '../extensions/builtins';
+import {
+  isDefaultExtension,
+  readsFloatLiterals,
+  resolveBuiltinExtensions,
+} from '../extensions/builtins';
+import cbordata, { parseTagAt } from '../extensions/cbordata';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -10,10 +15,16 @@ import { CborIndefiniteTextString } from '../ast/CborIndefiniteTextString';
 import { CborArray } from '../ast/CborArray';
 import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
-import { CborFloat } from '../ast/CborFloat';
+import { CborFloat, isDefaultNaN, type FloatPrecision } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
+import {
+  extensionResultsFor,
+  type ExtensionResults,
+} from '../ast/float-literals';
+import { isTooDeep, maxDepthOf, tooDeepMessage } from '../ast/nesting';
 import { float16BitsToFloat64 } from '../utils/float16';
 import { bytesToHex } from '../utils/hex';
+import { utf8Lenient, utf8Strict } from '../utils/utf8';
 import {
   MT_UINT,
   MT_NINT,
@@ -69,45 +80,148 @@ function aiToNonCanonicalEWLen(
   return undefined;
 }
 
-const textDecoderStrict = new TextDecoder('utf-8', {
-  fatal: true,
-  ignoreBOM: true,
-});
+/** What is the same for all the items within the one that is decoded. */
+interface DecodeContext {
+  readonly tagExts: readonly CborExtension[];
+  /** Whether an extension that isn't a default one has made a part of it. */
+  hasCustomItems: boolean;
+  /** Whether a NaN would need `float'...'` in CDN, but can't have it. */
+  hasUnwritableNaN: boolean;
+  /** For what custom extensions return, if `float'...'` can't be read. */
+  readonly results: ExtensionResults | undefined;
+  /** Whether one of them was called, which can change any item it gets. */
+  isChangeable: boolean;
+}
 
-const textDecoderLenient = new TextDecoder('utf-8', {
-  fatal: false,
-  ignoreBOM: true,
-});
+/** The errors that this decoder has created; their class is a plain `Error`. */
+const decodeErrors = new WeakSet<Error>();
+
+/**
+ * Whether `error` is about the bytes that were decoded, and not something
+ * that an extension or `onWarning` has thrown.
+ */
+export function isDecodeError(error: unknown): error is Error {
+  return error instanceof Error && decodeErrors.has(error);
+}
+
+/** See `isTooDeepError()`. */
+const tooDeepErrors = new WeakSet<Error>();
+
+/**
+ * Whether `error`, for which `isDecodeError()` is true as well, is about the
+ * `maxDepth` option: the bytes may be valid, but are not going to be decoded.
+ */
+export function isTooDeepError(error: unknown): boolean {
+  return error instanceof Error && tooDeepErrors.has(error);
+}
+
+/** See `losesBytes()`. */
+const lossyWarnings = new WeakSet<DecodeWarning>();
+
+/**
+ * Whether `warning`, as passed to `onWarning`, is about bytes that the decoded
+ * node does not encode to: they were skipped, or replaced by others.
+ */
+export function losesBytes(warning: DecodeWarning): boolean {
+  return lossyWarnings.has(warning);
+}
+
+/**
+ * Pass `warning` to `onWarning`, or print it. An error of a decoder that the
+ * callback has used itself is not about the bytes that are decoded here.
+ */
+export function reportViolation(
+  warning: DecodeWarning,
+  options: FromCBOROptions | undefined
+): void {
+  if (!options?.onWarning) {
+    if (!options?.silent)
+      console.warn(
+        `CBOR strict violation at offset ${warning.offset}: ${warning.message}`
+      );
+    return;
+  }
+  try {
+    options.onWarning(warning);
+  } catch (e) {
+    if (e instanceof Error) decodeErrors.delete(e);
+    throw e;
+  }
+}
+
+/** Call `parseTag()`, with the same rule for errors as `reportViolation()`. */
+function callParseTag(
+  ext: CborExtension,
+  tag: bigint,
+  value: CborItem,
+  options: FromCBOROptions | undefined,
+  depth: number,
+  results: ExtensionResults | undefined
+): CborItem | undefined {
+  try {
+    return parseTagAt(ext, tag, value, options, depth, results);
+  } catch (e) {
+    // The content of tag 24 belongs to the bytes that are decoded here
+    if (ext !== cbordata && e instanceof Error) decodeErrors.delete(e);
+    throw e;
+  }
+}
 
 function decodeError(msg: string): never {
-  throw new Error(`CBOR decode error: ${msg}`);
+  const error = new Error(`CBOR decode error: ${msg}`);
+  decodeErrors.add(error);
+  throw error;
+}
+
+/**
+ * The depth of what is directly in a container (an array, a map, a tag, or
+ * embedded CBOR) that is itself within `depth` others.
+ */
+export function enterContainer(
+  depth: number,
+  options: FromCBOROptions | undefined
+): number {
+  if (depth < maxDepthOf(options)) return depth + 1;
+  return failTooDeep(options);
+}
+
+function failTooDeep(options: FromCBOROptions | undefined): never {
+  const message = tooDeepMessage(maxDepthOf(options));
+  const error = new Error(`CBOR decode error: ${message}`);
+  decodeErrors.add(error);
+  tooDeepErrors.add(error);
+  throw error;
 }
 
 /**
  * Emit a CBOR validity violation warning and, unless `strict: false`, throw.
  * Returns the created `DecodeWarning` (only reachable in non-strict mode).
+ * `lossy` says that the decoded node will not have the encoding of the input.
  * For truly malformed data that cannot be recovered, use `decodeError` instead.
  */
 function strictViolation(
   msg: string,
   offset: number,
-  options: FromCBOROptions | undefined
+  options: FromCBOROptions | undefined,
+  lossy = false
 ): DecodeWarning {
   const warning: DecodeWarning = { message: msg, offset };
-  if (options?.onWarning) {
-    options.onWarning(warning);
-  } else if (!options?.silent) {
-    console.warn(`CBOR strict violation at offset ${offset}: ${msg}`);
-  }
-  if (options?.strict !== false) {
-    throw new Error(`CBOR decode error: ${msg}`);
-  }
+  if (lossy) lossyWarnings.add(warning);
+  reportViolation(warning, options);
+  if (options?.strict !== false) decodeError(msg);
   return warning;
 }
 
 function addWarning(node: CborItem, warning: DecodeWarning): void {
   node.warnings ??= [];
   node.warnings.push(warning);
+}
+
+/** Written chunk by chunk, since joining the bytes first would copy them. */
+function indefiniteByteKeyHex(key: CborIndefiniteByteString): string {
+  let hex = '';
+  for (const chunk of key.chunks) hex += bytesToHex(chunk.value);
+  return hex;
 }
 
 /**
@@ -132,14 +246,10 @@ function fingerprintKeyVal(key: CborItem): unknown {
   if (key instanceof CborUint) return ['u', String(key.value)];
   if (key instanceof CborNint) return ['n', String(key.value)];
   if (key instanceof CborTextString) return ['t', key.value];
-  if (key instanceof CborIndefiniteTextString)
-    return ['t', key.chunks.map((c) => c.value).join('')];
+  if (key instanceof CborIndefiniteTextString) return ['t', key._joinChunks()];
   if (key instanceof CborByteString) return ['b', bytesToHex(key.value)];
-  if (key instanceof CborIndefiniteByteString) {
-    let h = '';
-    for (const chunk of key.chunks) h += bytesToHex(chunk.value);
-    return ['b', h];
-  }
+  if (key instanceof CborIndefiniteByteString)
+    return ['b', indefiniteByteKeyHex(key)];
   if (key instanceof CborFloat) {
     // Use String() for all float cases: avoids JSON.stringify silently converting
     // NaN and ±Infinity to null, and -0 to "0".
@@ -181,16 +291,14 @@ function fingerprintKey(key: CborItem): string {
   if (key instanceof CborNint) return 'n' + key.value;
   if (key instanceof CborTextString) return 't' + key.value;
   if (key instanceof CborIndefiniteTextString) {
+    // Faster than `_joinChunks()` for the usual few chunks
     let s = 't';
-    for (const c of key.chunks) s += c.value;
+    for (const chunk of key.chunks) s += chunk.value;
     return s;
   }
   if (key instanceof CborByteString) return 'b' + bytesToHex(key.value);
-  if (key instanceof CborIndefiniteByteString) {
-    let s = 'b';
-    for (const chunk of key.chunks) s += bytesToHex(chunk.value);
-    return s;
-  }
+  if (key instanceof CborIndefiniteByteString)
+    return 'b' + indefiniteByteKeyHex(key);
   if (key instanceof CborFloat) {
     if (isNaN(key.value)) return 'fNaN';
     if (Object.is(key.value, -0)) return 'f-0';
@@ -212,8 +320,7 @@ const SMALL_BIGINTS: readonly bigint[] = Array.from({ length: 24 }, (_, i) =>
 /**
  * Default resolved builtins (no `builtinExtensions` override) filtered to
  * those with a parseTag hook, cached after first use. Lazy (not module-level)
- * because cbordata.ts imports decoder.ts, forming a cycle that leaves the
- * builtins module's exports undefined at module init time.
+ * because the extensions may not be loaded yet (see `builtins.ts`).
  */
 let _defaultTagExts: readonly CborExtension[] | undefined;
 function getBuiltinTagExts(
@@ -333,7 +440,8 @@ function decodeIndefiniteChunks<T extends CborItem>(
   view: DataView,
   offset: number,
   options: FromCBOROptions | undefined,
-  tagExts: readonly CborExtension[],
+  context: DecodeContext,
+  depth: number,
   what: 'byte string' | 'text string',
   isChunk: (item: CborItem) => item is T
 ): { chunks: T[]; nextOffset: number } {
@@ -346,9 +454,19 @@ function decodeIndefiniteChunks<T extends CborItem>(
       pos++;
       break;
     }
-    const result = decodeItem(view, pos, options, tagExts);
-    if (!isChunk(result.value))
-      decodeError(`indefinite-length ${what} chunk must be a definite ${what}`);
+    // Anything else isn't decoded: it can be nested, but a chunk isn't a level
+    // of the depth
+    const initialByte = view.getUint8(pos);
+    const isDefiniteString =
+      (initialByte & 0x1f) !== AI_INDEFINITE &&
+      (initialByte >> 5 === MT_BYTES || initialByte >> 5 === MT_TEXT);
+    const result = isDefiniteString
+      ? decodeItem(view, pos, options, context, depth)
+      : undefined;
+    if (result === undefined || !isChunk(result.value))
+      return decodeError(
+        `indefinite-length ${what} chunk must be a definite ${what}`
+      );
     chunks.push(result.value);
     pos = result.nextOffset;
   }
@@ -382,32 +500,48 @@ function decodeItem(
   view: DataView,
   offset: number,
   options: FromCBOROptions | undefined,
-  tagExts: readonly CborExtension[]
+  context: DecodeContext,
+  depth: number
 ): DecodeResult {
   const startOffset = offset;
-  const result = decodeItemInner(view, offset, options, tagExts);
+  const result = decodeItemInner(view, offset, options, context, depth);
+  context.results?.addRead(result.value);
   result.value.start = startOffset;
   result.value.end = result.nextOffset;
   return result;
 }
 
 /**
- * Copy a float's encoded payload bytes out of the input, so NaN payloads
- * survive a decode → encode round-trip (see `CborFloat.rawBits`).
+ * The node for a float with `length` bytes at `offset`. Of a NaN, they are
+ * copied out of the input, so its payload survives a decode → encode
+ * round-trip (see `CborFloat.rawBits`).
  */
-function floatPayloadBytes(
+function floatNode(
+  value: number,
+  precision: FloatPrecision,
   view: DataView,
   offset: number,
-  length: number
-): Uint8Array {
-  return new Uint8Array(view.buffer, view.byteOffset + offset, length).slice();
+  length: number,
+  options: FromCBOROptions | undefined,
+  context: DecodeContext
+): CborFloat {
+  if (!Number.isNaN(value)) return new CborFloat(value, { precision });
+  const start = view.byteOffset + offset;
+  const rawBits = new Uint8Array(view.buffer, start, length).slice();
+  const node = new CborFloat(value, { precision, rawBits });
+  if (!readsFloatLiterals(options)) {
+    node._avoidLiteral();
+    if (!isDefaultNaN(rawBits)) context.hasUnwritableNaN = true;
+  }
+  return node;
 }
 
 function decodeItemInner(
   view: DataView,
   offset: number,
   options: FromCBOROptions | undefined,
-  tagExts: readonly CborExtension[]
+  context: DecodeContext,
+  depth: number
 ): DecodeResult {
   if (offset >= view.byteLength) decodeError('unexpected end of input');
 
@@ -441,7 +575,8 @@ function decodeItemInner(
           view,
           offset,
           options,
-          tagExts,
+          context,
+          depth,
           'byte string',
           (item): item is CborByteString => item instanceof CborByteString
         );
@@ -473,7 +608,8 @@ function decodeItemInner(
           view,
           offset,
           options,
-          tagExts,
+          context,
+          depth,
           'text string',
           (item): item is CborTextString => item instanceof CborTextString
         );
@@ -502,15 +638,16 @@ function decodeItemInner(
         text = asciiText;
       } else {
         try {
-          text = textDecoderStrict.decode(bytes);
+          text = utf8Strict.decode(bytes);
         } catch {
           utf8Warning = strictViolation(
             'invalid UTF-8 sequence in text string',
             dataOffset,
-            options
+            options,
+            true
           );
           // Only reached in non-strict mode — decode with replacement characters
-          text = textDecoderLenient.decode(bytes);
+          text = utf8Lenient.decode(bytes);
         }
       }
       const textNode = new CborTextString(text, { encodingWidth });
@@ -520,6 +657,7 @@ function decodeItemInner(
 
     // ── Major Type 4: array ───────────────────────────────────────────────────
     case MT_ARRAY: {
+      const inner = enterContainer(depth, options);
       if (ai === AI_INDEFINITE) {
         const items: CborItem[] = [];
         let pos = offset;
@@ -530,7 +668,7 @@ function decodeItemInner(
             pos++;
             break;
           }
-          const result = decodeItem(view, pos, options, tagExts);
+          const result = decodeItem(view, pos, options, context, inner);
           items.push(result.value);
           pos = result.nextOffset;
         }
@@ -548,7 +686,7 @@ function decodeItemInner(
       const items: CborItem[] = [];
       let pos = itemsStart;
       for (let i = 0; i < length; i++) {
-        const result = decodeItem(view, pos, options, tagExts);
+        const result = decodeItem(view, pos, options, context, inner);
         items.push(result.value);
         pos = result.nextOffset;
       }
@@ -560,6 +698,7 @@ function decodeItemInner(
 
     // ── Major Type 5: map ─────────────────────────────────────────────────────
     case MT_MAP: {
+      const inner = enterContainer(depth, options);
       if (ai === AI_INDEFINITE) {
         const entries: [CborItem, CborItem][] = [];
         const seenKeysIndef = new Set<string>();
@@ -572,7 +711,7 @@ function decodeItemInner(
             pos++;
             break;
           }
-          const keyResult = decodeItem(view, pos, options, tagExts);
+          const keyResult = decodeItem(view, pos, options, context, inner);
           checkDuplicateKey(
             keyResult.value,
             seenKeysIndef,
@@ -580,7 +719,7 @@ function decodeItemInner(
             options
           );
           pos = keyResult.nextOffset;
-          const valResult = decodeItem(view, pos, options, tagExts);
+          const valResult = decodeItem(view, pos, options, context, inner);
           pos = valResult.nextOffset;
           entries.push([keyResult.value, valResult.value]);
         }
@@ -599,10 +738,10 @@ function decodeItemInner(
       const mapWarnings: DecodeWarning[] = [];
       let pos = entriesStart;
       for (let i = 0; i < length; i++) {
-        const keyResult = decodeItem(view, pos, options, tagExts);
+        const keyResult = decodeItem(view, pos, options, context, inner);
         checkDuplicateKey(keyResult.value, seenKeys, mapWarnings, options);
         pos = keyResult.nextOffset;
-        const valResult = decodeItem(view, pos, options, tagExts);
+        const valResult = decodeItem(view, pos, options, context, inner);
         pos = valResult.nextOffset;
         entries.push([keyResult.value, valResult.value]);
       }
@@ -621,12 +760,35 @@ function decodeItemInner(
         ai
       );
       const tagEncodingWidth = aiToNonCanonicalEW(ai, tagNum);
-      const contentResult = decodeItem(view, contentStart, options, tagExts);
-      for (const ext of tagExts) {
-        const result = ext.parseTag!(tagNum, contentResult.value, options);
+      const inner = enterContainer(depth, options);
+      const contentResult = decodeItem(
+        view,
+        contentStart,
+        options,
+        context,
+        inner
+      );
+      for (const ext of context.tagExts) {
+        const isCustom = !isDefaultExtension(ext);
+        if (isCustom) {
+          context.isChangeable = true;
+          context.results?.expectChanges();
+        }
+        const result = callParseTag(
+          ext,
+          tagNum,
+          contentResult.value,
+          options,
+          inner,
+          context.results
+        );
         if (result !== undefined) {
           if (result instanceof CborTag && tagEncodingWidth !== undefined)
             result.encodingWidth = tagEncodingWidth;
+          if (isCustom) {
+            context.hasCustomItems = true;
+            context.results?.add(result);
+          }
           return { value: result, nextOffset: contentResult.nextOffset };
         }
       }
@@ -662,7 +824,8 @@ function decodeItemInner(
           const w = strictViolation(
             `simple value ${simpleVal} must be encoded in initial byte (0–31 reserved for extended encoding)`,
             offset - 1,
-            options
+            options,
+            simpleVal < 24
           );
           // Only reached in non-strict mode — decode the value as-is
           const simpleNode = new CborSimple(simpleVal);
@@ -679,12 +842,7 @@ function decodeItemInner(
         const bits = view.getUint16(offset, false);
         const value = float16BitsToFloat64(bits);
         return {
-          value: new CborFloat(value, {
-            precision: 'half',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 2)
-              : undefined,
-          }),
+          value: floatNode(value, 'half', view, offset, 2, options, context),
           nextOffset: offset + 2,
         };
       }
@@ -695,12 +853,7 @@ function decodeItemInner(
           decodeError('unexpected end of input');
         const value = view.getFloat32(offset, false);
         return {
-          value: new CborFloat(value, {
-            precision: 'single',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 4)
-              : undefined,
-          }),
+          value: floatNode(value, 'single', view, offset, 4, options, context),
           nextOffset: offset + 4,
         };
       }
@@ -711,12 +864,7 @@ function decodeItemInner(
           decodeError('unexpected end of input');
         const value = view.getFloat64(offset, false);
         return {
-          value: new CborFloat(value, {
-            precision: 'double',
-            rawBits: Number.isNaN(value)
-              ? floatPayloadBytes(view, offset, 8)
-              : undefined,
-          }),
+          value: floatNode(value, 'double', view, offset, 8, options, context),
           nextOffset: offset + 8,
         };
       }
@@ -759,11 +907,39 @@ function toInputBytes(data: ArrayBufferView | ArrayBufferLike): Uint8Array {
  * `ArrayBufferLike` (e.g. `ArrayBuffer`, `SharedArrayBuffer`).
  *
  * Throws if the input is not well-formed CBOR or contains trailing bytes.
+ *
+ * `depth` is the number of containers that the item is in, for embedded CBOR.
  */
 export function decodeCBOR(
   input: ArrayBufferView | ArrayBufferLike,
-  options?: FromCBOROptions
+  options?: FromCBOROptions,
+  depth = 0
 ): CborItem {
+  return decode(input, options, depth, false).item;
+}
+
+/**
+ * The same, but also tells whether the payload of a NaN would be lost in CDN,
+ * as the options leave out the `float` extension. What custom extensions return
+ * is added to `results`, for who called this to `finish()`.
+ */
+export function decodeEmbedded(
+  input: ArrayBufferView | ArrayBufferLike,
+  options: FromCBOROptions | undefined,
+  depth: number,
+  results: ExtensionResults | undefined
+): { item: CborItem; hasUnwritableNaN: boolean } {
+  return decode(input, options, depth, true, results);
+}
+
+function decode(
+  input: ArrayBufferView | ArrayBufferLike,
+  options: FromCBOROptions | undefined,
+  depth: number,
+  isEmbedded: boolean,
+  outerResults?: ExtensionResults
+): { item: CborItem; hasUnwritableNaN: boolean } {
+  const maxDepth = maxDepthOf(options);
   const bytes = toInputBytes(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const offset = options?.offset ?? 0;
@@ -782,23 +958,50 @@ export function decodeCBOR(
         ...builtinTagExts,
       ]
     : builtinTagExts;
-  const { value, nextOffset } = decodeItem(view, offset, options, tagExts);
+  const results = outerResults ?? extensionResultsFor(options);
+  const context: DecodeContext = {
+    tagExts,
+    hasCustomItems: false,
+    hasUnwritableNaN: false,
+    results,
+    isChangeable: false,
+  };
+  const { value, nextOffset } = decodeItem(
+    view,
+    offset,
+    options,
+    context,
+    depth
+  );
+  if (context.hasCustomItems && isTooDeep(value, maxDepth - depth))
+    failTooDeep(options);
+  // An extension can also have dropped what was read
+  const hasUnwritableNaN =
+    isEmbedded && context.isChangeable && results
+      ? results.hasNaNPayload(value)
+      : context.hasUnwritableNaN;
   if (!options?.allowTrailing && nextOffset !== view.byteLength) {
     const w = strictViolation(
       `${view.byteLength - nextOffset} trailing byte(s) after end of CBOR item`,
       nextOffset,
-      options
+      options,
+      true
     );
     // Only reached in non-strict mode (strictViolation throws in strict mode).
     addWarning(value, w);
     // Scan the trailing bytes so that truly malformed trailing items
     // (e.g. truncated input, reserved additional-info values) still throw,
     // even though the leading item decoded successfully.
-    const scanOpts: FromCBOROptions = { strict: false, silent: true };
+    const scanOpts: FromCBOROptions = {
+      strict: false,
+      silent: true,
+      maxDepth: options?.maxDepth,
+    };
     let pos = nextOffset;
     while (pos < view.byteLength) {
-      ({ nextOffset: pos } = decodeItem(view, pos, scanOpts, tagExts));
+      ({ nextOffset: pos } = decodeItem(view, pos, scanOpts, context, depth));
     }
   }
-  return value;
+  const item = outerResults ? value : (results?.finish(value) ?? value);
+  return { item, hasUnwritableNaN };
 }

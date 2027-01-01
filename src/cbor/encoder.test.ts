@@ -1,5 +1,4 @@
 import { describe, test, expect } from 'vitest';
-import { encodeCBOR } from './encoder';
 import { decodeCBOR } from './decoder';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
@@ -445,13 +444,4 @@ describe('byte-exact round-trip (RFC 8949 Appendix A)', () => {
       expect(toHex(reencoded)).toBe(h);
     });
   }
-});
-
-// ─── encodeCBOR convenience function ─────────────────────────────────────────
-
-describe('encodeCBOR()', () => {
-  test('delegates to toCBOR()', () => {
-    const node = new CborUint(42n);
-    expect(encodeCBOR(node)).toEqual(node.toCBOR());
-  });
 });

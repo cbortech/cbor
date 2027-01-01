@@ -22,67 +22,91 @@
 
 import type { CborExtension } from './types';
 import type { CborItem } from '../ast/CborItem';
-import { CborFloat } from '../ast/CborFloat';
+import { CborFloat, FLOAT_BYTES, type FloatPrecision } from '../ast/CborFloat';
 import { CborByteString } from '../ast/CborByteString';
 import { float16BitsToFloat64, float64ToFloat16Bits } from '../utils/float16';
 import { stripComments } from '../utils/strip-comments';
-import { hexToBytes } from '../utils/hex';
-import type { EncodingWidth } from '../cbor/encode';
+import { bytesToHex, hexToBytes } from '../utils/hex';
+import { autoSelectFloatPrecision, type EncodingWidth } from '../cbor/encode';
 
-// ── Bit-preserving CborFloat subclasses ───────────────────────────────────────
-// CborFloat stores a JS `number`, which loses NaN payloads.  These subclasses
-// override _toCBOR() to emit the original bit pattern verbatim.
+/** By the number of bytes. */
+const FORMATS = {
+  2: { precision: 'half', name: 'float16 (_1)' },
+  4: { precision: 'single', name: 'float32 (_2)' },
+  8: { precision: 'double', name: 'float64 (_3)' },
+} as const;
 
-class CborFloat16Bits extends CborFloat {
-  private readonly _bits: number;
-  constructor(bits: number) {
-    super(float16BitsToFloat64(bits), { precision: 'half' });
-    this._bits = bits & 0xffff;
-  }
-  override _toCBOR(): Uint8Array {
-    return new Uint8Array([0xf9, (this._bits >> 8) & 0xff, this._bits & 0xff]);
-  }
+type FloatLength = keyof typeof FORMATS;
+
+/** By the encoding indicator. */
+const PRECISIONS = { 1: 'half', 2: 'single', 3: 'double' } as const;
+
+function valueOf(bytes: Uint8Array): number {
+  if (bytes.length === 2)
+    return float16BitsToFloat64((bytes[0]! << 8) | bytes[1]!);
+  const view = new DataView(bytes.buffer, bytes.byteOffset);
+  return bytes.length === 4 ? view.getFloat32(0) : view.getFloat64(0);
 }
 
-class CborFloat32Bits extends CborFloat {
-  private readonly _raw: Uint8Array;
-  constructor(bytes: Uint8Array) {
-    super(new DataView(bytes.buffer, bytes.byteOffset).getFloat32(0, false), {
-      precision: 'single',
-    });
-    this._raw = bytes.slice();
-  }
-  override _toCBOR(): Uint8Array {
-    const out = new Uint8Array(5);
-    out[0] = 0xfa;
-    out.set(this._raw, 1);
-    return out;
-  }
-}
+export class CborFloatLiteral extends CborFloat {
+  /**
+   * The bits of a NaN in hex, as a JS `number` loses its payload. Not a
+   * `Uint8Array`, which can't be used if a `Proxy` wraps what it returns.
+   */
+  private _bits: string | undefined;
+  /** What `ednSource` says, if it was set from the input. */
+  private _sourcePrecision?: FloatPrecision;
+  private _sourceValue?: number;
 
-class CborFloat64Bits extends CborFloat {
-  private readonly _raw: Uint8Array;
-  constructor(bytes: Uint8Array) {
-    super(new DataView(bytes.buffer, bytes.byteOffset).getFloat64(0, false), {
-      precision: 'double',
-    });
-    this._raw = bytes.slice();
+  constructor(bytes: Uint8Array, precision: FloatPrecision) {
+    const value = valueOf(bytes);
+    super(value, { precision });
+    this._bits = Number.isNaN(value) ? bytesToHex(bytes) : undefined;
   }
-  override _toCBOR(): Uint8Array {
-    const out = new Uint8Array(9);
-    out[0] = 0xfb;
-    out.set(this._raw, 1);
-    return out;
+
+  protected override _encodedNaN(): Uint8Array {
+    return this._bits === undefined
+      ? super._encodedNaN()
+      : convertBits(
+          hexToBytes(this._bits),
+          FLOAT_BYTES[this.precision ?? 'half']
+        );
+  }
+
+  /**
+   * From then on, this is what a literal with the new width would be: another
+   * indicator, as in `same<<float'...'_1>>_2`, doesn't bring back what was lost.
+   */
+  override _applyWidth(precision: FloatPrecision): void {
+    const bits = this._bits === undefined ? undefined : this._encodedNaN();
+    super._applyWidth(precision);
+    let value = this._encodedValue;
+    if (bits) {
+      const converted = convertBits(bits, FLOAT_BYTES[precision]);
+      this._bits = bytesToHex(converted);
+      value = valueOf(converted); // It can have the payload of a NaN, too
+    }
+    (this as { value: number }).value = value;
+  }
+
+  override _sourceWasSet(): void {
+    this._sourcePrecision = this.precision;
+    this._sourceValue = this.value;
+  }
+
+  /** Takes less time and memory than to remember and compare the encoding. */
+  protected override _isSourceCurrent(): boolean {
+    const { value, precision, _sourcePrecision } = this;
+    return _sourcePrecision === undefined
+      ? super._isSourceCurrent()
+      : (precision ?? autoSelectFloatPrecision(value)) === _sourcePrecision &&
+          Object.is(value, this._sourceValue);
   }
 }
 
 function floatFromBytes(bytes: Uint8Array): CborFloat {
-  if (bytes.length === 2) {
-    const bits = (bytes[0]! << 8) | bytes[1]!;
-    return new CborFloat16Bits(bits);
-  }
-  if (bytes.length === 4) return new CborFloat32Bits(bytes);
-  if (bytes.length === 8) return new CborFloat64Bits(bytes);
+  const format = FORMATS[bytes.length as FloatLength];
+  if (format) return new CborFloatLiteral(bytes, format.precision);
   throw new SyntaxError(
     `float'...' requires 4, 8, or 16 hex digits (2, 4, or 8 bytes); got ${bytes.length} bytes`
   );
@@ -182,71 +206,52 @@ function float32BitsToFloat64Bytes(bytes4: Uint8Array): Uint8Array {
 }
 
 /**
- * Re-encode float bytes at a target precision (_1=half, _2=single, _3=double).
- * Returns undefined if the conversion is lossy (caller should warn).
+ * Shorten a NaN to float32 or float16, which makes it a quiet one. Not by way
+ * of a JS `number`: whether a signaling NaN then stays one depends on what the
+ * engine has optimized so far.
  */
-function reencodeFloat(
-  bytes: Uint8Array,
-  targetWidth: 1 | 2 | 3,
-  onError: (msg: string) => void
-): CborFloat {
-  const naturalWidth = bytes.length === 2 ? 1 : bytes.length === 4 ? 2 : 3;
-
-  if (naturalWidth === 1) {
-    const bits16 = (bytes[0]! << 8) | bytes[1]!;
-    if (targetWidth === 2)
-      return new CborFloat32Bits(float16BitsToFloat32Bytes(bits16));
-    if (targetWidth === 3)
-      return new CborFloat64Bits(float16BitsToFloat64Bytes(bits16));
-  }
-
-  if (naturalWidth === 2) {
-    if (targetWidth === 3)
-      return new CborFloat64Bits(float32BitsToFloat64Bytes(bytes));
-    if (targetWidth === 1) {
-      const f32 = new DataView(bytes.buffer, bytes.byteOffset).getFloat32(
-        0,
-        false
-      );
-      const bits16 = float64ToFloat16Bits(f32);
-      if (!Object.is(float16BitsToFloat64(bits16), f32) && !isNaN(f32)) {
-        onError(
-          `float'...' value cannot be exactly represented as float16 (_1)`
-        );
-      }
-      return new CborFloat16Bits(bits16);
-    }
-  }
-
-  if (naturalWidth === 3) {
-    const f64 = new DataView(bytes.buffer, bytes.byteOffset).getFloat64(
+function narrowNaN(bytes8: Uint8Array, length: 2 | 4): Uint8Array {
+  const view = new DataView(bytes8.buffer, bytes8.byteOffset);
+  const high = view.getUint32(0);
+  const low = view.getUint32(4);
+  const sign = high >>> 31;
+  const payload = high & 0xfffff;
+  const out = new Uint8Array(length);
+  const outView = new DataView(out.buffer);
+  if (length === 4)
+    outView.setUint32(
       0,
-      false
+      ((sign << 31) | 0x7fc00000 | (payload << 3) | (low >>> 29)) >>> 0
     );
-    if (targetWidth === 1) {
-      const bits16 = float64ToFloat16Bits(f64);
-      if (!Object.is(float16BitsToFloat64(bits16), f64) && !isNaN(f64)) {
-        onError(
-          `float'...' value cannot be exactly represented as float16 (_1)`
-        );
-      }
-      return new CborFloat16Bits(bits16);
-    }
-    if (targetWidth === 2) {
-      const f32 = Math.fround(f64);
-      if (!Object.is(f32, f64) && !isNaN(f64)) {
-        onError(
-          `float'...' value cannot be exactly represented as float32 (_2)`
-        );
-      }
-      const out = new Uint8Array(4);
-      new DataView(out.buffer).setFloat32(0, f32, false);
-      return new CborFloat32Bits(out);
-    }
-  }
+  else
+    outView.setUint16(
+      0,
+      (sign << 15) | 0x7e00 | (payload >>> 10) | (low === 0 ? 0 : 1)
+    );
+  return out;
+}
 
-  // naturalWidth === targetWidth: identity (already handled by caller)
-  return floatFromBytes(bytes);
+/** The same float with another number of bytes, rounded if it doesn't fit. */
+function convertBits(bytes: Uint8Array, length: FloatLength): Uint8Array {
+  if (bytes.length === length) return bytes;
+  if (bytes.length === 2) {
+    const bits16 = (bytes[0]! << 8) | bytes[1]!;
+    return length === 4
+      ? float16BitsToFloat32Bytes(bits16)
+      : float16BitsToFloat64Bytes(bits16);
+  }
+  if (length === 8) return float32BitsToFloat64Bytes(bytes);
+  const value = valueOf(bytes);
+  if (Number.isNaN(value))
+    return narrowNaN(
+      bytes.length === 8 ? bytes : float32BitsToFloat64Bytes(bytes),
+      length
+    );
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  if (length === 2) view.setUint16(0, float64ToFloat16Bits(value));
+  else view.setFloat32(0, value);
+  return out;
 }
 
 /**
@@ -270,24 +275,29 @@ export const float: CborExtension = {
         `float'...' hex content has odd length (${hex.length} digits)`
       );
     const bytes = hexToBytes(hex);
+    // Checks the length, too
+    const natural = floatFromBytes(bytes);
     const ew = options?.encodingWidth;
-    if (ew === undefined) return floatFromBytes(bytes);
+    if (ew === undefined) return natural;
     if (ew !== 1 && ew !== 2 && ew !== 3) {
       const msg = `float'...' encoding indicator _${ew} is not valid; use _1, _2, or _3`;
       if (onError) {
         onError(msg);
-        return floatFromBytes(bytes);
+        return natural;
       }
       throw new SyntaxError(msg);
     }
-    const naturalWidth = bytes.length === 2 ? 1 : bytes.length === 4 ? 2 : 3;
-    if (ew === naturalWidth) return floatFromBytes(bytes);
-    const fallbackOnError =
-      onError ??
-      ((msg: string) => {
-        throw new SyntaxError(msg);
-      });
-    return reencodeFloat(bytes, ew, fallbackOnError);
+    const length = FLOAT_BYTES[PRECISIONS[ew]];
+    const converted = floatFromBytes(convertBits(bytes, length));
+    if (
+      !Object.is(converted.value, natural.value) &&
+      !Number.isNaN(natural.value)
+    ) {
+      const msg = `float'...' value cannot be exactly represented as ${FORMATS[length].name}`;
+      if (onError) onError(msg);
+      else throw new SyntaxError(msg);
+    }
+    return converted;
   },
 
   parseAppSequence(

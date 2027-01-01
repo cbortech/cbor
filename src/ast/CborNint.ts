@@ -9,7 +9,7 @@ import {
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
 
 /**
  * CBOR Major Type 1 — negative integer (−2^64 … −1).

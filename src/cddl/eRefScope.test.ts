@@ -1,16 +1,43 @@
 import { describe, expect, test } from 'vitest';
+import { CBOR } from '../index';
+import type { CborMap } from '../ast/CborMap';
+import { CborERefNint, CborERefUint } from '../extensions/eref';
 import { CDDL } from './index';
+import type { CddlSchema } from './schema';
 import {
   resolveElementPosition,
   resolveNestedPosition,
   resolveRootPosition,
-  resolveRootScope,
-  resolveNestedScope,
   scopeNameToValue,
-  scopeValueToName,
   resolvesGloballyTo,
-  resolveValueEnumName,
+  type ERefScope,
 } from './eRefScope';
+import { membersByIndex, type Shape } from './shape';
+import { plainTextMemberKeys } from './validation/mapGroups';
+
+/** The scope of the root rule (or `rule`), if that is a map. */
+const resolveRootScope = (
+  schema: CddlSchema,
+  rule?: string
+): ERefScope | undefined => resolveRootPosition(schema, rule).map;
+
+/** The scope of the value of `key`, if that is a map. */
+const resolveNestedScope = (
+  ...args: Parameters<typeof resolveNestedPosition>
+): ERefScope | undefined => resolveNestedPosition(...args).map;
+
+/** The name that validation gives `value` in the map `{key: value}`. */
+const nameOfValue = (
+  schema: CddlSchema,
+  key: bigint,
+  value: bigint
+): string | undefined => {
+  const map = CBOR.fromCDN(`{${key}: ${value}}`, { cddl: schema });
+  const item = (map as CborMap).entries[0]![1];
+  return item instanceof CborERefUint || item instanceof CborERefNint
+    ? item.refName
+    : undefined;
+};
 
 describe('resolveRootScope / scopeNameToValue', () => {
   test('resolves the root rule and its own &(name: value) member keys', () => {
@@ -427,7 +454,7 @@ describe('unrecognized constructs default to open, not silently skipped', () => 
   test('no regression: a //-choice inline group entry keeps its own alternatives separate', () => {
     const schema = CDDL.compile('root = { (a: tstr // b: tstr) }');
     const root = resolveRootScope(schema)!;
-    expect(root.alternatives.length).toBe(2);
+    expect(root.shape).toMatchObject({ kind: 'any', parts: { length: 2 } });
   });
 
   test('an &(...) enum used as a bare type (not a member key) can represent a map, so it is never resolved as none', () => {
@@ -486,24 +513,10 @@ describe('unrecognized constructs default to open, not silently skipped', () => 
   });
 });
 
-describe('scopeValueToName', () => {
-  test('the inverse of scopeNameToValue for an unambiguous binding', () => {
-    const schema = CDDL.compile('p = { ? &(title: -1) => tstr }');
-    const scope = resolveRootScope(schema)!;
-    expect(scopeValueToName(schema, scope).get(-1n)).toBe('title');
-  });
-
-  test('drops a value two different names both bind to at this position', () => {
-    const schema = CDDL.compile('p = { ? &(a: 1) => tstr, ? &(b: 1) => int }');
-    const scope = resolveRootScope(schema)!;
-    expect(scopeValueToName(schema, scope).has(1n)).toBe(false);
-  });
-});
-
-describe('resolveValueEnumName: a choice that accepts the same integer under no name blocks the label', () => {
+describe('the name of a value: a choice that accepts the same integer under no name blocks the label', () => {
   const resolve = (cddl: string, value: bigint): string | undefined => {
     const schema = CDDL.compile(cddl);
-    return resolveValueEnumName(schema, resolveRootScope(schema)!, 1n, value);
+    return nameOfValue(schema, 1n, value);
   };
 
   test.each(['uint', 'int', 'nint', 'number', 'integer', 'unsigned', 'any'])(
@@ -558,89 +571,86 @@ describe('resolveValueEnumName: a choice that accepts the same integer under no 
   });
 });
 
-describe('resolveValueEnumName', () => {
+describe('the name of a value', () => {
   test("names a value whose entry's own type is a closed &(name: value) choice", () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1, B: 2, C: 3) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 2n)).toBe('B');
+    expect(nameOfValue(schema, -4n, 2n)).toBe('B');
   });
 
   test('undefined for a value the enum never names', () => {
-    const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1, B: 2) }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 99n)).toBeUndefined();
+    const schema = CDDL.compile(
+      'root = { ? &(alg: -4) => &(A: 1, B: 2) / 99 }'
+    );
+    expect(nameOfValue(schema, -4n, 99n)).toBeUndefined();
   });
 
   test("undefined when the entry's own value type isn't an enum at all", () => {
-    const schema = CDDL.compile('root = { ? &(group_mode: -3) => bool }');
-    const scope = resolveRootScope(schema)!;
-    expect(
-      resolveValueEnumName(schema, scope, 'group_mode', 1n)
-    ).toBeUndefined();
+    const schema = CDDL.compile('root = { ? &(group_mode: -3) => int }');
+    expect(nameOfValue(schema, -3n, 1n)).toBeUndefined();
   });
 
   test('resolves through a bare reference to a named-enum rule', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => cose-alg }\ncose-alg = &(A: 1, B: 2)'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
   test('two different names both claiming the same value excludes only that value', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1, B: 1, C: 3) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
-    expect(resolveValueEnumName(schema, scope, 'alg', 3n)).toBe('C');
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 3n)).toBe('C');
   });
 
   test('a controlled type alternative forces the whole entry unresolved, not just skipped', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => (&(A: 1) / (int .size 1)) }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
   });
 
   test('`any` alongside an enum alternative blocks resolution — the value could equally be unnamed', () => {
     const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1) / any }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBeUndefined();
   });
 
   test('no regression: a scalar prelude type (bool/tstr/…) alongside an enum alternative does not block it', () => {
     const schema = CDDL.compile('root = { ? &(alg: -4) => &(A: 1) / bool }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
-  test('a sibling alternative with a conflicting literal-int key still blocks resolution (matchingValueType safety)', () => {
-    const schema = CDDL.compile(
+  test('only the alternative that the map matches counts', () => {
+    const cddl =
       'root = { kind: "raw", -4: any }\n' +
-        '     / { kind: "named", &(alg: -4) => &(A: 1) }'
+      '     / { kind: "named", &(alg: -4) => &(A: 1) }';
+    const written = (cdn: string) => CBOR.fromCDN(cdn, { cddl }).toCDN();
+    expect(written('{"kind": "raw", -4: 1}')).toBe('{"kind":"raw",-4:1}');
+    expect(written('{"kind": "named", -4: 1}')).toBe(
+      `{"kind":"named",e'alg':e'A'}`
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
   });
 
-  test('undefined when scope has an open/wildcard member key', () => {
+  test.each([
+    ['tstr', 'A'],
+    ['int', undefined],
+    ['any', undefined],
+  ])('an alternative with only the wildcard `* %s => any`', (key, name) => {
     const schema = CDDL.compile(
-      'root = { * tstr => any } / { ? &(alg: -4) => &(A: 1) }'
+      `root = { * ${key} => any } / { ? &(alg: -4) => &(A: 1) }`
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBeUndefined();
+    expect(nameOfValue(schema, -4n, 1n)).toBe(name);
   });
 });
 
 describe('a named entry declared before a wildcard, in the same alternative, is safe (RFC 9290-style "any other field" idiom)', () => {
-  // cddl/validator.ts's own mapSeq assigns each wire key to a group entry
+  // exploreMap() in validation/maps.ts assigns each wire key to a group entry
   // greedily, in *declaration order* — an earlier entry always gets first
   // claim on a key it can match, before a later, more permissive one (a
-  // wildcard) ever sees it (mapSeq's own doc: "put wildcard members last").
+  // wildcard) ever sees it (exploreMap's own doc: "put wildcard members last").
   // So a name declared before the wildcard is exactly as safe as if the
   // wildcard weren't there; only one declared at or after it isn't.
   test('scopeNameToValue includes a name declared before a same-alternative wildcard', () => {
@@ -677,12 +687,11 @@ describe('a named entry declared before a wildcard, in the same alternative, is 
     expect(resolveNestedScope(schema, root, 'data')).toBeUndefined();
   });
 
-  test('resolveValueEnumName resolves a value whose own enum entry is declared before the wildcard', () => {
+  test('names a value whose own enum entry is declared before the wildcard', () => {
     const schema = CDDL.compile(
       'root = { ? &(alg: -4) => &(A: 1), * (tstr / int) => any }'
     );
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 'alg', 1n)).toBe('A');
+    expect(nameOfValue(schema, -4n, 1n)).toBe('A');
   });
 
   test('no regression: a wildcard in a *different* alternative still blocks everything, order notwithstanding', () => {
@@ -709,7 +718,7 @@ describe("respectDeclarationOrder: false — fromJS()'s own string-key conversio
   // A name declared before a same-alternative wildcard is safe to *annotate*
   // an already-decoded integer with (the wildcard, matched against a wire
   // key of a different, incompatible type or claimed after the named entry
-  // by validator.ts's own greedy matching, could never have consumed it
+  // by the validator's own greedy matching, could never have consumed it
   // first). But converting a JS *string* property into that name's integer
   // value is a different question: if the wildcard's own key type also
   // matches text, that exact string is just as validly the wildcard's own
@@ -765,12 +774,9 @@ describe('a literal integer member key with no name of its own can still resolve
   // int, never eRefKeys-eligible itself (nothing names it), but its value's
   // own type is still a closed, literal `&(name: value)` choice, resolvable
   // by matching the raw key value `1n` directly instead of via a name.
-  test('resolveValueEnumName resolves a value whose key is a literal integer with no name', () => {
+  test('names a value whose key is a literal integer with no name', () => {
     const schema = CDDL.compile('root = { 1: &(AES-CCM-16-64-128: 10) }');
-    const scope = resolveRootScope(schema)!;
-    expect(resolveValueEnumName(schema, scope, 1n, 10n)).toBe(
-      'AES-CCM-16-64-128'
-    );
+    expect(nameOfValue(schema, 1n, 10n)).toBe('AES-CCM-16-64-128');
   });
 
   test('resolveNestedScope descends into a nested map governed by a literal integer key with no name', () => {
@@ -785,13 +791,10 @@ describe('a literal integer member key with no name of its own can still resolve
     const schema =
       CDDL.compile(`root = { 1: &(AES-CCM-16-64-128: 10) } / { ? &(data: 1) => tstr }
 `);
-    const scope = resolveRootScope(schema)!;
     // Matching by the raw value `1n` should find the value type from
     // *either* alternative that governs wire key `1` — not just the one
     // spelled as a literal `1:`.
-    expect(resolveValueEnumName(schema, scope, 1n, 10n)).toBe(
-      'AES-CCM-16-64-128'
-    );
+    expect(nameOfValue(schema, 1n, 10n)).toBe('AES-CCM-16-64-128');
   });
 });
 
@@ -802,6 +805,9 @@ describe('fixed-shape array positions', () => {
   ): Record<string, bigint> =>
     pos.map ? Object.fromEntries(scopeNameToValue(schema, pos.map)) : {};
 
+  const lengths = (scope: { shape: Shape<unknown> }): number[] =>
+    [0, 1, 2, 3, 4, 5].filter((n) => membersByIndex(scope.shape, n));
+
   test('an array root resolves each element positionally', () => {
     const schema = CDDL.compile(
       'root = [protected: bstr, unprotected: hdr, payload: bstr]\n' +
@@ -809,7 +815,7 @@ describe('fixed-shape array positions', () => {
     );
     const root = resolveRootPosition(schema);
     expect(root.map).toBeUndefined();
-    expect(root.array?.elementTypes.map((a) => a.length)).toEqual([3]);
+    expect(lengths(root.array!)).toEqual([3]);
     expect(resolveElementPosition(schema, root.array!, 0, 3).map).toBe(
       undefined
     );
@@ -824,7 +830,7 @@ describe('fixed-shape array positions', () => {
         'Headers = (protected: bstr, unprotected: { ? &(kid: 4) => bstr })'
     );
     const root = resolveRootPosition(schema);
-    expect(root.array?.elementTypes.map((a) => a.length)).toEqual([3]);
+    expect(lengths(root.array!)).toEqual([3]);
     expect(
       names(schema, resolveElementPosition(schema, root.array!, 1, 3))
     ).toEqual({ kid: 4n });
@@ -899,7 +905,6 @@ describe('several open alternatives that all bind a name before their own wildca
   test('a name every open alternative binds ahead of its wildcard is kept', () => {
     const schema = CDDL.compile(SCHEMA);
     const scope = resolveRootScope(schema)!;
-    expect(scope.alternatives).toHaveLength(2);
     const n2v = scopeNameToValue(schema, scope);
     expect(n2v.get('kid')).toBe(4n);
     expect(resolveNestedScope(schema, scope, 'hdr')).toBeDefined();
@@ -917,5 +922,454 @@ describe('several open alternatives that all bind a name before their own wildca
     const scope = resolveRootScope(schema)!;
     expect(scopeNameToValue(schema, scope, false).size).toBe(0);
     expect(resolveNestedScope(schema, scope, 'hdr', false)).toBeUndefined();
+  });
+});
+
+describe('schemas with very many alternatives', () => {
+  const labeled = (cddl: string): string =>
+    CBOR.fromCDN('{-1: "x"}', { cddl }).toCDN();
+  const scopeOf = (cddl: string): [CddlSchema, ERefScope] => {
+    const schema = CDDL.compile(cddl);
+    return [schema, resolveRootPosition(schema).map!];
+  };
+
+  // Each has 2^N alternatives (or ways to reach the same one)
+  const N = 40;
+  const seq = (item: (i: number) => string, separator: string): string =>
+    Array.from({ length: N }, (_, i) => item(i)).join(separator);
+  const TITLE = '? &(title: -1) => tstr';
+  const roundTrip = (cddl: string, js: unknown, cdn: string): void => {
+    const item = CBOR.fromJS(js, { cddl });
+    expect(item.toCDN()).toBe(cdn);
+    const decoded = CBOR.fromCBOR(item.toCBOR(), { cddl });
+    expect(decoded.toCDN()).toBe(cdn);
+    expect(decoded.toJS()).toEqual(js);
+  };
+
+  test('a map with many group choices in a row', () => {
+    roundTrip(
+      `root = { ${TITLE}, ${seq((i) => `? (a${i}: int // b${i}: int)`, ', ')} }`,
+      { title: 'x', a0: 1, b1: 2 },
+      `{e'title':"x","a0":1,"b1":2}`
+    );
+  });
+
+  test('group choices that end the same way', () => {
+    roundTrip(
+      `root = { ${TITLE}, g0 }\n` +
+        seq((i) => `g${i} = (a: int, g${i + 1} // g${i + 1})`, '\n') +
+        `\ng${N} = (z: int)`,
+      { title: 'x', z: 1 },
+      `{e'title':"x","z":1}`
+    );
+  });
+
+  test('a type reachable in many ways', () => {
+    const aliases = seq((i) => `x${i} = x${i + 1} / x${i + 1}`, '\n');
+    roundTrip(
+      `root = x0\n${aliases}\nx${N} = { ${TITLE} }`,
+      { title: 'x' },
+      `{e'title':"x"}`
+    );
+    roundTrip(
+      `root = { &(alg: 1) => x0 }\n${aliases}\nx${N} = &(A: 5, B: 6)`,
+      { alg: 6 },
+      `{e'alg':e'B'}`
+    );
+  });
+
+  test('an array with many group choices in a row', () => {
+    const js = Array.from({ length: N }, (_, i) =>
+      i % 2 ? 1 : { title: 'x' }
+    );
+    roundTrip(
+      `root = [${seq(() => `({ ${TITLE} } // int)`, ', ')}]`,
+      js,
+      `[${seq((i) => (i % 2 ? '1' : `{e'title':"x"}`), ',')}]`
+    );
+  });
+
+  test('a name one of the alternatives uses differently is still excluded', () => {
+    const schema = CDDL.compile(
+      `root = { ${TITLE}, ${seq((i) => `(a${i}: int // b${i}: int)`, ', ')}, ` +
+        `? &(c: 3) => int, ? (title: int // c: int) }`
+    );
+    const scope = resolveRootScope(schema)!;
+    expect(scopeNameToValue(schema, scope).size).toBe(0);
+  });
+
+  test('a wildcard in one of the alternatives still counts', () => {
+    const schema = CDDL.compile(
+      `root = { ${TITLE}, ${seq((i) => `(a${i}: int // b${i}: int)`, ', ')}, ` +
+        `(* tstr => any // c: int), ? &(d: 4) => int }`
+    );
+    const scope = resolveRootScope(schema)!;
+    expect(scopeNameToValue(schema, scope).get('title')).toBe(-1n);
+    expect(scopeNameToValue(schema, scope).has('d')).toBe(false);
+    expect(scopeNameToValue(schema, scope, false).size).toBe(0);
+  });
+
+  test('rules that all refer to each other', () => {
+    const all = seq((i) => `x${i}`, ' / ');
+    const rules = seq(
+      (i) => `x${i} = ${all} / { ? &(n${i}: ${i}) => int }`,
+      '\n'
+    );
+    const names = scopeNameToValue(
+      ...scopeOf(`root = { ${TITLE} } / x0\n${rules}`)
+    );
+    expect(names.size).toBe(N + 1);
+    expect(names.get('title')).toBe(-1n);
+  });
+
+  test('a long reference cycle, entered from outside of it', () => {
+    for (const n of [50, 90, 100, 1000]) {
+      const rules = Array.from({ length: n }, (_, i) => `x${i} = x${i + 1}`);
+      const cddl = CDDL.compile(
+        `root = { ${TITLE} } / x0\n${rules.join('\n')}\nx${n} = 0 / x0`
+      );
+      expect(CBOR.fromJS({ title: 'x' }, { cddl }).toCDN()).toBe(
+        `{e'title':"x"}`
+      );
+    }
+  });
+
+  test('a wide choice after references of any number', () => {
+    const wide = Array.from({ length: 1500 }, (_, i) => i);
+    for (const n of [47, 48, 49, 50, 1000]) {
+      const rules = Array.from({ length: n }, (_, i) => `x${i} = x${i + 1}`);
+      const cddl =
+        `root = { ${TITLE}, ? x0 => int }\n${rules.join('\n')}\n` +
+        `x${n} = ${wide.map((i) => `k${i}`).join(' / ')}\n` +
+        wide.map((i) => `k${i} = y${i}\ny${i} = ${i}`).join('\n');
+      expect(labeled(cddl)).toBe(`{e'title':"x"}`);
+    }
+  });
+
+  test.each([
+    ['a map', '{ a: int }', '{a: 1}'],
+    ['an array', '[int]', '[1]'],
+  ])('%s at every one of very many references', (_, type) => {
+    const n = 20_000;
+    const rules = Array.from(
+      { length: n },
+      (_, i) => `x${i} = ${type} / x${i + 1}`
+    );
+    const cddl = CDDL.compile(
+      `root = { ${TITLE} } / [{ ${TITLE} }] / x0\n${rules.join('\n')}\nx${n} = ${type}`
+    );
+    expect(CBOR.fromJS({ title: 'x' }, { cddl }).toCDN()).toBe(
+      `{e'title':"x"}`
+    );
+    expect(CBOR.fromJS([{ title: 'x' }], { cddl }).toCDN()).toBe(
+      `[{e'title':"x"}]`
+    );
+  });
+
+  test('very many groups that each include the next', () => {
+    const n = 20_000;
+    const chain = (entry: (i: number) => string): string =>
+      Array.from({ length: n }, (_, i) => `g${i} = (${entry(i)}, g${i + 1})`)
+        .concat(`g${n} = (${entry(n)})`)
+        .join('\n');
+    const [mapSchema, scope] = scopeOf(
+      `root = { g0 }\n${chain((i) => `? &(n${i}: ${i}) => int`)}`
+    );
+    expect(scopeNameToValue(mapSchema, scope).size).toBe(n + 1);
+    expect(scopeNameToValue(mapSchema, scope).get(`n${n}`)).toBe(BigInt(n));
+    const schema = CDDL.compile(
+      `root = [g0]\n${chain((i) => `{ &(n${i}: ${i}) => int }`)}`
+    );
+    const { array } = resolveRootPosition(schema);
+    const { map } = resolveElementPosition(schema, array!, n, n + 1);
+    expect([...scopeNameToValue(schema, map!).keys()]).toEqual([`n${n}`]);
+  });
+
+  test('many separate rules', () => {
+    const n = 10_001;
+    const names = Array.from({ length: n }, (_, i) => `x${i}`);
+    const cddl = CDDL.compile(
+      `root = { ${TITLE} } / ${names.join(' / ')}\n` +
+        names.map((name) => `${name} = 0`).join('\n')
+    );
+    for (let run = 0; run < 2; run++)
+      expect(CBOR.fromJS({ title: 'x' }, { cddl }).toCDN()).toBe(
+        `{e'title':"x"}`
+      );
+  });
+
+  test('a type reached by way of very many references', () => {
+    const n = 5000;
+    const rules = Array.from({ length: n }, (_, i) => `x${i} = x${i + 1}`);
+    const cddl = CDDL.compile(
+      `root = { ${TITLE} } / x0\n${rules.join('\n')}\nx${n} = 0`
+    );
+    expect(CBOR.fromJS({ title: 'x' }, { cddl }).toCDN()).toBe(
+      `{e'title':"x"}`
+    );
+  });
+
+  test('a type that leads to a reference cycle in many ways', () => {
+    const cddl = CDDL.compile(
+      `root = { ${TITLE} } / x0\n` +
+        seq((i) => `x${i} = x${i + 1} / x${i + 1}`, '\n') +
+        `\nx${N} = 0 / x${N}`
+    );
+    expect(CBOR.fromJS({ title: 'x' }, { cddl }).toCDN()).toBe(
+      `{e'title':"x"}`
+    );
+  });
+
+  test('nested values that match several alternatives each', () => {
+    const nested = (inner: string, before: string, after: string): string =>
+      before.repeat(N) + inner + after.repeat(N);
+    const check = (types: string, before: string, after: string): void => {
+      const cddl = `root = ${types} / { &(title: 1) => int }`;
+      expect(
+        CBOR.fromCDN(nested('{1:1}', before, after), { cddl }).toCDN()
+      ).toBe(nested(`{e'title':1}`, before, after));
+    };
+    check('{ k: root, ? a: int } / { k: root, ? b: int }', '{"k":', '}');
+    check('[root] / [n: root]', '[', ']');
+    check('#6.7(root) / #6.7(root)', '7(', ')');
+    const rules = seq(
+      (i) => `x${i} = (bstr .cbor x${i + 1}) / (bstr .cbor x${i + 1})`,
+      '\n'
+    );
+    expect(
+      CBOR.fromCDN(nested('{1:1}', '<<', '>>'), {
+        cddl: `${rules}\nx${N} = { &(title: 1) => int }`,
+      }).toCDN()
+    ).toBe(nested(`{e'title':1}`, '<<', '>>'));
+  });
+
+  // The same arguments, however they are written
+  test.each(['T', 'int', '(T)', '[T]'])('generic types: <%s>', (arg) => {
+    const rules = seq(
+      (i) => `x${i}<T> = x${i + 1}<${arg}> / x${i + 1}<${arg}>`,
+      '\n'
+    );
+    expect(
+      labeled(
+        `root = x0<int>\n${rules}\nx${N}<T> = { ${TITLE}, ? &(b: 2) => T }`
+      )
+    ).toBe(`{e'title':"x"}`);
+  });
+
+  test('the depth limit does not depend on the order of alternatives', () => {
+    const chain = (n: number, last: string): string =>
+      Array.from({ length: n }, (_, i) => `x${i}<T> = x${i + 1}<T>`)
+        .concat(`x${n}<T> = ${last}`)
+        .join('\n');
+    const check = (
+      cdn: string,
+      deep: string,
+      rest: (order: string) => string
+    ) => {
+      const expected = [`x0<int> / ${deep}`, `${deep} / x0<int>`].map((order) =>
+        CBOR.fromCDN('{-1: "x"}', { cddl: rest(order) }).toCDN()
+      );
+      expect(expected).toEqual([cdn, cdn]);
+    };
+    const named = `{e'title':"x"}`;
+    // The map itself: x0 alone is too deep, but not with a shorter way
+    const maps = chain(65, `{ ${TITLE}, ? &(b: 2) => T }`);
+    check(named, 'x32<int>', (order) => `root = ${order}\n${maps}`);
+    check('{-1:"x"}', 'x0<int>', (order) => `root = ${order}\n${maps}`);
+    // The type of another member key
+    const keys = chain(270, '"other"');
+    check(named, 'x32<int>', (order) => {
+      return `root = { ${TITLE}, ? (${order}) => int }\n${keys}`;
+    });
+    check('{-1:"x"}', 'x0<int>', (order) => {
+      return `root = { ${TITLE}, ? (${order}) => int }\n${keys}`;
+    });
+  });
+
+  // Too many to hold on to, or count, every alternative of every reference
+  test.each([
+    ['maps', ' / ', (refs: string) => refs, `{ ${TITLE}, ? &(b: 2) => T }`],
+    ['maps in a group', ' // ', (refs: string) => refs, `{ ${TITLE} }`],
+    [
+      'member keys',
+      ' / ',
+      (refs: string) => `{ ${TITLE}, ? (${refs}) => int }`,
+      '"other"',
+    ],
+    // Alternatives that don't depend on the parameter are all the same
+    [
+      'maps of its own',
+      ' / ',
+      (refs: string) => refs,
+      `{ ${TITLE}, ? &(b: 2) => T }`,
+      (i: number) => `{ a${i}: int }`,
+    ],
+    [
+      'generic rules of its own',
+      ' / ',
+      (refs: string) => refs,
+      `{ ${TITLE}, ? &(b: 2) => T }`,
+      (i: number) => `L<${i}>`,
+    ],
+  ])(
+    'many references to a generic rule of many alternatives: %s',
+    (_, separator, root, first, other = (i: number) => `${i}`) => {
+      const n = 2000;
+      const refs = Array.from({ length: n }, (_, i) => `M<${i}>`).join(' / ');
+      const others = Array.from({ length: n }, (_, i) => other(i));
+      const alternatives = [first, ...others].join(separator);
+      expect(
+        labeled(`root = ${root(refs)}\nM<T> = (${alternatives})\nL<U> = U`)
+      ).toBe(`{e'title':"x"}`);
+    }
+  );
+
+  test('the same for groups within each other', () => {
+    const n = 270;
+    const groups = Array.from({ length: n }, (_, i) => `g${i} = (? g${i + 1})`);
+    for (const order of [
+      ['g0', 'g32'],
+      ['g32', 'g0'],
+    ]) {
+      const schema = CDDL.compile(
+        `root = { ${order.join(', ')} }\n${groups.join('\n')}\ng${n} = (a: 1)`
+      );
+      const { body } = schema.rules.get('root')![0]!;
+      if (body.kind !== 'entry') throw new Error('expected a type');
+      const { target } = body.value.alternatives[0]!;
+      if (target.kind !== 'map') throw new Error('expected a map');
+      const names = plainTextMemberKeys(schema, {
+        group: target.group,
+        env: undefined,
+      });
+      expect(names).toEqual(new Set(['a']));
+    }
+  });
+
+  test.each([
+    ['x0', '', '', '"other"'],
+    ['x0<"other">', '<T>', '<T>', 'T'],
+  ])('the type of another member key: %s', (ref, params, args, last) => {
+    const rules = seq(
+      (i) => `x${i}${params} = x${i + 1}${args} / x${i + 1}${args}`,
+      '\n'
+    );
+    expect(
+      labeled(
+        `root = { ${TITLE}, ? ${ref} => int }\n${rules}\nx${N}${params} = ${last}`
+      )
+    ).toBe(`{e'title':"x"}`);
+  });
+});
+
+test('what a rule resolves to does not depend on what was resolved before', () => {
+  // `a` and `b` include themselves, `c` doesn't
+  const cddl =
+    'a = b / { ? &(t: 1) => int }\nb = { a }\nc = d / { ? &(t: 1) => int }\nd = c\n' +
+    'e = ({ ? &(t: 1) => int } / tstr / e)';
+  const rules = ['a', 'b', 'c', 'd', 'e'];
+  for (const order of [rules, [...rules].reverse()]) {
+    const schema = CDDL.compile(cddl);
+    const known = order.filter((rule) => resolveRootScope(schema, rule));
+    expect(known.sort()).toEqual(['c', 'd', 'e']);
+  }
+});
+
+test('names do not depend on the order of types that match the same', () => {
+  const RULES =
+    'A<K> = M<{ K => int }>\nB<K> = M<{ k: &(a: 2) }>\n' +
+    'C<K> = M<{ k: { K => int } }>\nM<T> = T\ntitle = 1\n';
+  const check = (cdn: string, types: string[], expected: string): void => {
+    for (const root of [types, [...types].reverse()]) {
+      const cddl = `root = ${root.join(' / ')}\n${RULES}`;
+      expect(CBOR.fromCDN(cdn, { cddl }).toCDN()).toBe(expected);
+    }
+  };
+  // A parameter isn't a name, even if it stands for one
+  check('{1: 2}', ['A<title>', 'M<{ title => int }>'], '{1:2}');
+  check('{1: 2}', ['M<{ title => int }>'], `{e'title':2}`);
+  check(
+    '{"k": {1: 2}}',
+    ['C<title>', 'M<{ k: { title => int } }>'],
+    '{"k":{1:2}}'
+  );
+  // Values aren't named in a generic rule
+  check('{"k": 2}', ['B<int>', 'M<{ k: &(a: 2) }>'], '{"k":2}');
+  check('{"k": 2}', ['M<{ k: &(a: 2) }>'], `{"k":e'a'}`);
+});
+
+test('a value two of the alternatives name differently has no name', () => {
+  const label = (types: string): string =>
+    CBOR.fromCDN('{"k": 1}', {
+      cddl: `root = { k: x }\nx = ${types}\ny = &(b: 1) / &(c: 1)`,
+    }).toCDN();
+  expect(label('&(a: 1) / &(z: 2)')).toBe(`{"k":e'a'}`);
+  // `y` alone is ambiguous, which doesn't make it `a`
+  expect(label('&(a: 1) / y')).toBe('{"k":1}');
+  expect(label('y / &(a: 1)')).toBe('{"k":1}');
+});
+
+test('the text a member key accepts is found through reference cycles', () => {
+  const label = (rules: string): string =>
+    CBOR.fromCDN('{1: 1}', {
+      cddl: `root = { &(title: 1) => int, ? k<int> => int }\n${rules}`,
+    }).toCDN();
+  expect(label('k<T> = k<T> / "other"')).toBe(`{e'title':1}`);
+  expect(label('k<T> = k<T> / "title"')).toBe('{1:1}');
+  expect(label('k<T> = a / b\na = b / int\nb = a / "title"')).toBe('{1:1}');
+  expect(label('k<T> = ~u\nu = #6.1(~u)')).toBe(`{e'title':1}`);
+  // Controls can only drop some of the literals, or make up others
+  expect(label('k<T> = a\na = (a .size 5) / "other"')).toBe(`{e'title':1}`);
+  expect(label('k<T> = a\na = (a .size 5) / "title"')).toBe('{1:1}');
+  expect(label('k<T> = a\na = (a .cat "le") / "tit"')).toBe('{1:1}');
+  expect(label('k<T> = (a .size 5)\na = tstr')).toBe('{1:1}');
+  expect(label('k<T> = (a .size 1)\na = int')).toBe(`{e'title':1}`);
+});
+
+test('an array of another length costs no more than one that fits', () => {
+  const n = 3000;
+  const schema = CDDL.compile(`root = [${'int, '.repeat(n)}int]`);
+  const { array } = resolveRootPosition(schema);
+  let steps = 0;
+  const { shape } = array!;
+  if (shape.kind !== 'all') throw new Error('expected a sequence');
+  const counted = {
+    shape: {
+      kind: 'all' as const,
+      get parts() {
+        steps++;
+        return shape.parts;
+      },
+    },
+  };
+  for (let i = 0; i < n; i++)
+    expect(resolveElementPosition(schema, counted, i, n)).toEqual({});
+  expect(steps).toBeLessThan(10);
+});
+
+describe('`~name` can mean a generic parameter, `&name` only a rule', () => {
+  const RULES =
+    'A<T> = M<~T>\nB<U> = M<~U>\nM<K> = { &(title: 1) => int, ? K => int }\n' +
+    'T = #6.1("other")\nU = #6.1("title")\n';
+  const label = (cddl: string): string =>
+    CBOR.fromCDN('{1:1}', { cddl }).toCDN();
+
+  // `~T` is what is in the tag given for `T`, not in that of the rule `T`
+  const OTHER = 'A<#6.1("other")>';
+  const TITLE = 'A<#6.1("title")>';
+  test.each([
+    [OTHER, `{e'title':1}`],
+    [TITLE, '{1:1}'],
+    [`${OTHER} / ${TITLE}`, '{1:1}'],
+    [`${TITLE} / ${OTHER}`, '{1:1}'],
+  ])('~ in %s', (root, cdn) => {
+    for (const rules of [RULES, RULES.replace('"other"', '"title"')])
+      expect(label(`root = ${root}\n${rules}`)).toBe(cdn);
+  });
+
+  test.each(['A<int> / B<int>', 'B<int> / A<int>'])('& in %s', (root) => {
+    // Unknown names in one of the two: `&` of a rule isn't looked into
+    const rules = RULES.replace('~T', '"other"').replace('~U', '&U');
+    expect(label(`root = ${root}\n${rules}U //= (a: "title")`)).toBe('{1:1}');
   });
 });

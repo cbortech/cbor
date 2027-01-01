@@ -4,7 +4,7 @@
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 [![types](https://img.shields.io/npm/types/%40cbortech%2Fcbor)](https://www.npmjs.com/package/@cbortech/cbor)
 [![license](https://img.shields.io/npm/l/%40cbortech%2Fcbor)](./LICENSE)
-![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Browser-blue)
+![platform](https://img.shields.io/badge/platform-Node.js%20%7C%20Bun%20%7C%20Browser-blue)
 
 [CBOR](#準拠している仕様)、[CDN (CBOR-EDN)](#準拠している仕様)、JavaScript 値の相互変換に加え、[CDDL](#準拠している仕様) スキーマのパース・整形・検証に対応する TypeScript ライブラリです。
 
@@ -20,6 +20,8 @@
 ```bash
 npm install @cbortech/cbor
 ```
+
+Node.js 20 以降、Bun、および最新の Chromium・Firefox・WebKit でテストしています。
 
 コマンドラインでの変換や確認には、CLI パッケージ
 [@cbortech/cbor-cli](https://www.npmjs.com/package/@cbortech/cbor-cli) も利用できます。
@@ -365,6 +367,13 @@ syntax を扱う場合のためのものです。
 分割オプションとの関係: 文字列の中身が CDN としてパースできる場合は `splitCdn` が
 `preserveConcatenation` より優先されます。`splitNewline` は共存し、保持した各パートに
 改行文字が含まれていればさらにそこで分割します。
+`preserveComments` を併用すると、コメントのあるパートの区切りは `splitCdn` で
+整形し直す場合も保持されます。
+
+テキスト文字列を通常の `+` 連結として出力する場合 (`...` による省略や `modernConcat` を
+使わない場合)、行末のコメントは行末に残ります。ただし、`+` は常にその区切りのコメントより
+前に出力されるため、同じ区切りの中で行コメントの後に続くコメント
+(`"a" // one` ⏎ `+ // two`) は独立した行に移ります。
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
@@ -403,6 +412,22 @@ CBOR.format("h'68' + b64'aQ'", {
 れていた表記のまま保持します。`appPrefix: false` を同時に指定した場合は
 効果がありません(どちらにせよ元の表記に関わらず生のタグ記法になるため)。
 これらの記法からパースされていない値にも効果はありません。
+
+RFC 3339 の文字列では正確に表せない `dt`/`DT` の値(`NaN`、`Infinity`、
+`-0.0`、0000〜9999 年の範囲外、絶対値が 1 マイクロ秒未満の 0 以外の値)は、
+通常の数値または `1(...)` として出力されます。
+同様に、`IP'...'` から元に戻せないタグ 52/54 の内容(末尾のゼロやホスト
+ビットが残ったプレフィックスなど)は、`52(...)`/`54(...)` のまま出力されます。
+URI から元に戻せない `cri`/`CRI` の配列も、配列または `99(...)` のまま
+出力されます。URI 中のパーセントエンコードされたバイトのうち UTF-8 でないものは、
+配列の中でバイト文字列になります(draft-ietf-core-href の `text-or-pet`)。
+たとえば `cri'/a%FF'` は `[true, [["a", h'ff']]]` です。同じ部分にある
+エスケープされた区切り文字もバイト文字列になるため、`cri'/%FF%3B'`
+(`[true, [[h'ff3b']]]`)は `cri'/%FF;'` と区別されます。
+CRI はパスに `.` や `..` のセグメントを持てないため、URI 中のものは解決されます。
+たとえば `cri'/a/../b'` は `[true, ["b"]]`、`cri'a/../../b'` は `[2, ["b"]]` です。
+bignum が 10 進整数として出力されるのは最短のエンコードの場合だけで、
+それ以外は `2(...)`/`3(...)` のまま出力されます。
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
@@ -532,9 +557,9 @@ item.toCDN({ preserveAll: true, indent: 2 });
 `validate` は入力の well-formedness と validity を、例外を投げずにチェックします。
 重複したマップキーなど回復可能な違反は例外にせず `warnings` に集約され、真に不正な
 データのみ `error` として報告されます(CDN の構文エラーの場合は位置情報を保持した
-`CdnSyntaxError`)。未登録のオプション拡張に一致する app-string prefix などの
-情報ヒントは `valid` に影響せず、`hints` に分けて集約されます。`type` で入力形式を
-指定します: `'cbor'`(デフォルト)、`'cdn'`、`'hex'`。
+`CdnSyntaxError`)。未登録のオプション拡張に一致する app-string prefix や、拡張が
+未知のため無視されたエンコーディング指示子(`unk'a'_1`)などの情報ヒントは
+`valid` に影響せず、`hints` に分けて集約されます。`type` で入力形式を指定します: `'cbor'`(デフォルト)、`'cdn'`、`'hex'`。
 
 ```ts
 import { CBOR } from '@cbortech/cbor';
@@ -555,6 +580,39 @@ CBOR.validate('83  -- Array of length 3\n   01     -- 1\n   02     -- 2', {
 });
 // { valid: false, count: 0, warnings: [], hints: [], error: Error(...) }
 ```
+
+### 入れ子の深さを制限する
+
+入れ子にできるのは 512 段までです。それより深い入力は、`strict: false` の場合も
+含めてエラーになり、呼び出しスタックを使い切ることを防ぎます。配列、マップ、
+タグ、埋め込み CBOR(`<<...>>`)をそれぞれ 1 段と数えます。上限は CBOR、CDN、
+hex dump、JavaScript の値で共通で、自分自身を含む JavaScript の値もこの制限により
+エラーになります。上限は `maxDepth` で変更できます。信頼できない入力では小さくする
+こともできます。
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+CBOR.fromCDN('[[[1]]]', { maxDepth: 2 });
+// CdnSyntaxError: ... items are nested more than 2 levels deep ...
+```
+
+上限を大きくすると、深い item に対する操作で呼び出しスタックを使い切り、JavaScript
+エンジンのエラー(多くは `RangeError`)で失敗することがあります。何段まで処理できるかは
+エンジンと item の内容によって異なり、1,000 段未満の場合もあります。
+
+app-sequence は、それが表す値で数えます。たとえば `t1<<"a">>` は文字列なので、
+段数に含みません。このような表記の入れ子には、別のより大きな上限があります。
+既定では、app-sequence を約 190 段まで重ねられます。
+
+CDDL スキーマで `.cbor` や `.cborseq` を指定したバイト文字列も、段数に含みません。
+その内容の上限は、`maxDepth` と 512 段の大きいほうです。内容を検証する際にこの上限を
+超えた場合は、ほかの選択肢を試さずに検証を中断します。
+
+`strict: false` の `fromCDNSeq` では、CDN の解析中に深さの上限を超えると、ほかの
+エラーと同様に、例外を投げずに `fatal: true` の警告を通知して終了します。
+
+CDDL テキストの括弧の入れ子は 512 段までで、この上限は変更できません。
 
 ## AST を扱う
 
@@ -776,10 +834,9 @@ console.log(text);
 ```
 
 `toCDN()` には `reviver` に相当するものがないため、それを理由に複数回呼ばれる
-ことはありません —— ただし `toCDN()` 自体のレイアウト判定（`inlineLeafContainers`
-の1行収まるかの判定、あるいはタグ/app-sequence 値自身の複数語判定）が実際の
-出力より前にエントリを再描画してその答えを得ることがあるため、その場合には
-やはり複数回呼ばれ得ます。こちらも純粋な関数として書いてください。
+ことはありません —— ただし、ノードを囲むコンテナのレイアウトもそのノードの
+オプションに依存するため、同じノードに対して複数回呼ばれることはあります。
+こちらも純粋な関数として書いてください。
 
 ## 文字列連結と不定長文字列
 
@@ -1114,6 +1171,31 @@ console.log(CBOR.stringify(entries));
 // {1:"one",1:"uno"}
 ```
 
+JavaScript の `Map` も CBOR の map に変換されます。キーの型は問いません。
+[`map` 拡張](#set--map)を使うと、代わりにタグ付きの `MAP<<{...}>>` になります。
+
+```ts
+import { CBOR } from '@cbortech/cbor';
+
+console.log(
+  CBOR.stringify(
+    new Map([
+      [1, 'one'],
+      [2, 'two'],
+    ])
+  )
+);
+// {1:"one",2:"two"}
+```
+
+`Set` と `Date` の変換には拡張が必要で、ない場合はエラーになります。
+[`set` 拡張](#set--map)または [`CBOR.dt_as_Date`](#日時) を使ってください。
+
+`Proxy` で包んだ `Map`・`Set`・`Date` は、元のオブジェクトを取り出してから変換してください。
+`Proxy` で包むと、そのメソッドが動く場合でも、ライブラリが元の値を認識できない、または
+読み取れないことがあります。その場合はエラーになるか、オブジェクト自身のプロパティだけが
+変換されます。
+
 ## Hex Dump
 
 `CBOR.toHex()` / `CBOR.fromHex()` がショートカット入口です（[クイック例](#cbor-バイト列から-hex-dump-へ) 参照）。
@@ -1162,6 +1244,10 @@ const lenient = tokenizeLenient('[1, "ab');
 // 格納されます。
 ```
 
+どちらも `{ sequence: true }` を渡すと、`fromCDNSeq()` と同じくテキストを
+CDN Sequence として読みます。トークン間のレコードセパレータ(U+001E、RFC 7464)
+は、エラーではなく空白として扱われます。
+
 `fromCDN` / `parse` / `tokenize` が投げる構文エラーは `CdnSyntaxError`
 (`SyntaxError` のサブクラスで、メインエントリからも export されています)の
 インスタンスで、`offset`・`line`・`column`、判明している場合は `endOffset` を
@@ -1186,7 +1272,13 @@ console.log(schema.validate('{"x": 12, "y": -3}').valid);
 検証は throw せず結果オブジェクトを返し、失敗時は入力内のパスと入力・
 スキーマ双方のソース位置を報告します。既定では最初のルールを使い、`rule`
 で別の非 generic 型ルールを指定できます。このほか `features`、`maxDepth`、
-`maxSteps` を指定できます。
+`maxSteps` を指定できます。`maxDepth`(既定値 256)は検証時に型をたどる深さの
+上限で、[item を読み込むときの同名のオプション](#入れ子の深さを制限する)とは別の
+ものです。大きな値を指定すると、呼び出しスタックを使い切ることがあります。
+`maxSteps`(既定値 1,000,000)は 1 回の検証にかける処理量の上限です。`Infinity` を
+指定すると無制限になりますが、スキーマによっては、小さな item でも検証に非常に長い
+時間がかかることがあります。どちらも 0 以上の整数(`maxSteps` は `Infinity` も可)
+以外を指定すると `RangeError` になります。
 
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) の全 control operator と、
 [RFC 9165](https://www.rfc-editor.org/rfc/rfc9165) の `.plus`、`.cat`、
@@ -1257,8 +1349,11 @@ CBOR.stringify({ t: -14159024 }, { cddl });
 - `CBOR.OMIT`
 
 より低レベルの CDN トークナイズ API は `@cbortech/cbor/cdn`
-(`tokenize`, `tokenizeLenient`, `Token`, `TokenType`, `EdnComment`)に、
-AST ノードクラスは `@cbortech/cbor/ast` にあります。
+(`tokenize`, `tokenizeLenient`, `TokenizeOptions`, `Token`, `TokenType`,
+`EdnComment`)に、
+AST ノードクラスは `@cbortech/cbor/ast` にあります。独自の表記を持つ拡張は、
+`@cbortech/cbor/cdn` の `renderAppLiteral` を使うと、`preserveAppPrefix` などの
+`toCDN()` のオプションに対応できます。
 
 CDDL コンパイラは `@cbortech/cbor/cddl`
 (`CDDL`, `CddlSchema`, `CddlSyntaxError`, `CddlSemanticError`,

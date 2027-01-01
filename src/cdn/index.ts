@@ -9,25 +9,37 @@
  * result has its own dedicated notation (regenerated from a resolved value,
  * the way `dt'...'`/`ip'...'`/`cri'...'` do) can support `preserveAppSeqSource`
  * too, instead of always discarding the original `` prefix`...` ``,
- * non-canonical `prefix'...'`, or raw-tag `N(...)` source spelling. See the
- * `dt`/`ip`/`cri` extension sources for the pattern these are meant to be
- * used in.
+ * non-canonical `prefix'...'`, or raw-tag `N(...)` source spelling.
+ * `renderAppLiteral()` does all of that; the functions it is made of are there
+ * for notations that it doesn't fit.
  */
 
 import { Tokenizer, type Token, type EdnComment } from './tokenizer';
 import { CdnSyntaxError } from './errors';
+import { readTokens, readTokensLenient } from '../utils/tokenize';
 
 export type { Token, TokenType, EdnComment } from './tokenizer';
 export { CdnSyntaxError } from './errors';
 
+export { renderAppLiteral, type AppLiteralNotation } from './extension-literal';
 export {
-  resolveEiSuffix,
-  canonicalEncodingWidth,
   decideTaggedAppSeqRendering,
   adjustRawAppSeqSource,
   adjustAppSeqIndicator,
-} from './serialize-utils';
-export type { AppSeqRenderDecision } from './serialize-utils';
+  type AppSeqRenderDecision,
+} from './serializing/appSeqSource';
+export {
+  resolveEiSuffix,
+  canonicalEncodingWidth,
+} from './serializing/indicators';
+
+export interface TokenizeOptions {
+  /**
+   * Read the text as a CDN Sequence, the way `CBOR.fromCDNSeq()` does: record
+   * separators (U+001E, RFC 7464) between tokens are blank space, not errors.
+   */
+  sequence?: boolean;
+}
 
 export interface TokenizeResult {
   /** Scanned tokens in source order, excluding the final EOF token. */
@@ -48,15 +60,11 @@ export interface TokenizeLenientResult extends TokenizeResult {
 /**
  * Tokenize CDN text. Throws {@link CdnSyntaxError} on invalid input.
  */
-export function tokenize(text: string): TokenizeResult {
-  const tokenizer = new Tokenizer(text);
-  const tokens: Token[] = [];
-  for (;;) {
-    const tok = tokenizer.consume();
-    if (tok.type === 'EOF') break;
-    tokens.push(tok);
-  }
-  return { tokens, comments: tokenizer.comments };
+export function tokenize(
+  text: string,
+  options?: TokenizeOptions
+): TokenizeResult {
+  return readTokens(new Tokenizer(text, { skipRS: options?.sequence }));
 }
 
 /**
@@ -65,43 +73,10 @@ export function tokenize(text: string): TokenizeResult {
  * remainder of the input is covered by a single synthetic `ERROR` token and
  * the failure is reported in `error`.
  */
-export function tokenizeLenient(text: string): TokenizeLenientResult {
-  const tokenizer = new Tokenizer(text);
-  const tokens: Token[] = [];
-  try {
-    for (;;) {
-      const tok = tokenizer.consume();
-      if (tok.type === 'EOF') break;
-      tokens.push(tok);
-    }
-    return { tokens, comments: tokenizer.comments };
-  } catch (e) {
-    const error =
-      e instanceof CdnSyntaxError
-        ? e
-        : new CdnSyntaxError(e instanceof Error ? e.message : String(e));
-    const start = tokenizer.lastEndOffset;
-    if (start < text.length) {
-      let line = 1;
-      let col = 1;
-      for (let i = 0; i < start; i++) {
-        if (text[i] === '\n') {
-          line++;
-          col = 1;
-        } else {
-          col++;
-        }
-      }
-      tokens.push({
-        type: 'ERROR',
-        value: text.slice(start),
-        raw: text.slice(start),
-        line,
-        col,
-        offset: start,
-        endOffset: text.length,
-      });
-    }
-    return { tokens, comments: tokenizer.comments, error };
-  }
+export function tokenizeLenient(
+  text: string,
+  options?: TokenizeOptions
+): TokenizeLenientResult {
+  const tokenizer = new Tokenizer(text, { skipRS: options?.sequence });
+  return readTokensLenient(tokenizer, text, CdnSyntaxError);
 }

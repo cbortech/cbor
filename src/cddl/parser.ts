@@ -16,6 +16,7 @@ import type {
   CddlGroupEntry,
   CddlMemberKey,
   CddlOccur,
+  CddlParenType,
   CddlRef,
   CddlRule,
   CddlType,
@@ -52,9 +53,17 @@ const TYPE_CONTINUATION: ReadonlySet<string> = new Set([
   'CARET',
 ]);
 
+/**
+ * How deep brackets can be nested. Whatever goes through a schema is recursive,
+ * so without a limit it would depend on the call stack what can be compiled.
+ */
+const MAX_DEPTH = 512;
+
 class CddlParser {
   private readonly t: CddlTokenizer;
   private readonly buf: CddlToken[] = [];
+  /** How many brackets of any kind are open. */
+  private depth = 0;
 
   constructor(tokenizer: CddlTokenizer) {
     this.t = tokenizer;
@@ -69,6 +78,18 @@ class CddlParser {
 
   private consume(): CddlToken {
     return this.buf.shift() ?? this.t.consume();
+  }
+
+  /** Consume a bracket that types or groups are in, up to `_leave()`. */
+  private _enter(): CddlToken {
+    const tok = this.consume();
+    if (++this.depth > MAX_DEPTH)
+      this._fail(`brackets are nested more than ${MAX_DEPTH} levels deep`, tok);
+    return tok;
+  }
+
+  private _leave(): void {
+    this.depth--;
   }
 
   private expect(type: CddlToken['type'], what: string): CddlToken {
@@ -196,11 +217,17 @@ class CddlParser {
     // parenthesized expression back into type position (e.g. `("a"/"b") .size 1`
     // is a paren *type* with a control operator, not a group entry).
     if (this.peek().type === 'LPAREN') {
-      const lparen = this.consume();
+      const lparen = this._enter();
       const group = this.parseGroup('RPAREN');
       const rparen = this.consume();
+      this._leave();
       if (TYPE_CONTINUATION.has(this.peek().type)) {
-        const paren = this.groupAsParenType(group, lparen, rparen);
+        const paren = parenTypeOf(group, lparen.offset, rparen.endOffset);
+        if (!paren)
+          this._fail(
+            'this parenthesized group is used as a type (an operator follows), but it contains group syntax',
+            this.peek()
+          );
         const type1 = this.continueType1(paren);
         return this.finishEntryFromType1(start, occur, type1);
       }
@@ -425,12 +452,13 @@ class CddlParser {
       }
 
       case 'LPAREN': {
-        const lparen = this.consume();
+        const lparen = this._enter();
         const type = this.parseType();
         const rparen = this.expect(
           'RPAREN',
           `')' to close the parenthesized type`
         );
+        this._leave();
         return {
           kind: 'paren',
           type,
@@ -440,9 +468,10 @@ class CddlParser {
       }
 
       case 'LBRACE': {
-        const open = this.consume();
+        const open = this._enter();
         const group = this.parseGroup('RBRACE');
         const close = this.consume();
+        this._leave();
         return {
           kind: 'map',
           group,
@@ -452,9 +481,10 @@ class CddlParser {
       }
 
       case 'LBRACKET': {
-        const open = this.consume();
+        const open = this._enter();
         const group = this.parseGroup('RBRACKET');
         const close = this.consume();
+        this._leave();
         return {
           kind: 'array',
           group,
@@ -473,9 +503,10 @@ class CddlParser {
       case 'AMP': {
         const amp = this.consume();
         if (this.peek().type === 'LPAREN') {
-          this.consume();
+          this._enter();
           const group = this.parseGroup('RPAREN');
           const rparen = this.consume();
+          this._leave();
           return {
             kind: 'enum',
             group,
@@ -505,13 +536,14 @@ class CddlParser {
         start: nameTok.offset,
         end: nameTok.endOffset,
       };
-    this.consume();
+    this._enter();
     const genericArgs = [this.parseType1()];
     while (this.peek().type === 'COMMA') {
       this.consume();
       genericArgs.push(this.parseType1());
     }
     const gt = this.expect('GT', `'>' after generic arguments`);
+    this._leave();
     return {
       kind: 'ref',
       name: nameTok.value,
@@ -545,9 +577,11 @@ class CddlParser {
           `a <type> head-number is only allowed for #6 and #7 (RFC 9682 §3.2)`,
           tok
         );
-      this.expect('LT', `'<' for the head-number expression`);
+      if (this.peek().type === 'LT') this._enter();
+      else this.expect('LT', `'<' for the head-number expression`);
       head = this.parseType();
       const gt = this.expect('GT', `'>' after the head-number expression`);
+      this._leave();
       headEnd = gt.endOffset;
     }
 
@@ -556,9 +590,10 @@ class CddlParser {
     const raw = tok.hashAIExpr ? undefined : tok.raw;
 
     if (major === 6 && this.peek().type === 'LPAREN') {
-      this.consume();
+      this._enter();
       const item = this.parseType();
       const rparen = this.expect('RPAREN', `')' to close the tagged type`);
+      this._leave();
       return {
         kind: 'tagged',
         ...(head !== undefined ? { tag: head } : {}),
@@ -628,38 +663,32 @@ class CddlParser {
         this._fail('expected a literal value', tok);
     }
   }
+}
 
-  /**
-   * Reinterpret a parsed parenthesized group as a parenthesized *type* —
-   * needed when a range/control operator, '/', or '=>' follows the ')'.
-   * Only a group of exactly one plain entry (no occurrence, no member key,
-   * no trailing comma, single choice) is a valid type.
-   */
-  private groupAsParenType(
-    group: CddlGroup,
-    lparen: CddlToken,
-    rparen: CddlToken
-  ): CddlType2 {
-    const only =
-      group.choices.length === 1 && group.choices[0]!.length === 1
-        ? group.choices[0]![0]!
-        : undefined;
-    if (
-      !only ||
-      only.kind !== 'entry' ||
-      only.occur ||
-      only.memberKey ||
-      group.trailingComma
-    )
-      this._fail(
-        'this parenthesized group is used as a type (an operator follows), but it contains group syntax',
-        this.peek()
-      );
-    return {
-      kind: 'paren',
-      type: only.value,
-      start: lparen.offset,
-      end: rparen.endOffset,
-    };
-  }
+/**
+ * Reinterpret a parsed parenthesized group as a parenthesized *type* —
+ * needed when a range/control operator, '/', or '=>' follows the ')'.
+ * Only a group of exactly one plain entry (no occurrence, no member key,
+ * no trailing comma, single choice) is a valid type; that entry may itself
+ * be such a group, as in `((int)) => 1`. `undefined` for any other group.
+ */
+function parenTypeOf(
+  group: CddlGroup,
+  start: number,
+  end: number
+): CddlParenType | undefined {
+  if (group.choices.length !== 1 || group.choices[0]!.length !== 1)
+    return undefined;
+  const only = group.choices[0]![0]!;
+  if (only.occur || group.trailingComma) return undefined;
+  if (only.kind === 'entry')
+    return only.memberKey
+      ? undefined
+      : { kind: 'paren', type: only.value, start, end };
+  const target = parenTypeOf(only.group, only.start, only.end);
+  if (!target) return undefined;
+  const span = { start: target.start, end: target.end };
+  const type1: CddlType1 = { kind: 'type1', target, ...span };
+  const type: CddlType = { kind: 'type', alternatives: [type1], ...span };
+  return { kind: 'paren', type, start, end };
 }

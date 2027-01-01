@@ -2,18 +2,13 @@ import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
 import { CborItem, needsCdnItemDispatch } from './CborItem';
 import type { AnnotatedLine } from './CborItem';
 import { MT_BYTES } from '../cbor/constants';
-import {
-  writeHead,
-  writeHeadTo,
-  CborWriter,
-  type EncodingWidth,
-} from '../cbor/encode';
+import { writeHead, CborWriter, type EncodingWidth } from '../cbor/encode';
 import {
   formatTrailingComments,
   hasPreservedComments,
-  pushAll,
-  serializeContainer,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/comments';
+import { serializeContainer } from '../cdn/serializing/containers';
+import { pushAll } from '../utils/arrays';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 
 /**
@@ -48,11 +43,11 @@ export class CborEmbeddedCBOR extends CborItem {
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
-    // The head needs the content's byte length, so the items are encoded
-    // into a separate buffer first.
-    const content = this._content(options);
-    writeHeadTo(writer, MT_BYTES, content.length, this.encodingWidth);
-    writer.writeBytes(content);
+    writer.writeEmbedded(this.items, this.encodingWidth, options);
+  }
+
+  override get _holdsComments(): boolean {
+    return true;
   }
 
   override _toCDN(
@@ -81,7 +76,7 @@ export class CborEmbeddedCBOR extends CborItem {
       canonicalCount: () => BigInt(this._content(options).length),
       hasEntryComments: (i) => hasPreservedComments(this.items[i]),
       renderEntry: (i) =>
-        this.items[i]._toCDN(
+        this.items[i]._render(
           childOptions(i),
           depth + 1,
           dispatch ? [...basePath, i] : undefined
@@ -94,14 +89,11 @@ export class CborEmbeddedCBOR extends CborItem {
       // inlineLeafContainers at all — there's no structural reason to ever
       // spread a flat encoded-item sequence one item per line if it fits.
       alwaysInlineLeaf: true,
-      entryIsMultiWordText: (i) =>
-        this.items[i]._isMultiWordText(
-          childOptions(i),
-          false,
-          dispatch ? [...basePath, i] : undefined
-        ),
+      entryIsMultiWordText: (i, text) =>
+        this.items[i]._isMultiWordText(childOptions(i), false, text),
       entryLeadingNode: (i) => this.items[i],
-      entryTrailing: (i, style) => formatTrailingComments(this.items[i], style),
+      entryTrailing: (i, unwritten, options, indent) =>
+        formatTrailingComments(this.items[i], unwritten, options, indent),
       entryOptions: dispatch ? childOptions : undefined,
     });
   }

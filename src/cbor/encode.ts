@@ -3,8 +3,12 @@ import {
   float16BitsToFloat64,
   writeFloat16 as writeFloat16ToView,
 } from '../utils/float16';
+import { textEncoder } from '../utils/utf8';
 import type { FloatPrecision } from '../ast/CborFloat';
-import { AI_1BYTE, AI_2BYTE, AI_4BYTE, AI_8BYTE } from './constants';
+import type { CborItem } from '../ast/CborItem';
+import type { ToCBOROptions } from '../types';
+import { AI_1BYTE, AI_2BYTE, AI_4BYTE, AI_8BYTE, MT_BYTES } from './constants';
+import type { Comparison } from './comparison';
 
 // ─── Encoding width ───────────────────────────────────────────────────────────
 
@@ -24,8 +28,6 @@ export type EncodingWidth = 'i' | 0 | 1 | 2 | 3;
 const SCRATCH = new DataView(new ArrayBuffer(8));
 const SCRATCH_BYTES = new Uint8Array(SCRATCH.buffer);
 
-/** Shared encoder — constructing TextEncoder per string is needlessly slow. */
-const textEncoder = new TextEncoder();
 const hasEncodeInto = typeof textEncoder.encodeInto === 'function';
 
 /** CBOR head size in bytes for an auto-width argument `n`. */
@@ -54,6 +56,25 @@ function headSizeForWidth(ew: EncodingWidth): number {
 export class CborWriter {
   private buf: Uint8Array;
   private len = 0;
+
+  /** Set when the output is only for comparing nodes. */
+  comparison?: Comparison;
+
+  /**
+   * To be called to write `item`, if this exists. It is for writers that don't
+   * need to go through the same item again.
+   */
+  countOnce?(item: CborItem, options?: ToCBOROptions): void;
+
+  /** The number of bytes written so far. */
+  get length(): number {
+    return this.len;
+  }
+
+  /** What was written so far, not a copy. */
+  get written(): { bytes: Uint8Array; length: number } {
+    return { bytes: this.buf, length: this.len };
+  }
 
   constructor(initialCapacity = 256) {
     this.buf = new Uint8Array(initialCapacity);
@@ -143,8 +164,9 @@ export class CborWriter {
     value: string,
     encodingWidth?: EncodingWidth
   ): void {
-    if (!hasEncodeInto) {
-      // Environments without encodeInto: one temporary array, as before.
+    if (!hasEncodeInto || this.comparison) {
+      // Environments without encodeInto: one temporary array, as before. Also
+      // when comparing, as the head may not have the width that was given.
       const encoded = textEncoder.encode(value);
       writeHeadTo(this, mt, encoded.length, encodingWidth);
       this.writeBytes(encoded);
@@ -177,10 +199,47 @@ export class CborWriter {
     this.len += written;
   }
 
-  /** Copy of the bytes written so far. */
+  /** Write a byte string with the encoding of `items`. */
+  writeEmbedded(
+    items: readonly CborItem[],
+    encodingWidth?: EncodingWidth,
+    options?: ToCBOROptions
+  ): void {
+    if (this.comparison) {
+      const writeItems = () => {
+        for (const item of items) item._encode(this, options);
+      };
+      this.comparison.writeEmbedded(this, writeItems, encodingWidth);
+      return;
+    }
+    // The head needs the content's byte length, so the items are encoded
+    // into a separate buffer first.
+    const inner = new CborWriter();
+    for (const item of items) item._encode(inner, options);
+    const content = inner.finish();
+    writeHeadTo(this, MT_BYTES, content.length, encodingWidth);
+    this.writeBytes(content);
+  }
+
+  /** Copy of the bytes written so far. Not to be called twice to compare. */
   finish(): Uint8Array {
+    if (this.comparison?.hasHeads)
+      return this.comparison.finish(this.buf.subarray(0, this.len));
     return this.buf.slice(0, this.len);
   }
+}
+
+/**
+ * `writer.finish()`, but if possible without a copy, which would take most of
+ * the time to compare a small node: only the first `length` bytes count.
+ */
+export function finishToCompare(writer: CborWriter): {
+  bytes: Uint8Array;
+  length: number;
+} {
+  if (!writer.comparison?.hasHeads) return writer.written;
+  const bytes = writer.finish();
+  return { bytes, length: bytes.length };
 }
 
 // ─── Header encoding ──────────────────────────────────────────────────────────
@@ -236,17 +295,24 @@ export function writeHeadTo(
 
   const v = typeof value === 'number' ? BigInt(value) : value;
   if (encodingWidth !== undefined) {
+    w.comparison?.addWidth(w.length, encodingWidth);
     // Immediate encoding: value must fit in the lower 5 bits of the initial byte
     if (encodingWidth === 'i') {
       if (v > 23n)
-        throw new RangeError(
+        return writeMisfit(
+          w,
+          mt,
+          v,
           `value ${v} does not fit in immediate encoding _i (max 23)`
         );
       w.writeByte((mt << 5) | Number(v));
       return;
     }
     if (v > MAX_FOR_WIDTH[encodingWidth]) {
-      throw new RangeError(
+      return writeMisfit(
+        w,
+        mt,
+        v,
         `value ${v} does not fit in encodingWidth _${encodingWidth} (max ${MAX_FOR_WIDTH[encodingWidth]})`
       );
     }
@@ -275,6 +341,19 @@ export function writeHeadTo(
   }
 }
 
+/** For a width that is too small: throws, or picks another one to compare. */
+function writeMisfit(
+  w: CborWriter,
+  mt: number,
+  value: bigint,
+  message: string
+): void {
+  const error = new RangeError(message);
+  if (!w.comparison) throw error;
+  w.comparison.failure ??= { error };
+  writeHeadTo(w, mt, value);
+}
+
 /**
  * Encode a CBOR initial byte + argument into a Uint8Array.
  * Convenience wrapper around {@link writeHeadTo} for callers that need the
@@ -298,7 +377,7 @@ const _f32buf = new DataView(new ArrayBuffer(4));
  * Returns true if `value` can be exactly represented as a float16 without
  * precision loss (including -0, Infinity, -Infinity, NaN identity).
  */
-export function canEncodeAsFloat16(value: number): boolean {
+function canEncodeAsFloat16(value: number): boolean {
   return Object.is(float16BitsToFloat64(float64ToFloat16Bits(value)), value);
 }
 
@@ -306,7 +385,7 @@ export function canEncodeAsFloat16(value: number): boolean {
  * Returns true if `value` can be exactly represented as a float32 without
  * precision loss.
  */
-export function canEncodeAsFloat32(value: number): boolean {
+function canEncodeAsFloat32(value: number): boolean {
   _f32buf.setFloat32(0, value, false);
   return Object.is(_f32buf.getFloat32(0, false), value);
 }

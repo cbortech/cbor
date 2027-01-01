@@ -134,15 +134,6 @@ type WriteFloat16 = (
   littleEndian: boolean
 ) => void;
 
-/**
- * Read a float16 value from the given offset in a DataView, returned as float64.
- */
-type ReadFloat16 = (
-  view: DataView,
-  offset: number,
-  littleEndian: boolean
-) => number;
-
 const writeFloat16Native: WriteFloat16 = (
   view,
   offset,
@@ -161,19 +152,7 @@ const writeFloat16Fallback: WriteFloat16 = (
   view.setUint16(offset, float64ToFloat16Bits(value), littleEndian);
 };
 
-const readFloat16Native: ReadFloat16 = (view, offset, littleEndian) => {
-  return view.getFloat16(offset, littleEndian);
-};
-
-const readFloat16Fallback: ReadFloat16 = (view, offset, littleEndian) => {
-  return float16BitsToFloat64(view.getUint16(offset, littleEndian));
-};
-
 // Dispatch between native and fallback once at module initialization time.
 export const writeFloat16: WriteFloat16 = hasNativeFloat16
   ? writeFloat16Native
   : writeFloat16Fallback;
-
-export const readFloat16: ReadFloat16 = hasNativeFloat16
-  ? readFloat16Native
-  : readFloat16Fallback;

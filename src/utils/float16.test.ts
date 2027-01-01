@@ -1,7 +1,6 @@
 import { describe, test, expect } from 'vitest';
 import {
   writeFloat16,
-  readFloat16,
   float64ToFloat16Bits,
   float16BitsToFloat64,
   hasNativeFloat16,
@@ -9,6 +8,11 @@ import {
 
 function makeView(size: number): DataView {
   return new DataView(new ArrayBuffer(size));
+}
+
+/** What the library reads with, as the decoder does. */
+function readFloat16(view: DataView, offset: number, littleEndian: boolean) {
+  return float16BitsToFloat64(view.getUint16(offset, littleEndian));
 }
 
 describe('writeFloat16 / readFloat16', () => {

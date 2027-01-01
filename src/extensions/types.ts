@@ -103,7 +103,8 @@ export interface CborExtension {
    *   (e.g. `1(1749772800)`) that would otherwise be upgraded to
    *   `prefix'...'` notation — not just `<<...>>`. Use this when the result
    *   is a dedicated subclass whose default behavior is to regenerate its
-   *   notation from the resolved value on every call.
+   *   notation from the resolved value on every call. `renderAppLiteral()` of
+   *   `@cbortech/cbor/cdn` does this for such a `_toCDN()`.
    * - `undefined` (default): neither happens. Extensions whose result
    *   already handles source preservation itself (e.g. `CborFloat` via its
    *   own `ednSource` property) should leave this unset.
@@ -119,10 +120,11 @@ export interface CborExtension {
    * or EDN integer-tag parsing (`fromCDN`).
    * Return `undefined` to fall back to the default `CborTag` representation.
    *
-   * `options` is supplied only from the binary CBOR decoder; it is `undefined`
-   * when called from the CDN parser.  Extensions that perform nested CBOR
-   * decoding (e.g. tag 24) should forward these options to propagate
-   * `strict`, `onWarning`, and `silent` into the inner decode.
+   * Extensions that perform nested CBOR decoding (e.g. tag 24) should forward
+   * `options` to propagate `strict`, `onWarning`, `silent`, and the enabled
+   * extensions into the inner decode.  From `fromCDN()`, the warnings are
+   * reported with the position of the tag in the text instead of their own
+   * `offset`.  From `fromJS()`, only the extensions are given.
    */
   parseTag?(
     tag: bigint,
@@ -141,7 +143,8 @@ export interface CborExtension {
   /**
    * Returns `true` if the given JS value is of a type that this extension's
    * `fromJS()` converts.  When `true`, the replacer pipeline passes the value
-   * through as-is instead of decomposing it with `Object.keys()` traversal.
+   * through as-is instead of decomposing it with `Object.keys()` traversal, or
+   * element by element if it is an array.
    *
    * Implement this alongside `fromJS` for any class instance type (e.g.
    * `Date`) that must survive the replacer pipeline intact so that `fromJS`

@@ -11,8 +11,10 @@
 import type { CborItem } from '../ast/CborItem';
 import { CborUint } from '../ast/CborUint';
 import { CborFloat } from '../ast/CborFloat';
-import { decodeCBOR } from '../cbor/decoder';
-import { textValue, byteValue, intValueOf } from './equal';
+import { decodeCBOR, isDecodeError, isTooDeepError } from '../cbor/decoder';
+import { tooDeepMessage } from '../ast/nesting';
+import { textEncoder, utf8Strict } from '../utils/utf8';
+import { textValue, byteValue, intValueOf, describeInt } from './nodeValues';
 import type { CddlNodeBase, CddlType2, CddlValue } from './ast';
 
 type Path = readonly (string | number)[];
@@ -34,8 +36,11 @@ export interface ControlDeps {
     node: CddlNodeBase | undefined,
     message: string
   ): false;
+  /** End the validation, since it can't be known whether the item matches. */
+  abort(path: Path, item: CborItem, node: CddlNodeBase, reason: string): never;
   warnOnce(message: string, node?: CddlNodeBase): void;
   features: ReadonlySet<string>;
+  maxContentDepth: number;
   uint(n: number | bigint): CborItem;
 }
 
@@ -47,9 +52,6 @@ export type ControlHandler = (
   path: Path,
   node: CddlNodeBase
 ) => boolean;
-
-const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
 
 /** Synthesize a literal value for computed operators (.plus, .cat). */
 const synthValue = (
@@ -223,25 +225,37 @@ const makeCborControl =
         node,
         `.cbor${seq ? 'seq' : ''} applies to byte strings`
       );
+    const options = { maxDepth: deps.maxContentDepth };
     let decoded: CborItem;
     try {
       if (seq) {
         // §3.8.4: wrap the sequence between 0x9f/0xff and decode as an
-        // indefinite-length array.
+        // indefinite-length array. That one isn't a level of the depth.
         const wrapped = new Uint8Array(bytes.length + 2);
         wrapped[0] = 0x9f;
         wrapped.set(bytes, 1);
         wrapped[wrapped.length - 1] = 0xff;
-        decoded = decodeCBOR(wrapped);
+        decoded = decodeCBOR(wrapped, options, -1);
       } else {
-        decoded = decodeCBOR(bytes);
+        decoded = decodeCBOR(bytes, options);
       }
     } catch (e) {
+      // Only what isn't valid is a mismatch. Bytes that can't be decoded, also
+      // because the call stack is used up, could match after all, and then
+      // nothing else in the schema may accept them (e.g. after a cut).
+      if (isTooDeepError(e))
+        deps.abort(
+          path,
+          item,
+          node,
+          `in the content of a byte string, ${tooDeepMessage(deps.maxContentDepth)}`
+        );
+      if (!isDecodeError(e)) throw e;
       return deps.fail(
         path,
         item,
         node,
-        `byte string does not contain valid CBOR: ${e instanceof Error ? e.message : String(e)}`
+        `byte string does not contain valid CBOR: ${e.message}`
       );
     }
     return deps.matchEmbedded(decoded, controller, path)
@@ -287,7 +301,12 @@ const makeCompare =
       op === 'lt' ? d < 0 : op === 'le' ? d <= 0 : op === 'gt' ? d > 0 : d >= 0;
     return ok
       ? true
-      : deps.fail(path, item, node, `${v} does not satisfy .${op} ${bound}`);
+      : deps.fail(
+          path,
+          item,
+          node,
+          `${typeof v === 'bigint' ? describeInt(v) : v} does not satisfy .${op} ${bound}`
+        );
   };
 
 const eq: ControlHandler = (deps, item, target, controller, path, node) => {
@@ -444,7 +463,7 @@ const stripParens = (t2: CddlType2): CddlType2 => {
  * either form may be parenthesized, e.g. `.feature (["x", "detail"])`.
  */
 export const featureName = (
-  deps: ControlDeps,
+  deps: Pick<ControlDeps, 'resolveValue'>,
   controller: CddlType2
 ): string | undefined => {
   let t2 = stripParens(controller);

@@ -28,6 +28,8 @@ export default mergeConfig(
       },
       include: ['src/**/*.test.ts'],
       exclude: [
+        // These read files
+        'src/module-order.test.ts',
         'src/cbor/test-vectors.test.ts',
         'src/cdn/cdn-test-vectors.test.ts',
         'src/cdn/edn-test-vectors.test.ts',

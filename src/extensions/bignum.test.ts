@@ -213,3 +213,118 @@ describe('parseCDN — tag notation for out-of-range bignums', () => {
     expect(v).not.toBeInstanceOf(CborBigUint);
   });
 });
+
+// ─── Encodings other than the shortest one ───────────────────────────────────
+
+const toHex = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (hex: string) =>
+  Uint8Array.from(hex.match(/../g)!, (h) => parseInt(h, 16));
+
+describe('bignum — the encoding is kept', () => {
+  const TWO_64 = '010000000000000000';
+
+  test.each([
+    // [CBOR after the tag's major type and number, CDN after the tag number]
+    [`c2 49${TWO_64}`, '18446744073709551616'],
+    [`c3 49${TWO_64}`, '-18446744073709551617'],
+    [`c2 4a00${TWO_64}`, `2(h'00${TWO_64}')`],
+    [`c3 4a00${TWO_64}`, `3(h'00${TWO_64}')`],
+    [`c2 5809${TWO_64}`, `2(h'${TWO_64}'_0)`],
+    [`c3 590009${TWO_64}`, `3(h'${TWO_64}'_1)`],
+    [`d802 49${TWO_64}`, `2_0(h'${TWO_64}')`],
+    [`d90003 49${TWO_64}`, `3_1(h'${TWO_64}')`],
+    [`d90002 580a00${TWO_64}`, `2_1(h'00${TWO_64}'_0)`],
+    // A length of 24 needs the one-byte width, so this is the shortest form
+    [`c2 5818${'01'.repeat(24)}`, BigInt('0x' + '01'.repeat(24)).toString()],
+  ])('%s → %s', (spacedHex, cdn) => {
+    const hex = spacedHex.replace(' ', '');
+    for (const node of [CBOR.fromCBOR(fromHex(hex)), CBOR.fromCDN(cdn)]) {
+      expect(node).toBeInstanceOf(
+        /^(c3|d90003)/.test(hex) ? CborBigNint : CborBigUint
+      );
+      expect(node.toCDN()).toBe(cdn);
+      expect(toHex(node.toCBOR())).toBe(hex);
+      expect(node.toJS()).toBe(
+        hex.endsWith(TWO_64)
+          ? /^(c3|d90003)/.test(hex)
+            ? -18446744073709551617n
+            : 18446744073709551616n
+          : BigInt(cdn)
+      );
+    }
+  });
+
+  test('encodingIndicators applies to the tag notation', () => {
+    const format = (cdn: string, encodingIndicators: 'always' | 'never') =>
+      CBOR.format(cdn, { encodingIndicators });
+    expect(format(`2(h'${TWO_64}'_1)`, 'always')).toBe(`2_i(h'${TWO_64}'_1)`);
+    // Without its widths this is the shortest form
+    expect(format(`2_1(h'${TWO_64}'_1)`, 'never')).toBe('18446744073709551616');
+    expect(format(`2_1(h'00${TWO_64}'_1)`, 'never')).toBe(`2(h'00${TWO_64}')`);
+  });
+
+  test('constructors take a byte string', () => {
+    const content = (hex: string) =>
+      new CborByteString(fromHex(hex), { encodingWidth: 1 });
+    const uint = new CborBigUint(content('00' + TWO_64));
+    expect(uint.bigValue).toBe(18446744073709551616n);
+    expect(uint.toCDN()).toBe(`2(h'00${TWO_64}'_1)`);
+    const nint = new CborBigNint(content('00' + TWO_64));
+    expect(nint.bigValue).toBe(-18446744073709551617n);
+    expect(nint.toCDN()).toBe(`3(h'00${TWO_64}'_1)`);
+
+    for (const inRange of ['', '01', 'ff'.repeat(8), '0000' + 'ff'.repeat(8)]) {
+      const bytes = new CborByteString(
+        inRange === '' ? new Uint8Array(0) : fromHex(inRange)
+      );
+      expect(() => new CborBigUint(bytes)).toThrow(RangeError);
+      expect(() => new CborBigNint(bytes)).toThrow(RangeError);
+    }
+  });
+
+  test('all outputs agree after the bytes are changed', () => {
+    for (const Class of [CborBigUint, CborBigNint]) {
+      const bytes = fromHex(TWO_64);
+      const node = new Class(new CborByteString(bytes));
+      // 2 → another bignum; 0 → a value that no longer needs one
+      for (const first of [2, 0]) {
+        bytes[0] = first;
+        const cbor = node.toCBOR();
+        const tag = Class === CborBigUint ? 'c2' : 'c3';
+        expect(toHex(cbor)).toBe(`${tag}49${toHex(bytes)}`);
+        expect(CBOR.fromCDN(node.toCDN()).toCBOR()).toEqual(cbor);
+        const magnitude = BigInt('0x' + toHex(bytes));
+        const value = Class === CborBigUint ? magnitude : -1n - magnitude;
+        expect(node.toJS()).toBe(value);
+        expect(node.bigValue).toBe(value);
+      }
+    }
+  });
+
+  test('sweep over leading zeros and widths', () => {
+    let seed = 1;
+    const random = (n: number) =>
+      Math.floor(((seed = (seed * 48271) % 2147483647) / 2147483647) * n);
+    for (let i = 0; i < 2000; i++) {
+      const zeros = random(2) * random(4);
+      const bytes = Uint8Array.from(
+        { length: zeros + 1 + random(28) },
+        (_, j) => (j < zeros ? 0 : random(256))
+      );
+      const width = ([undefined, undefined, 0, 1, 2, 3] as const)[random(6)];
+      const tagWidth = ([undefined, undefined, 0, 1, 2, 3] as const)[random(6)];
+      const hex = toHex(
+        new CborTag(
+          2 + random(2),
+          new CborByteString(bytes, { encodingWidth: width }),
+          { encodingWidth: tagWidth }
+        ).toCBOR()
+      );
+      const node = CBOR.fromCBOR(fromHex(hex));
+      expect(toHex(node.toCBOR())).toBe(hex);
+      const cdn = node.toCDN();
+      expect(toHex(CBOR.fromCDN(cdn).toCBOR()), cdn).toBe(hex);
+    }
+  });
+});

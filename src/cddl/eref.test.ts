@@ -2,8 +2,14 @@ import { describe, expect, test } from 'vitest';
 import { CDDL } from './index';
 import { getERefTables } from './eref';
 import { CBOR } from '../cbor';
+import { annotateERefKeys } from '../index';
 import { CddlMismatchError } from './errors';
 import { MapEntries } from '../mapEntries';
+import { CborArray } from '../ast/CborArray';
+import type { CborItem } from '../ast/CborItem';
+import type { CborMap } from '../ast/CborMap';
+import { CborUint } from '../ast/CborUint';
+import type { CborExtension } from '../extensions/types';
 import { CBOR_OMIT } from '../types';
 import type { FromJSOptions, ToCDNOptions } from '../types';
 
@@ -497,8 +503,7 @@ describe('post-validation e-ref annotation', () => {
 
   test('fromJS also annotates a non-text (numeric) key', () => {
     // Plain JS objects only ever have string keys — a non-text key needs
-    // `MapEntries` to round-trip through `fromJS()` (a native `Map` is not
-    // recognized by `fromJS()` at all — see the `eRefKeys` test group below).
+    // `MapEntries` (or a `Map`) to round-trip through `fromJS()`.
     const item = CBOR.fromJS(MapEntries.from([[-1, 'oops']]), {
       cddl: PROBLEM_DETAILS_CDDL,
     });
@@ -677,7 +682,7 @@ describe('post-validation e-ref annotation', () => {
   });
 
   describe('a name declared before a wildcard, in the same alternative, is annotated (RFC 9290-style "any other field" idiom)', () => {
-    // cddl/validator.ts's own mapSeq assigns each wire key to a group entry
+    // exploreMap() in validation/maps.ts assigns each wire key to a group entry
     // greedily, in *declaration order* — an earlier entry always gets first
     // claim on a key it can match, before a later, more permissive one (a
     // wildcard) ever sees it. RFC 9290 (Concise Problem Details) itself
@@ -867,6 +872,116 @@ describe('post-validation e-ref annotation', () => {
     expect(reEncoded.toCDN({ appPrefix: false })).toBe('{0:7,1:{-1:"hello"}}');
   });
 
+  // A number that is encoded as a float must not match an integer key
+  test.each([
+    [1e20, '100000000000000000000', undefined, `{1e20: {"x": 42}}`],
+    [-1e20, '-100000000000000000000', undefined, `{-1e20: {"x": 42}}`],
+    [-0, '0', undefined, `{-0.0: {"x": 42}}`],
+    [1, '1', 'float', `{1.0: {"x": 42.0}}`],
+    // For comparison: these are integers
+    [
+      2 ** 64 - 2048,
+      '18446744073709549568',
+      undefined,
+      `{18446744073709549568: {1: 42}}`,
+    ],
+    [
+      -(2 ** 64),
+      '-18446744073709551616',
+      undefined,
+      `{-18446744073709551616: {1: 42}}`,
+    ],
+    [
+      10n ** 20n,
+      '100000000000000000000',
+      undefined,
+      `{100000000000000000000: {1: 42}}`,
+    ],
+    [1n, '1', undefined, `{1: {1: 42}}`],
+  ] as const)(
+    'MapEntries key %s with the integer key %s in the schema (%s)',
+    (key, literal, encodeIntegerAs, expected) => {
+      const node = CBOR.fromJS(MapEntries.from([[key, { x: 42 }]]), {
+        cddl: `
+          root = {
+            ? ${literal}: { &(x: 1) => int },
+            * float => { x: int / float }
+          }
+        `,
+        encodeIntegerAs,
+      });
+      expect(node.toCBOR()).toEqual(CBOR.fromCDN(expected).toCBOR());
+    }
+  );
+
+  // What the key becomes counts, not the JS value that is given
+  test.each([
+    ['a number that stays an integer', 1, '1', '{1: {1: 42.0}}'],
+    ['a string that becomes an integer', 'one', '1', '{1: {1: 42.0}}'],
+    [
+      'a number that becomes a bignum',
+      5,
+      '18446744073709551616',
+      '{18446744073709551616: {1: 42.0}}',
+    ],
+    ['a bigint that becomes a float', 1n, '1.5', '{1.5: {"x": 42.0}}'],
+    ['a number that becomes a string', 7, '"b"', '{"b": {1: 42.0}}'],
+    [
+      'a number that becomes chunks',
+      7,
+      '(_ "b", "")',
+      '{(_ "b", ""): {1: 42.0}}',
+    ],
+    ['a string that becomes another one', 'a', '"b"', '{"b": {1: 42.0}}'],
+    ['a string that loses its scope', 'b', '"c"', '{"c": {"x": 42.0}}'],
+    ['a string that becomes a float', 'b', '1.5', '{1.5: {"x": 42.0}}'],
+  ] as const)(
+    'MapEntries key converted by an extension: %s',
+    (_, key, converted, expected) => {
+      const node = CBOR.fromJS(MapEntries.from([[key, { x: 42 }]]), {
+        encodeIntegerAs: 'float',
+        extensions: [
+          {
+            fromJS: (value) =>
+              value === key ? CBOR.fromCDN(converted) : undefined,
+          },
+        ],
+        cddl: `
+          root = {
+            ? 1: { &(x: 1) => float },
+            ? 18446744073709551616: { &(x: 1) => float },
+            ? b: { &(x: 1) => float },
+            ? c: any,
+            ? 1.5: any
+          }
+        `,
+      });
+      expect(node.toCBOR()).toEqual(CBOR.fromCDN(expected).toCBOR());
+    }
+  );
+
+  test('a MapEntries key is converted only once', () => {
+    let reads = 0;
+    let calls = 0;
+    const node = CBOR.fromJS(MapEntries.from([[1, { x: 'v' }]]), {
+      get encodeIntegerAs() {
+        reads++;
+        return reads === 1 ? ('int' as const) : ('float' as const);
+      },
+      extensions: [
+        {
+          fromJS(value) {
+            if (value === 1) calls++;
+            return undefined;
+          },
+        },
+      ],
+      cddl: 'root = { 1: { &(x: 1) => tstr } }',
+    });
+    expect(node.toCDN()).toBe(`{1:{e'x':"v"}}`);
+    expect([reads, calls]).toEqual([1, 1]);
+  });
+
   test('a decode -> toJS() -> fromJS() round trip stays byte-exact when a sibling alternative spells the same key a different way', () => {
     // The exact reported bug: `root`'s "raw" alternative has an unnamed
     // literal `1: any` entry at the very same wire position `root`'s
@@ -989,6 +1104,94 @@ describe('post-validation e-ref annotation', () => {
     expect(item.toJS({ mapAs: 'object', eRefKeys: false })).toEqual({
       '5': 'x',
     });
+  });
+});
+
+test('fromJS() with a sparse array', () => {
+  const cddl = 'm = [* any]';
+  expect(CBOR.fromJS([, 1], { cddl }).toJS()).toStrictEqual([undefined, 1]);
+  // An integer, as `fromJS()` itself gives the key of `{ t: 1 }` its name
+  const node = CBOR.fromJS([, MapEntries.from([[-1, 1]])], {
+    cddl: 'm = [any, {? &(t: -1) => int}]',
+  });
+  expect(node.toCDN()).toBe("[undefined,{e't':1}]");
+});
+
+test('fromJS() with an extension that leaves a hole in an array', () => {
+  const extension: CborExtension = {
+    fromJS: (value) =>
+      value === 'sparse'
+        ? new CborArray([, new CborUint(1n)] as CborItem[])
+        : undefined,
+  };
+  const node = CBOR.fromJS('sparse', {
+    cddl: 'm = [* any]',
+    extensions: [extension],
+  });
+  expect(node.toJS()).toStrictEqual([, 1]);
+});
+
+describe('nodes that annotation replaces keep what they had', () => {
+  const cddl = `
+    m = {? &(ti: -25) => int, ? &(de: 300) => &(on: 1, off: -300), ? &(x: 5) => int, ? &(y: -24) => int}
+    other = 1
+    old = 5
+  `;
+  const source = `{
+  # first
+  -25_1: 0x10, # a
+
+  /k/ 0x12c: /v/ -0x12c_2 /w/,
+  5: 1
+}`;
+  const parse = () =>
+    CBOR.fromCDN(source, { cddl, preserveComments: true }) as CborMap;
+
+  test('comments, blank lines, encoding widths and spelling of numbers', () => {
+    const node = parse();
+    expect(node.toCDN({ indent: 2, preserveComments: true })).toBe(`{
+  # first
+  e'ti'_1: 16, # a
+  /k/ e'de': e'off'_2, /v/ /w/
+  e'x': 1
+}`);
+    expect(node.entries[1]![0].blankLineBefore).toBe(true);
+    expect(node.toCDN({ appPrefix: false, preserveNumberFormat: true })).toBe(
+      '{-25_1:0x10,0x12c:-0x12c_2,5:1}'
+    );
+  });
+
+  test('positions', () => {
+    const texts = parse()
+      .entries.flat()
+      .map((node) => source.slice(node.start, node.end));
+    expect(texts).toEqual(['-25_1', '0x10', '0x12c', '-0x12c_2', '5', '1']);
+  });
+
+  test('encodingIndicators: always', () => {
+    // -24 is encoded as 23, -25 as 24
+    const cdn = '{-25: 24, 300: -300, 5: 1, -24: 1}';
+    expect(
+      CBOR.fromCDN(cdn, { cddl }).toCDN({ encodingIndicators: 'always' })
+    ).toBe("{_i e'ti'_0:24_0,e'de'_1:e'off'_1,e'x'_i:1_i,e'y'_i:1_i}");
+  });
+
+  test('appPrefix: false with options from a class', () => {
+    // What a class instance inherits is lost in a copy with `{ ...options }`
+    class Options {
+      appPrefix = false;
+      get encodingIndicators() {
+        return 'never' as const;
+      }
+    }
+    const node = CBOR.fromCDN('{-25_1: 1, 5_1: 1}', { cddl });
+    expect(node.toCDN(new Options())).toBe('{-25:1,5:1}');
+  });
+
+  test("another name written as e'…' stays on a value, but not on a key", () => {
+    const format = (cdn: string) => CBOR.fromCDN(cdn, { cddl }).toCDN();
+    expect(format("{300: e'other'}")).toBe("{e'de':e'other'}");
+    expect(format("{e'old'_1: 1}")).toBe('{5_1:1}');
   });
 });
 
@@ -1405,17 +1608,20 @@ describe('fromJS() eRefKeys (default true) — the reverse (JS → CBOR/CDN) dir
     ).toThrow(CddlMismatchError);
   });
 
-  test('a native Map is not recognized by fromJS() at all, independent of eRefKeys', () => {
-    // Documents the pre-existing (unrelated to this feature) gap called out
-    // in the `FromJSOptions.eRefKeys` doc: fromJS() has no dedicated `Map`
-    // branch, so its entries fall through to `Object.entries()` and are
-    // silently lost. Not something eRefKeys introduces or could fix on its
-    // own — `MapEntries` is the supported non-text-key round-trip type.
-    const item = CBOR.fromJS(new Map([['title', 'x']]), {
-      cddl: `l = {* any => any}\n${PROBLEM_DETAILS_CDDL}`,
-      eRefKeys: true,
-    });
-    expect(item.toCDN()).toBe('{}');
+  test('a native Map converts like MapEntries, nested scopes included', () => {
+    const cddl =
+      'm = {1: inner, &(sub: 2) => inner, t: inner}\n' +
+      'inner = {&(x: -1) => int}';
+    const entries: [unknown, unknown][] = [
+      [1, { x: 42 }],
+      [2, new Map([[-1, 43]])],
+      ['t', { x: 44 }],
+    ];
+    const viaMap = CBOR.fromJS(new Map(entries), { cddl }).toCDN();
+    expect(viaMap).toBe(`{1:{e'x':42},e'sub':{e'x':43},"t":{e'x':44}}`);
+    expect(viaMap).toBe(
+      CBOR.fromJS(MapEntries.from(entries), { cddl }).toCDN()
+    );
   });
 });
 
@@ -1627,7 +1833,7 @@ describe("a label fromJS() wouldn't convert back is display-only in toJS()", () 
   });
 });
 
-describe('a key is labeled only by the group entry that actually claimed it — key *and* value type (validator mapSeq semantics)', () => {
+describe('a key is labeled only by the group entry that actually claimed it — key *and* value type (validator exploreMap semantics)', () => {
   // The validator gives a map entry to the first group entry whose key and
   // value both match; a value mismatch passes it on to later entries (e.g.
   // a trailing wildcard). A named entry whose value type the data doesn't
@@ -1789,6 +1995,25 @@ describe('a plain text key reached through a group reference blocks the same spe
     expect(labelOf('root = { ~M, ? &(x: 1) => int }\nM = { ? x: tstr }')).toBe(
       '{1:1}'
     );
+  });
+
+  test('generic parameters in ~unwrap are told apart', () => {
+    const rules = 'G<K> = (? ~K => int)\nK = #6.1("y")';
+    const keys = (...args: string[]): string =>
+      args.map((a) => `G<#6.1("${a}")>`).join(', ');
+    expect(
+      labelOf(`root = { ${keys('a', 'x')}, ? &(x: 1) => int }\n${rules}`)
+    ).toBe('{1:1}');
+    expect(
+      labelOf(`root = { ${keys('a', 'b')}, ? &(x: 1) => int }\n${rules}`)
+    ).toBe(`{e'x':1}`);
+    // Both in one key type, in either order
+    for (const [a, b] of ['ax', 'xa']) {
+      const key = `(k<#6.1("${a}")> / k<#6.1("${b}")>) => int`;
+      expect(labelOf(`root = { ? ${key}, ? &(x: 1) => int }\nk<K> = ~K`)).toBe(
+        '{1:1}'
+      );
+    }
   });
 
   test('a self-referencing group terminates', () => {
@@ -1988,5 +2213,95 @@ describe('byte strings typed `.cbor`/`.cborseq` render as <<...>>', () => {
     const bytes = Uint8Array.from([0x81, 0x42, 0x18, 0x01]);
     const item = CBOR.fromCBOR(bytes, { cddl });
     expect(item.toCBOR()).toEqual(bytes);
+  });
+});
+
+describe('annotateERefKeys() as public API', () => {
+  // The library itself always passes every argument, so only calls like these
+  // use the optional ones.
+  function annotate(
+    cddl: string,
+    cdn: string,
+    ...rest: [
+      ruleOrOptions?: Parameters<typeof annotateERefKeys>[2],
+      decodeOptions?: Parameters<typeof annotateERefKeys>[3],
+      passedOn?: boolean,
+    ]
+  ): string {
+    const item = CBOR.fromCDN(cdn);
+    annotateERefKeys(item, CDDL.compile(cddl), ...rest);
+    return item.toCDN();
+  }
+
+  test('the rule can be left out, or given by name or in options', () => {
+    const cddl = `
+      a = { &(first: 1) => int }
+      b = { &(second: 1) => int }
+    `;
+    expect(annotate(cddl, '{1: 2}')).toBe("{e'first':2}");
+    expect(annotate(cddl, '{1: 2}', 'b')).toBe("{e'second':2}");
+    expect(annotate(cddl, '{1: 2}', { rule: 'b' })).toBe("{e'second':2}");
+  });
+
+  // The two schemas need opposite answers, so no fixed default passes both.
+  test.each([
+    {
+      name: 'the wildcard has to pass the entry on to `title`',
+      cddl: 'a = { * int => int, &(title: 1) => int }',
+      passedOn: true,
+      other: '{1:2}',
+    },
+    {
+      name: 'the second alternative matches without passing anything on',
+      cddl: 'a = { * int => int, 1 => int } / { &(title: 1) => int }',
+      passedOn: false,
+      other: '{1:2}',
+    },
+  ])(
+    'without `passedOn`, the item is validated to find out: $name',
+    ({ cddl, passedOn, other }) => {
+      const named = "{e'title':2}";
+      expect(annotate(cddl, '{1: 2}')).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {})).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {}, passedOn)).toBe(named);
+      expect(annotate(cddl, '{1: 2}', undefined, {}, !passedOn)).toBe(other);
+      // Also under a rule given by name.
+      expect(annotate(`x = int\n${cddl}`, '{1: 2}', 'a')).toBe(named);
+    }
+  );
+
+  test('embedded content decodes with the given options, if any', () => {
+    const cddl = 'a = [bstr .cbor any]';
+    expect(annotate(cddl, "[h'c100']")).toBe(`[<<DT'1970-01-01T00:00:00Z'>>]`);
+    expect(
+      annotate(cddl, "[h'c100']", undefined, { builtinExtensions: false })
+    ).toBe('[<<1(0)>>]');
+  });
+});
+
+describe('annotateERefKeys(): options to validate with', () => {
+  const schema = CDDL.compile('a = { &(title: 1) => int }');
+
+  test('are read once', () => {
+    for (const later of [0, NaN]) {
+      let reads = 0;
+      const item = CBOR.fromCDN('{1:2}');
+      annotateERefKeys(item, schema, {
+        get maxDepth() {
+          return ++reads === 1 ? 256 : later;
+        },
+      });
+      expect(item.toCDN()).toBe("{e'title':2}");
+      expect(reads).toBe(1);
+    }
+  });
+
+  test('are checked, also if there is nothing to annotate', () => {
+    const run = () =>
+      annotateERefKeys(CBOR.fromCDN('1'), schema, { maxDepth: NaN });
+    expect(run).toThrow(RangeError);
+    const steps = () =>
+      annotateERefKeys(CBOR.fromCDN('1'), schema, { maxSteps: NaN });
+    expect(steps).toThrow(RangeError);
   });
 });

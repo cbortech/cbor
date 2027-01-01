@@ -2,6 +2,8 @@ import { describe, test, expect } from 'vitest';
 import type { ToCDNOptions, FromCDNOptions } from '../types';
 import { toCDN } from './serializer';
 import { parseCDN } from './parser';
+import { tokenizeLenient } from './index';
+import { convertCommentText } from './serializing/comments';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborByteString } from '../ast/CborByteString';
@@ -887,18 +889,18 @@ describe('CborTag.toCDN()', () => {
 
 describe('CborTag.toCDN() — inlineLeafContainers _isMultiWordText fallback', () => {
   // _isMultiWordText's prefixed-literal fallback (added to detect e.g.
-  // 100(dt'...') and, with preserveByteString, 100(h'68')) renders
-  // `this.content` to check its shape, and the real _toCDN() call right
-  // after (via the array's renderEntry) renders it again — a deliberate,
-  // uncached double-render (see CborTag.ts). An earlier version cached
-  // this on the instance, which was wrong two ways, both regression-tested
-  // below: the cache ignored depth (breaking preserveConcatenation's
-  // depth-dependent continuation-line indentation) and never expired
-  // (returning a stale render after the same `options` object was mutated
-  // and reused for a second `toCDN()` call).
+  // 100(dt'...') and, with preserveByteString, 100(h'68')) looks at the text
+  // that the container around the tag has rendered. An early version rendered
+  // it itself and cached that on the instance, which was wrong two ways, both
+  // regression-tested below: the cache ignored depth (breaking
+  // preserveConcatenation's depth-dependent continuation-line indentation) and
+  // never expired (returning a stale render after the same `options` object
+  // was mutated and reused for a second `toCDN()` call). A later one rendered
+  // it twice, which took exponential time for nested tags (see
+  // `ast/nested-output.test.ts`).
   const opts = { indent: 2, inlineLeafContainers: true };
 
-  test('a tagged entry that stays inline renders its content more than once (accepted cost)', () => {
+  test('a tagged entry that stays inline renders its content only once', () => {
     let renderCount = 0;
     class Counting extends CborTextString {
       override _toCDN(o: ToCDNOptions | undefined, d: number): string {
@@ -908,7 +910,7 @@ describe('CborTag.toCDN() — inlineLeafContainers _isMultiWordText fallback', (
     }
     const node = new CborArray([new CborTag(100n, new Counting('word'))]);
     expect(toCDN(node, opts)).toBe('[100("word")]');
-    expect(renderCount).toBe(2);
+    expect(renderCount).toBe(1);
   });
 
   test('a tagged entry with no options passed at all does not throw', () => {
@@ -1077,10 +1079,10 @@ describe('CborFloat.toCDN()', () => {
   test('1.0 precision=double → _3 suffix', () => {
     expect(toCDN(new CborFloat(1.0, { precision: 'double' }))).toBe('1.0_3');
   });
-  test('100000.0 precision=half → _1 suffix (mismatches auto=single)', () => {
-    expect(toCDN(new CborFloat(100000.0, { precision: 'half' }))).toBe(
-      '100000.0_1'
-    );
+  test('100000.0 precision=half → Infinity, as it is encoded', () => {
+    const node = new CborFloat(100000.0, { precision: 'half' });
+    expect(toCDN(node)).toBe('Infinity');
+    expect(parseCDN('Infinity').toCBOR()).toEqual(node.toCBOR());
   });
   test('1.1 precision=double → no suffix (matches auto)', () => {
     expect(toCDN(new CborFloat(1.1, { precision: 'double' }))).toBe('1.1');
@@ -1541,4 +1543,45 @@ describe('preserveComments — same-line leading comments', () => {
     const src = '99(\n  / note / 42\n)';
     expect(fmt(src)).toBe(src);
   });
+});
+
+describe('convertCommentText', () => {
+  test.each(['cdn-style', 'c-style'] as const)(
+    '%s: every short comment is still exactly one comment afterwards',
+    (style) => {
+      // Exhaustive over the characters that matter to where a comment ends.
+      const alphabet = ['\\', '/', '*', '#', ' ', 'a', '\n'];
+      const broken: string[] = [];
+      let checked = 0;
+      let bodies = [''];
+      for (let length = 0; length <= 4; length++) {
+        for (const body of bodies) {
+          for (const source of [
+            `/*${body}*/`,
+            `/${body}/`,
+            `//${body}`,
+            `#${body}`,
+          ]) {
+            const [comment, ...rest] = tokenizeLenient(source).comments;
+            if (rest.length > 0 || comment?.text !== source) continue;
+            checked++;
+            const text = convertCommentText(comment, style);
+            // Followed by a token on the next line, and by another comment.
+            const after = tokenizeLenient(`${text}\n1 /*#*/`);
+            if (
+              after.error !== undefined ||
+              after.tokens.length !== 1 ||
+              after.comments.length !== 2 ||
+              after.comments[0]!.text !== text ||
+              after.comments[0]!.kind !== comment.kind
+            )
+              broken.push(source);
+          }
+        }
+        bodies = bodies.flatMap((body) => alphabet.map((ch) => body + ch));
+      }
+      expect(broken).toEqual([]);
+      expect(checked).toBeGreaterThan(1000);
+    }
+  );
 });

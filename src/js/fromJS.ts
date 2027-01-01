@@ -1,8 +1,12 @@
-import type { FromJSOptions } from '../types';
+import type { FromCBOROptions, FromJSOptions } from '../types';
 import { CBOR_OMIT } from '../types';
 import type { CborItem } from '../ast/CborItem';
 import type { CborExtension } from '../extensions/types';
-import { resolveBuiltinExtensions } from '../extensions/builtins';
+import {
+  isDefaultExtension,
+  readsFloatLiterals,
+  resolveBuiltinExtensions,
+} from '../extensions/builtins';
 import { CborUint } from '../ast/CborUint';
 import { CborNint } from '../ast/CborNint';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
@@ -13,10 +17,26 @@ import { CborMap } from '../ast/CborMap';
 import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { CborTag } from '../ast/CborTag';
+import {
+  extensionResultsFor,
+  type ExtensionResults,
+} from '../ast/float-literals';
+import {
+  isTooDeep,
+  maxDepthOf,
+  mayBeTooDeep,
+  tooDeepMessage,
+} from '../ast/nesting';
+import cbordata, { parseTagAt } from '../extensions/cbordata';
+import { isTooDeepError } from '../cbor/decoder';
+import {
+  bundledExtensionHint,
+  externalExtensionHint,
+} from '../cdn/parsing/hints';
 import { Tag } from '../tag';
 import { Simple } from '../simple';
 import { MapEntries } from '../mapEntries';
-import { CborERefUint, CborERefNint } from '../extensions/eref';
+import { createERefNode } from '../extensions/eref';
 import {
   resolveElementPosition,
   resolveNestedPosition,
@@ -25,7 +45,22 @@ import {
   resolvesGloballyTo,
   type ERefPosition,
 } from '../cddl/eRefScope';
+import { intValueOf, textValue } from '../cddl/nodeValues';
 import type { CddlSchema } from '../cddl/schema';
+import {
+  builtinObjectOf,
+  mayBeMap,
+  withMethodCache,
+  isBoxedBigInt,
+  type BuiltinObject,
+  type MethodCache,
+} from '../utils/builtin-objects';
+import {
+  replacerSettings,
+  withoutReplacer,
+  type ReplacerSettings,
+} from '../utils/options';
+import { setOwn } from '../utils/set-own';
 
 /**
  * `schema` plus the CDDL type currently governing this position in the JS
@@ -57,13 +92,43 @@ interface ResolvedExtensions {
   fromJS: readonly CborExtension[];
   /** Extensions with a parseTag hook (user extensions first). */
   parseTag: readonly CborExtension[];
+  /** For what custom ones return, if `float'...'` can't be read. */
+  results?: ExtensionResults;
+}
+
+/** What is the same for all the values within the one that is converted. */
+interface Conversion extends ResolvedExtensions {
+  /** The most containers that a value was in. */
+  deepest: number;
+  /** Whether an extension that isn't a default one may have made a part. */
+  hasCustomItems: boolean;
+  /** Whether what `failForBuiltin()` is for is converted as an object. */
+  readonly allowsAnyObject: boolean;
+}
+
+/**
+ * The depth of what is directly in a container that is itself within `depth`
+ * others. Without a limit, a value that contains itself would go on forever.
+ */
+function enterContainer(
+  depth: number,
+  options: { maxDepth?: number } | undefined
+): number {
+  if (depth >= maxDepthOf(options)) failTooDeep(options);
+  return depth + 1;
+}
+
+export function failTooDeep(options: { maxDepth?: number } | undefined): never {
+  // What the engine throws if there is no limit
+  throw new RangeError(
+    `fromJS: ${tooDeepMessage(maxDepthOf(options))}, or a value contains itself`
+  );
 }
 
 /**
  * Default resolved builtins (no `builtinExtensions` override) pre-filtered
- * per hook, cached after first use. Lazy (not module-level) because
- * mapEntries.ts imports fromJS.ts, forming a cycle that leaves the builtins
- * module's exports undefined at module init time.
+ * per hook, cached after first use. Lazy (not module-level) because the
+ * extensions may not be loaded yet (see `builtins.ts`).
  */
 let _defaultResolvedExts: ResolvedExtensions | undefined;
 function getBuiltinResolvedExts(
@@ -93,8 +158,10 @@ function resolveExtensions(
 ): ResolvedExtensions {
   const user = options?.extensions;
   const builtin = getBuiltinResolvedExts(options?.builtinExtensions);
-  if (!user?.length) return builtin;
+  const results = extensionResultsFor(options);
+  if (!user?.length) return results ? { ...builtin, results } : builtin;
   return {
+    results,
     fromJS: [
       ...user.filter((ext) => ext.fromJS !== undefined),
       ...builtin.fromJS,
@@ -106,6 +173,11 @@ function resolveExtensions(
   };
 }
 
+/** Numbers from here on, and below its negative, don't fit major type 0 / 1. */
+const TWO_TO_64 = 2 ** 64;
+
+const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
+
 /**
  * Convert a plain JavaScript value to a CborItem AST node.
  *
@@ -113,72 +185,153 @@ function resolveExtensions(
  *   object with [Tag.symbol] symbol       → CborTag (wraps the inner value)
  *   null / undefined / boolean  → CborSimple
  *   bigint                       → CborUint / CborNint / CborBigUint / CborBigNint
- *   number                       → CborFloat, or CborUint/CborNint if integerAs='int' (default)
+ *   number                       → CborFloat, or CborUint/CborNint if it is an
+ *                                  integer that fits and encodeIntegerAs='int' (default)
  *   string                       → CborTextString
  *   Number / Boolean / String / BigInt object → unwrapped primitive (recurse)
  *   Tag.Null / Tag.Undefined              → CborSimple.NULL / UNDEFINED
  *   ArrayBuffer / SharedArrayBuffer            → CborByteString
  *   ArrayBufferView (TypedArray, DataView, …)  → CborByteString (Uint8Array respects uint8ArrayAs)
- *   Array                        → CborArray (recursive)
- *   Map                          → CborMap (keys also converted recursively)
- *   plain object                 → CborMap (string keys → CborTextString)
+ *   Array                        → CborArray (recursive; a hole is `undefined`)
+ *   MapEntries / Map             → CborMap (keys also converted recursively)
+ *   Set / Date                   → TypeError, as only an extension can convert it
+ *   other object                 → CborMap (string keys → CborTextString)
  */
 /**
- * `schema` is an already-resolved (compiled, and — for string `cddl` —
+ * `cddl.schema` is an already-resolved (compiled, and — for string `cddl` —
  * cached) CDDL schema, supplied by `cbor.ts`'s `CBOR.fromJS()` when
  * `options.cddl` is set; this internal entry point never resolves `options.
  * cddl` itself (`cbor.ts` owns the compile-and-cache step, same as it does
  * for `fromCDN()`'s `e'...'` extension registration — see `resolveCddl()`
- * there). Only consulted when `schema` is defined at all (i.e. `options.
+ * there). Only consulted when `cddl` is defined at all (i.e. `options.
  * cddl` was set) — `options.eRefKeys` defaults to `true` and only an
  * explicit `false` turns this back off — see `FromJSOptions.eRefKeys`.
  * The scope this starts from is the schema's own root rule, or
- * `options.cddlValidationOptions.rule` when set — the same rule
+ * `cddl.rule` (`cddlValidationOptions.rule`) when set — the same rule
  * `assertCddl()`'s own subsequent validation will actually check the
  * result against (see `cddl/eRefScope.ts`'s own module doc).
+ *
+ * `complete` can still replace nodes, for the tags that the schema implies (see
+ * `FromJSOptions.implicitTags`). `makeTag` wraps `inner` in a tag exactly as
+ * converting a JS value carrying that tag would (`parseTag()` hooks first, so
+ * e.g. tag 1 becomes the `dt` extension's `DT'…'` node).
+ *
+ * `internals.methodCache` is the one that `_applyReplacer()` has used, if it was
+ * called before.
  */
 export function fromJS(
   value: unknown,
   options?: FromJSOptions,
-  schema?: CddlSchema
+  cddl?: SchemaScope,
+  complete?: CompleteItem,
+  internals: ConversionInternals = {}
 ): CborItem {
-  if (options?.replacer) {
-    const { replacer, ...rest } = options;
-    const replaced = _applyReplacer(
-      value,
-      replacer,
-      rest.extensions,
-      rest.undefinedOmits,
-      rest.builtinExtensions
-    );
-    if (replaced === CBOR_OMIT) return CborSimple.UNDEFINED;
-    return fromJS(
-      replaced,
-      Object.keys(rest).length > 0 ? (rest as FromJSOptions) : undefined,
-      schema
-    );
-  }
-  const eRefScope: ActiveERefScope | undefined =
-    options?.eRefKeys !== false && schema
-      ? resolveActiveScope(schema, options?.cddlValidationOptions?.rule)
-      : undefined;
-  return _fromJS(value, options, true, resolveExtensions(options), eRefScope);
+  return withMethodCache(internals.methodCache ?? {}, () =>
+    convert(value, options, cddl, complete, internals)
+  );
 }
 
-/**
- * Wrap `inner` in tag `tag` exactly as converting a JS value carrying that
- * tag would (`parseTag()` hooks first, so e.g. tag 1 becomes the `dt`
- * extension's `DT'…'` node) — used for tags a CDDL schema implies (see
- * `FromJSOptions.implicitTags`).
- */
-export function tagFromJS(
+interface SchemaScope {
+  readonly schema: CddlSchema;
+  readonly rule: string | undefined;
+}
+
+/** `options` are those of the conversion, without the replacer. */
+type CompleteItem = (
+  item: CborItem,
+  makeTag: (tag: bigint, inner: CborItem) => CborItem,
+  options: FromJSOptions | undefined
+) => CborItem;
+
+interface ConversionInternals {
+  /**
+   * For a result that only has to name the value: e.g. a `Set` then is
+   * converted by its own properties instead of being an error.
+   */
+  allowsAnyObject?: boolean;
+  methodCache?: MethodCache;
+}
+
+function convert(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  cddl: SchemaScope | undefined,
+  complete: CompleteItem | undefined,
+  { allowsAnyObject = false }: ConversionInternals
+): CborItem {
+  let isOmitted = false;
+  const replacer = options?.replacer;
+  if (options && replacer) {
+    const settings = replacerSettings(options);
+    options = withoutReplacer(options, settings);
+    value = _applyReplacer(value, replacer, settings);
+    isOmitted = value === CBOR_OMIT;
+  }
+  const eRefScope: ActiveERefScope | undefined =
+    cddl && options?.eRefKeys !== false
+      ? resolveActiveScope(cddl.schema, cddl.rule)
+      : undefined;
+  const conversion = {
+    ...resolveExtensions(options),
+    deepest: 0,
+    hasCustomItems: false,
+    allowsAnyObject,
+  };
+  let item = isOmitted
+    ? CborSimple.UNDEFINED
+    : _fromJS(value, options, true, conversion, eRefScope, 0);
+  if (
+    mayBeTooDeep(conversion.deepest, conversion.hasCustomItems, options) &&
+    isTooDeep(item, maxDepthOf(options))
+  )
+    failTooDeep(options);
+  const { results } = conversion;
+  if (complete)
+    item = complete(
+      item,
+      (tag, inner) => {
+        const tagged = _tagged(tag, inner, options, conversion, 1);
+        results?.addRead(tagged);
+        return tagged;
+      },
+      options
+    );
+  return results?.finish(item) ?? item;
+}
+
+/** To be called for the `result` that `ext` has returned. */
+function addResult(
+  result: CborItem,
+  ext: CborExtension,
+  { results }: ResolvedExtensions
+): CborItem {
+  if (results && !isDefaultExtension(ext)) results.add(result);
+  return result;
+}
+
+function _tagged(
   tag: bigint,
   inner: CborItem,
-  options?: FromJSOptions
+  options: FromJSOptions | undefined,
+  exts: ResolvedExtensions,
+  depth: number
 ): CborItem {
-  for (const ext of resolveExtensions(options).parseTag) {
-    const result = ext.parseTag!(tag, inner);
-    if (result !== undefined) return result;
+  // For what the content of tag 24 is decoded with
+  const decodeOptions: FromCBOROptions = {
+    extensions: options?.extensions,
+    builtinExtensions: options?.builtinExtensions,
+    maxDepth: options?.maxDepth,
+  };
+  for (const ext of exts.parseTag) {
+    let result: CborItem | undefined;
+    try {
+      if (!isDefaultExtension(ext)) exts.results?.expectChanges();
+      result = parseTagAt(ext, tag, inner, decodeOptions, depth, exts.results);
+    } catch (e) {
+      if (ext === cbordata && isTooDeepError(e)) failTooDeep(options);
+      throw e;
+    }
+    if (result !== undefined) return addResult(result, ext, exts);
   }
   return new CborTag(tag, inner);
 }
@@ -231,13 +384,31 @@ function _fromJS(
   value: unknown,
   options: FromJSOptions | undefined,
   checkTag: boolean,
-  exts: ResolvedExtensions,
-  eRefScope: ActiveERefScope | undefined
+  exts: Conversion,
+  eRefScope: ActiveERefScope | undefined,
+  depth: number
 ): CborItem {
+  const node = _convert(value, options, checkTag, exts, eRefScope, depth);
+  exts.results?.addRead(node);
+  return node;
+}
+
+function _convert(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  checkTag: boolean,
+  exts: Conversion,
+  eRefScope: ActiveERefScope | undefined,
+  depth: number
+): CborItem {
+  if (depth > exts.deepest) exts.deepest = depth;
+
   // ── Extension fromJS hooks ───────────────────────────────────────────────────
   for (const ext of exts.fromJS) {
     const result = ext.fromJS!(value, options ?? {});
-    if (result !== undefined) return result;
+    if (result === undefined) continue;
+    exts.hasCustomItems ||= !isDefaultExtension(ext);
+    return addResult(result, ext, exts);
   }
 
   // ── CBOR tag annotation (Symbol key) ────────────────────────────────────────
@@ -253,12 +424,11 @@ function _fromJS(
     Tag.symbol in (value as object)
   ) {
     const tag = (value as Record<symbol, bigint>)[Tag.symbol];
-    const innerValue = _fromJS(value, options, false, exts, eRefScope);
-    for (const ext of exts.parseTag) {
-      const result = ext.parseTag!(tag, innerValue);
-      if (result !== undefined) return result;
-    }
-    return new CborTag(tag, innerValue);
+    const inner = enterContainer(depth, options);
+    if (options?.extensions?.length || options?.builtinExtensions)
+      exts.hasCustomItems = true;
+    const innerValue = _fromJS(value, options, false, exts, eRefScope, inner);
+    return _tagged(tag, innerValue, options, exts, inner);
   }
 
   // ── Null wrapper (from CborTag.toJS() of tagged null) ───────────────────────
@@ -286,33 +456,37 @@ function _fromJS(
     if (
       integerAs === 'int' &&
       Number.isInteger(value) &&
-      !Object.is(value, -0)
+      !Object.is(value, -0) &&
+      value < TWO_TO_64 &&
+      value >= -TWO_TO_64
     ) {
       if (value >= 0) return new CborUint(BigInt(value));
       return new CborNint(BigInt(value));
     }
-    return new CborFloat(value);
+    const node = new CborFloat(value);
+    if (Number.isNaN(value) && !readsFloatLiterals(options))
+      node._avoidLiteral();
+    return node;
   }
 
   if (typeof value === 'string') return new CborTextString(value);
 
   // ── Boxed primitives — unwrap and recurse ───────────────────────────────────
   // Same eRefScope: unwrapping a box doesn't change the schema position.
-  if (value instanceof Number)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  if (value instanceof Boolean)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  if (value instanceof String)
-    return _fromJS(value.valueOf(), options, false, exts, eRefScope);
-  // Object(bigint) — detected via Object.prototype.toString
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return _fromJS(
-      (value as { valueOf(): bigint }).valueOf(),
-      options,
-      false,
-      exts,
-      eRefScope
-    );
+  if (
+    value instanceof Number ||
+    value instanceof Boolean ||
+    value instanceof String ||
+    isBoxedBigInt(value)
+  ) {
+    const primitive = (value as { valueOf(): unknown }).valueOf();
+    // An own valueOf() can return anything, also the box itself
+    const inner =
+      typeof primitive === 'object' && primitive !== null
+        ? enterContainer(depth, options)
+        : depth;
+    return _fromJS(primitive, options, false, exts, eRefScope, inner);
+  }
 
   // ── ArrayBuffer / SharedArrayBuffer ─────────────────────────────────────────
   if (
@@ -326,6 +500,7 @@ function _fromJS(
   // ── ArrayBufferView (TypedArray variants, DataView) ─────────────────────────
   if (ArrayBuffer.isView(value)) {
     if (value instanceof Uint8Array && options?.uint8ArrayAs === 'array') {
+      enterContainer(depth, options);
       return new CborArray(Array.from(value, (b) => new CborUint(BigInt(b))));
     }
     return new CborByteString(
@@ -333,30 +508,34 @@ function _fromJS(
     );
   }
 
-  if (value instanceof MapEntries) {
+  // An object that is none of them is a container as well
+  const builtin = builtinObjectOf(value, () => enterContainer(depth, options));
+  const readEntries =
+    value instanceof MapEntries ? () => [...value] : builtin?.readEntries;
+  if (readEntries) {
     // Keys are preserved exactly as given — MapEntries round-trips CBOR map
     // entries verbatim, unlike a plain object's own properties below, so a
     // key never gets an eRefScope (isn't looked up as a name at all) and
     // never converts to an e-ref key itself: a MapEntries key isn't
-    // necessarily even a string `resolveNestedScope()` could match against,
+    // necessarily even a string `resolveNestedPosition()` could match against,
     // and preserving entries *exactly* is the whole point of using
-    // MapEntries over a plain object in the first place. The key still
+    // MapEntries over a plain object in the first place. The same goes for a
+    // native `Map`, whose keys can be anything as well. The key still
     // identifies a nested scope for its own *value*, though: a string key
     // by spelling, an integer key by value — whether a schema name spells
     // it (`&(data: 1) => …`) or it's a bare literal key (`1: …`), matched
     // the same way `annotateERefKeys()` matches a decoded integer key — so
     // a map `toJS()` produced as MapEntries (see `annotateERefKeys()`'s own
-    // doc) still lets that nested content convert back correctly.
+    // doc) still lets that nested content convert back correctly. Both are
+    // taken from the converted key: options and extensions decide what
+    // becomes of a JS value.
+    const inner = enterContainer(depth, options);
     return new CborMap(
-      [...value].map(([k, v]): [CborItem, CborItem] => {
-        const isStringKey = typeof k === 'string';
-        const name = isStringKey
-          ? k
-          : typeof k === 'bigint'
-            ? k
-            : typeof k === 'number' && Number.isInteger(k)
-              ? BigInt(k)
-              : undefined;
+      readEntries().map(([k, v]): [CborItem, CborItem] => {
+        const keyItem = _fromJS(k, options, true, exts, undefined, inner);
+        const hasScope = eRefScope && v !== null && typeof v === 'object';
+        const integer = hasScope ? intValueOf(keyItem) : undefined;
+        const name = integer ?? (hasScope ? textValue(keyItem) : undefined);
         // A string key is preserved verbatim (see the doc above) — never
         // converted to an integer the way a plain-object property is — so
         // nested descent from it must use the same strict,
@@ -364,13 +543,10 @@ function _fromJS(
         // conversion does (see `nestActiveScope()`'s own doc), not the
         // relaxed one a genuinely already-integer key safely gets.
         const nestedScope =
-          eRefScope && name !== undefined && v !== null && typeof v === 'object'
-            ? nestActiveScope(eRefScope, name, !isStringKey)
+          hasScope && name !== undefined
+            ? nestActiveScope(eRefScope, name, integer !== undefined)
             : undefined;
-        return [
-          _fromJS(k, options, true, exts, undefined),
-          _fromJS(v, options, true, exts, nestedScope),
-        ];
+        return [keyItem, _fromJS(v, options, true, exts, nestedScope, inner)];
       })
     );
   }
@@ -380,20 +556,22 @@ function _fromJS(
     // the same way `annotateERefKeys()` walks a decoded array, so a
     // `toJS()` → `fromJS()` round trip converts back exactly the names it
     // labeled (see `cddl/eRefScope.ts`'s `ERefArrayScope`).
-    return new CborArray(
-      value.map((item, i) =>
-        _fromJS(
-          item,
-          options,
-          true,
-          exts,
-          elementActiveScope(eRefScope, i, value.length)
-        )
-      )
-    );
+    const inner = enterContainer(depth, options);
+    const length = lengthOf(value);
+    const items: CborItem[] = [];
+    // Not with `map()`: that leaves holes in the result, which are `undefined`
+    // here as for `JSON.stringify()`, and takes more of the stack
+    for (let i = 0; i < length; i++) {
+      const scope = elementActiveScope(eRefScope, i, length);
+      items.push(_fromJS(value[i], options, true, exts, scope, inner));
+    }
+    return new CborArray(items);
   }
 
+  if (builtin && !exts.allowsAnyObject) failForBuiltin(builtin.name);
+
   if (typeof value === 'object') {
+    const inner = enterContainer(depth, options);
     const entries: [CborItem, CborItem][] = [];
     // `false`: a JS property name is always a string that could equally be
     // preserved as a literal text key by a same-alternative wildcard whose
@@ -412,12 +590,44 @@ function _fromJS(
         eRefScope && v !== null && typeof v === 'object'
           ? nestActiveScope(eRefScope, k, false)
           : undefined;
-      entries.push([keyItem, _fromJS(v, options, true, exts, nestedScope)]);
+      entries.push([
+        keyItem,
+        _fromJS(v, options, true, exts, nestedScope, inner),
+      ]);
     }
     return new CborMap(entries);
   }
 
   throw new TypeError(`fromJS: unsupported value type: ${typeof value}`);
+}
+
+/**
+ * There is more than one way to write a `Set` or `Date` in CBOR, so it takes
+ * an extension to choose one. As objects they would become `{}`, without what
+ * they contain, and so would a `Map` that can't be read.
+ */
+function failForBuiltin(name: BuiltinObject['name']): never {
+  if (name === 'Map')
+    throw new TypeError(
+      "fromJS: can't read the entries of a Map that is wrapped in a Proxy"
+    );
+  const hint =
+    name === 'Date'
+      ? bundledExtensionHint('dt_as_Date')
+      : externalExtensionHint('set', '@cbortech/set-map-extensions');
+  throw new TypeError(
+    `fromJS: a ${name} requires an extension that is not enabled; ${hint}`
+  );
+}
+
+/**
+ * The `length` of `array` as `array.map()` reads it. That of a `Proxy` can be
+ * anything, and must not lead to a loop that doesn't end.
+ */
+function lengthOf(array: readonly unknown[]): number {
+  const length = Math.max(Math.trunc(array.length) || 0, 0);
+  if (length > MAX_ARRAY_LENGTH) throw new RangeError('Invalid array length');
+  return length;
 }
 
 /**
@@ -445,11 +655,8 @@ function eRefKeyItemFor(
 ): CborItem | undefined {
   const value = localNames?.get(name);
   if (value === undefined) return undefined;
-  if (schema && resolvesGloballyTo(schema, name, value)) {
-    return value >= 0n
-      ? new CborERefUint(value, name)
-      : new CborERefNint(value, name);
-  }
+  if (schema && resolvesGloballyTo(schema, name, value))
+    return createERefNode(value, name);
   return value >= 0n ? new CborUint(value) : new CborNint(value);
 }
 
@@ -458,7 +665,11 @@ function eRefKeyItemFor(
 type _FnReplacer = (this: unknown, key: unknown, value: unknown) => unknown;
 type _Replacer = _FnReplacer | (string | number)[];
 
-/** True for values that _fromJS handles via a dedicated branch (not Object.entries). */
+/**
+ * True for values that _fromJS handles via a dedicated branch (not
+ * Object.entries), except those that contain other values and what
+ * `builtinObjectOf()` recognises.
+ */
 function _isNativelyHandled(v: object): boolean {
   return (
     ArrayBuffer.isView(v) ||
@@ -468,25 +679,47 @@ function _isNativelyHandled(v: object): boolean {
     v instanceof Number ||
     v instanceof Boolean ||
     v instanceof String ||
-    Object.prototype.toString.call(v) === '[object BigInt]' ||
+    isBoxedBigInt(v) ||
     v instanceof Tag.Null ||
     v instanceof Tag.Undefined ||
     v instanceof Simple
   );
 }
 
+/** As in `_fromJS()`, where a tag is a container as well. */
+function enterMap(
+  isTagged: boolean,
+  depth: number,
+  limit: { maxDepth?: number }
+): number {
+  return enterContainer(isTagged ? enterContainer(depth, limit) : depth, limit);
+}
+
+function withTagOf(source: object, result: object): object {
+  if (Tag.symbol in source)
+    (result as Record<symbol, unknown>)[Tag.symbol] = source[Tag.symbol];
+  return result;
+}
+
+/** To be called with `withMethodCache()`, for which see `fromJS()`. */
 export function _applyReplacer(
   value: unknown,
   replacer: _Replacer,
-  extensions?: readonly CborExtension[],
-  undefinedOmits?: boolean,
-  builtinExtensions?: CborExtension[] | false
+  settings: ReplacerSettings = {}
 ): unknown {
+  const { extensions, undefinedOmits, builtinExtensions, maxDepth } = settings;
+  const limit = { maxDepth };
+  maxDepthOf(limit);
   // Only isJSType hooks are consulted below; filter once, not per node.
   const jsTypeExts: readonly CborExtension[] = [
     ...(extensions ?? []),
     ...resolveBuiltinExtensions(builtinExtensions),
   ].filter((ext) => ext.isJSType !== undefined);
+
+  /** True for a value that the `fromJS()` of an extension converts. */
+  function isExtensionOwned(v: unknown): boolean {
+    return jsTypeExts.some((ext) => ext.isJSType!(v));
+  }
 
   /** True when a replacer/reviver result should cause the entry to be dropped. */
   function _omits(v: unknown): boolean {
@@ -495,39 +728,80 @@ export function _applyReplacer(
 
   if (Array.isArray(replacer)) {
     const allowed = (replacer as (string | number)[]).map(String);
-    function filterKeys(v: unknown): unknown {
+    function filterKeys(
+      v: unknown,
+      depth: number,
+      callsToJSON = true
+    ): unknown {
       if (v === null || typeof v !== 'object') return v;
-      if (v instanceof MapEntries)
+      if (v instanceof MapEntries) {
+        const inner = enterContainer(depth, limit);
         return MapEntries.from(
           v,
-          ([k, val]) => [k, filterKeys(val)] as [unknown, unknown]
+          ([k, val]) => [k, filterKeys(val, inner)] as [unknown, unknown]
         );
-      if (Array.isArray(v)) return v.map(filterKeys);
-      // Tagged objects pass through so fromJS can encode the tag natively.
-      if (Tag.symbol in (v as object)) return v;
+      }
+      if (Array.isArray(v)) {
+        // Also an array can be of a class that an extension converts
+        if (isExtensionOwned(v)) return v;
+        const inner = enterContainer(depth, limit);
+        const length = lengthOf(v);
+        const result: unknown[] = [];
+        // Not with `map()`, which leaves holes in the result
+        for (let i = 0; i < length; i++) result.push(filterKeys(v[i], inner));
+        return result;
+      }
+      // Tagged objects, except for a Map, pass through so fromJS can encode the
+      // tag natively.
+      const isTagged = Tag.symbol in (v as object);
+      if (isTagged && !mayBeMap(v)) return v;
       // Built-in types pass through so fromJS can handle them natively.
       if (_isNativelyHandled(v as object)) return v;
       // Extension-owned values pass through so fromJS can handle them natively.
-      if (jsTypeExts.some((ext) => ext.isJSType!(v))) return v;
+      if (isExtensionOwned(v)) return v;
+      const enter = () => enterMap(isTagged, depth, limit);
+      const builtin = builtinObjectOf(v, enter);
+      if (builtin?.readEntries) {
+        const inner = enter();
+        return withTagOf(
+          v,
+          new Map(
+            builtin.readEntries().map(([k, val]) => [k, filterKeys(val, inner)])
+          )
+        );
+      }
+      // An error in fromJS, or as above
+      if (builtin || isTagged) return v;
       // Plain objects only: honor toJSON() first (matches JSON.stringify semantics).
       const proto = Object.getPrototypeOf(v as object) as unknown;
       if (proto === Object.prototype || proto === null) {
         const toJSON = (v as Record<string, unknown>)['toJSON'];
-        if (typeof toJSON === 'function')
-          return filterKeys((toJSON as () => unknown).call(v));
+        // Only once for each value, as JSON.stringify does
+        if (callsToJSON && typeof toJSON === 'function')
+          return filterKeys((toJSON as () => unknown).call(v), depth, false);
       }
+      const inner = enterContainer(depth, limit);
       const result: Record<string, unknown> = {};
       for (const k of allowed) {
         if (Object.prototype.hasOwnProperty.call(v, k))
-          result[k] = filterKeys((v as Record<string, unknown>)[k]);
+          setOwn(
+            result,
+            k,
+            filterKeys((v as Record<string, unknown>)[k], inner)
+          );
       }
       return result;
     }
-    return filterKeys(value);
+    return filterKeys(value, 0);
   }
 
   const fn = replacer as _FnReplacer;
-  function applyFn(val: unknown, key: unknown, holder: unknown): unknown {
+  function applyFn(
+    val: unknown,
+    key: unknown,
+    holder: unknown,
+    depth: number
+  ): unknown {
     // Call toJSON() only on plain objects (proto === Object.prototype or null).
     // Non-plain objects (Date, TypedArray, extension-backed classes…) pass
     // through so fromJS extensions can handle them; MapEntries is also skipped
@@ -546,35 +820,64 @@ export function _applyReplacer(
     }
     val = fn.call(holder, key, val);
     if (val !== null && typeof val === 'object') {
-      // Tagged objects pass through so fromJS can encode the tag natively.
-      if (Tag.symbol in (val as object)) return val;
+      // Tagged objects, except for a Map, pass through so fromJS can encode the
+      // tag natively.
+      const isTagged = Tag.symbol in (val as object);
+      if (isTagged && !mayBeMap(val)) return val;
       if (val instanceof MapEntries) {
+        const inner = enterContainer(depth, limit);
         const result = new MapEntries();
         for (const [k, v] of val) {
-          const newV = applyFn(v, k, val);
+          const newV = applyFn(v, k, val, inner);
           if (!_omits(newV)) result.push([k, newV]);
         }
         return result;
       }
       if (Array.isArray(val)) {
-        return (val as unknown[]).map((v, i) => {
-          const child = applyFn(v, String(i), val);
+        // Also an array can be of a class that an extension converts
+        if (isExtensionOwned(val)) return val;
+        const inner = enterContainer(depth, limit);
+        const length = lengthOf(val);
+        const result: unknown[] = [];
+        // Not with `map()`, which leaves out holes: `fn` gets `undefined` for them
+        for (let i = 0; i < length; i++) {
+          const child = applyFn(val[i], String(i), val, inner);
           // CBOR.OMIT / undefined-omits in arrays → null (matches JSON.stringify).
-          return _omits(child) ? null : child;
-        });
+          result.push(_omits(child) ? null : child);
+        }
+        return result;
       }
       // Built-in types pass through to fromJS unchanged.
       if (_isNativelyHandled(val as object)) return val;
       // Extension-owned values pass through so fromJS can handle them natively.
-      if (jsTypeExts.some((ext) => ext.isJSType!(val))) return val;
+      if (isExtensionOwned(val)) return val;
+      const enter = () => enterMap(isTagged, depth, limit);
+      const builtin = builtinObjectOf(val, enter);
+      if (builtin?.readEntries) {
+        const inner = enter();
+        const result = new Map<unknown, unknown>();
+        for (const [k, v] of builtin.readEntries()) {
+          const newV = applyFn(v, k, val, inner);
+          if (!_omits(newV)) result.set(k, newV);
+        }
+        return withTagOf(val as object, result);
+      }
+      // An error in fromJS, or as above
+      if (builtin || isTagged) return val;
+      const inner = enterContainer(depth, limit);
       const result: Record<string, unknown> = {};
       for (const k of Object.keys(val as object)) {
-        const child = applyFn((val as Record<string, unknown>)[k], k, val);
-        if (!_omits(child)) result[k] = child;
+        const child = applyFn(
+          (val as Record<string, unknown>)[k],
+          k,
+          val,
+          inner
+        );
+        if (!_omits(child)) setOwn(result, k, child);
       }
       return result;
     }
     return val;
   }
-  return applyFn(value, '', { '': value });
+  return applyFn(value, '', { '': value }, 0);
 }

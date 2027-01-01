@@ -19,24 +19,36 @@ import type {
 } from './types';
 import { CBOR_OMIT } from './types';
 import { decodeCBOR } from './cbor/decoder';
-import { parseCDN } from './cdn/parser';
+import { parseCDN, parseCDNSeq } from './cdn/parser';
 import { CdnSyntaxError } from './cdn/errors';
-import { shouldEmitComments } from './cdn/serialize-utils';
 import { CddlMismatchError } from './cddl/errors';
 import { compile as compileCDDL, CddlSchema } from './cddl/schema';
+import { validateItem } from './cddl/validator';
 import {
-  validateItem,
-  type TagRecord,
+  settledCopy,
+  type TagTracing,
+  type ItemValidateOptions,
   type ValidateOptions as CddlValidateOptions,
-} from './cddl/validator';
+} from './cddl/validation/options';
 import { inferImplicitTags, markImplicitTags } from './cddl/implicitTags';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 import { annotateERefKeys, createERefExtension } from './extensions/eref';
 import { dt_as_Date as _dt_as_Date } from './extensions/dt';
-import { fromJS as _fromJS, _applyReplacer, tagFromJS } from './js/fromJS';
+import { fromJS as _fromJS, _applyReplacer, failTooDeep } from './js/fromJS';
+import { withMethodCache, type MethodCache } from './utils/builtin-objects';
+import { isTooDeep, maxDepthOf } from './ast/nesting';
 import { MapEntries as _MapEntries } from './mapEntries';
 import { Simple as _Simple } from './simple';
 import { CBOR_TAG, Tag as _Tag } from './tag';
+import { concatBytes } from './utils/bytes';
+import { commentEnd, commentMarkerAt } from './utils/comments';
+import {
+  OPTION_NAMES,
+  ownOptions,
+  replacerSettings,
+  withDefaults,
+  withoutReplacer,
+} from './utils/options';
 
 /**
  * Cache for schemas compiled from CDDL source text passed as the `cddl`
@@ -46,14 +58,33 @@ import { CBOR_TAG, Tag as _Tag } from './tag';
 const compiledCddlCache = new Map<string, CddlSchema>();
 const COMPILED_CDDL_CACHE_MAX = 64;
 
+/** What the `cddl` and `cddlValidationOptions` options ask for. */
+interface ResolvedCddl {
+  readonly schema: CddlSchema;
+  readonly validateOptions: CddlValidateOptions;
+}
+
 /**
  * Resolve the `cddl` option to a compiled schema: pass compiled schemas
- * through, compile (and cache) CDDL source text.
+ * through, compile (and cache) CDDL source text. If there is a schema, the
+ * options to validate with come with it, as they are now.
+ *
+ * To be called before any input is read: a mistake in the options isn't one of
+ * the input, and is an error even if there is nothing to validate.
  */
 function resolveCddl(
-  cddl: CddlSchema | string | undefined
-): CddlSchema | undefined {
-  if (typeof cddl !== 'string') return cddl;
+  options: Pick<FromCBOROptions, 'cddl' | 'cddlValidationOptions'> | undefined
+): ResolvedCddl | undefined {
+  const cddl = options?.cddl;
+  const schema = typeof cddl === 'string' ? compiledCddl(cddl) : cddl;
+  if (!schema) return undefined;
+  return {
+    schema,
+    validateOptions: settledCopy(options?.cddlValidationOptions),
+  };
+}
+
+function compiledCddl(cddl: string): CddlSchema {
   let schema = compiledCddlCache.get(cddl);
   if (!schema) {
     schema = compileCDDL(cddl);
@@ -66,7 +97,7 @@ function resolveCddl(
 }
 
 /**
- * Validate an item against a resolved schema (if any) and throw
+ * Validate an item against the resolved schema (if any) and throw
  * {@link CddlMismatchError} on mismatch. On success, also annotates any map
  * key the schema names via `e'...'` external-reference resolution (see
  * `extensions/eref.ts`'s `annotateERefKeys()`) so the item's own `toCDN()`
@@ -76,27 +107,66 @@ function resolveCddl(
  */
 function assertCddl(
   item: CborItem,
-  schema: CddlSchema | undefined,
-  validationOptions?: CddlValidateOptions,
-  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>,
-  jsOptions?: FromJSOptions
+  cddl: ResolvedCddl | undefined,
+  decodeOptions?: Pick<
+    FromCBOROptions,
+    'extensions' | 'builtinExtensions' | 'maxDepth'
+  >
 ): CborItem {
-  if (schema) {
-    // A converted JS value may leave out tags the schema implies (see
-    // `cddl/implicitTags.ts`); add them before validating.
-    if (jsOptions && jsOptions.implicitTags !== false)
-      item = inferImplicitTags(schema, item, validationOptions, (tag, inner) =>
-        tagFromJS(tag, inner, jsOptions)
-      );
-    const trail: TagRecord[] = [];
-    const result = validateItem(schema, item, validationOptions, { trail });
+  if (cddl) {
+    const { schema } = cddl;
+    const validateOptions = withItemDepth(cddl, decodeOptions);
+    const tracing: TagTracing = { trail: [] };
+    const result = validateItem(schema, item, validateOptions, tracing);
     if (!result.valid) {
       throw new CddlMismatchError(result.errors, result.warnings);
     }
-    markImplicitTags(schema, item, validationOptions, trail);
-    annotateERefKeys(item, schema, validationOptions, decodeOptions);
+    markImplicitTags(schema, item, validateOptions, tracing.trail);
+    annotateERefKeys(
+      item,
+      schema,
+      validateOptions,
+      decodeOptions,
+      tracing.passedOn
+    );
   }
   return item;
+}
+
+/** `_fromJS()` with the checks for the schema, if there is one. */
+function convertJS(
+  value: unknown,
+  options: FromJSOptions | undefined,
+  cddl: ResolvedCddl | undefined,
+  methodCache?: MethodCache
+): CborItem {
+  const internals = { methodCache };
+  if (!cddl) return _fromJS(value, options, undefined, undefined, internals);
+  const { schema, validateOptions } = cddl;
+  const implicitTags = options?.implicitTags;
+  // A converted JS value may leave out tags the schema implies (see
+  // `cddl/implicitTags.ts`); add them before validating.
+  const scope = { schema, rule: validateOptions.rule };
+  // Those which the replacer got, if there is one
+  let used = options;
+  const complete: Parameters<typeof _fromJS>[3] = (item, makeTag, own) => {
+    used = own;
+    if (implicitTags === false) return item;
+    const itemOptions = withItemDepth(cddl, own);
+    item = inferImplicitTags(schema, item, itemOptions, makeTag);
+    if (isTooDeep(item, maxDepthOf(own))) failTooDeep(own);
+    return item;
+  };
+  const item = _fromJS(value, options, scope, complete, internals);
+  return assertCddl(item, cddl, used);
+}
+
+/** What the validator needs besides `cddlValidationOptions`. */
+function withItemDepth(
+  cddl: ResolvedCddl,
+  readOptions: { maxDepth?: number } | undefined
+): ItemValidateOptions {
+  return { ...cddl.validateOptions, maxItemDepth: readOptions?.maxDepth };
 }
 
 /**
@@ -115,27 +185,6 @@ function withERefExtension<T extends { extensions?: CborExtension[] }>(
     ...options,
     extensions: [createERefExtension(schema), ...(options?.extensions ?? [])],
   } as T;
-}
-
-/**
- * When a CDDL schema is supplied via the `cddl` option, validate the item
- * against it and throw {@link CddlMismatchError} on mismatch.
- */
-function checkCddl(
-  item: CborItem,
-  options?: {
-    cddl?: CddlSchema | string;
-    cddlValidationOptions?: CddlValidateOptions;
-    extensions?: CborExtension[];
-    builtinExtensions?: CborExtension[] | false;
-  }
-): CborItem {
-  return assertCddl(
-    item,
-    resolveCddl(options?.cddl),
-    options?.cddlValidationOptions,
-    options
-  );
 }
 
 /**
@@ -198,21 +247,28 @@ export class CBOR {
     this.#defaults = defaults ?? {};
   }
 
-  #merge<T extends object>(perCall?: T): CBOROptions & T {
-    return { ...this.#defaults, ...(perCall ?? {}) } as CBOROptions & T;
+  /** The options for a call; `names` are those that the called method has. */
+  #merge<T extends object>(
+    perCall: T | undefined,
+    ...names: (readonly string[])[]
+  ): CBOROptions & T {
+    return withDefaults(this.#defaults, perCall, ...names) as CBOROptions & T;
   }
 
   fromCBOR(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions
   ): CborItem {
-    const node = CBOR.fromCBOR(input, this.#merge(options));
+    const node = CBOR.fromCBOR(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBOR)
+    );
     node._defaults = this.#defaults;
     return node;
   }
 
   fromCDN(text: string, options?: FromCDNOptions): CborItem {
-    const node = CBOR.fromCDN(text, this.#merge(options));
+    const node = CBOR.fromCDN(text, this.#merge(options, OPTION_NAMES.fromCDN));
     node._defaults = this.#defaults;
     return node;
   }
@@ -223,13 +279,16 @@ export class CBOR {
   }
 
   fromJS(value: unknown, options?: FromJSOptions): CborItem {
-    const node = CBOR.fromJS(value, this.#merge(options));
+    const node = CBOR.fromJS(value, this.#merge(options, OPTION_NAMES.fromJS));
     node._defaults = this.#defaults;
     return node;
   }
 
   fromHexDump(text: string, options?: FromHexDumpOptions): CborItem {
-    const node = CBOR.fromHexDump(text, this.#merge(options));
+    const node = CBOR.fromHexDump(
+      text,
+      this.#merge(options, OPTION_NAMES.fromHexDump)
+    );
     node._defaults = this.#defaults;
     return node;
   }
@@ -238,14 +297,20 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions
   ): Generator<CborItem> {
-    for (const item of CBOR.fromCBORSeq(input, this.#merge(options))) {
+    for (const item of CBOR.fromCBORSeq(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
   }
 
   *fromCDNSeq(text: string, options?: FromCDNSeqOptions): Generator<CborItem> {
-    for (const item of CBOR.fromCDNSeq(text, this.#merge(options))) {
+    for (const item of CBOR.fromCDNSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDNSeq)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
@@ -255,7 +320,10 @@ export class CBOR {
     text: string,
     options?: FromHexDumpOptions
   ): Generator<CborItem> {
-    for (const item of CBOR.fromHexDumpSeq(text, this.#merge(options))) {
+    for (const item of CBOR.fromHexDumpSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromHexDump)
+    )) {
       item._defaults = this.#defaults;
       yield item;
     }
@@ -265,53 +333,74 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions & ToJSOptions
   ): unknown {
-    return CBOR.decode(input, this.#merge(options));
+    return CBOR.decode(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBOR, OPTION_NAMES.toJS)
+    );
   }
 
   *decodeSeq(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToJSOptions
   ): Generator<unknown> {
-    yield* CBOR.decodeSeq(input, this.#merge(options));
+    yield* CBOR.decodeSeq(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toJS)
+    );
   }
 
   *parseSeq(
     text: string,
     options?: FromCDNSeqOptions & ToJSOptions
   ): Generator<unknown> {
-    yield* CBOR.parseSeq(text, this.#merge(options));
+    yield* CBOR.parseSeq(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDNSeq, OPTION_NAMES.toJS)
+    );
   }
 
   encode(value: unknown, options?: FromJSOptions & ToCBOROptions): Uint8Array {
-    return CBOR.encode(value, this.#merge(options));
+    return CBOR.encode(value, this.#merge(options, OPTION_NAMES.fromJS));
   }
 
   compile(
     text: string,
     options?: FromCDNSeqOptions & ToCBOROptions
   ): Uint8Array {
-    return CBOR.compile(text, this.#merge(options));
+    return CBOR.compile(text, this.#merge(options, OPTION_NAMES.fromCDNSeq));
   }
 
   decompile(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToCDNOptions
   ): string {
-    return CBOR.decompile(input, this.#merge(options));
+    return CBOR.decompile(
+      input,
+      this.#merge(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toCDN)
+    );
   }
 
   toHex(
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions & ToHexDumpOptions
   ): string {
-    return CBOR.toHex(input, this.#merge(options));
+    return CBOR.toHex(
+      input,
+      this.#merge(
+        ownOptions(options, OPTION_NAMES.fromCBORSeq, OPTION_NAMES.toHexDump),
+        OPTION_NAMES.fromCBORSeq,
+        OPTION_NAMES.toHexDump,
+        // For the CDN in the comments
+        OPTION_NAMES.toCDN
+      )
+    );
   }
 
   fromHex(
     text: string,
     options?: FromHexDumpOptions & ToCBOROptions
   ): Uint8Array {
-    return CBOR.fromHex(text, this.#merge(options));
+    return CBOR.fromHex(text, this.#merge(options, OPTION_NAMES.fromHexDump));
   }
 
   /**
@@ -322,7 +411,7 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike | string,
     options?: ValidateOptions
   ): ValidateResult {
-    return CBOR.validate(input, this.#merge(options));
+    return CBOR.validate(input, this.#merge(options, OPTION_NAMES.validate));
   }
 
   /** @deprecated Use `decompile()` instead. */
@@ -338,7 +427,11 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions & ToCDNOptions
   ): string {
-    const merged = this.#merge(options);
+    const merged = this.#merge(
+      options,
+      OPTION_NAMES.fromCBOR,
+      OPTION_NAMES.toCDN
+    );
     const node = CBOR.fromCBOR(input, merged);
     node._defaults = this.#defaults;
     return node.toCDN(merged);
@@ -357,7 +450,7 @@ export class CBOR {
     text: string,
     options?: FromCDNOptions & ToCBOROptions
   ): Uint8Array {
-    const merged = this.#merge(options);
+    const merged = this.#merge(options, OPTION_NAMES.fromCDN);
     return CBOR.fromCDN(text, merged).toCBOR(merged);
   }
 
@@ -374,10 +467,14 @@ export class CBOR {
       | (FromCDNOptions & ToJSOptions)
   ): unknown {
     if (typeof arg2 === 'function') {
-      const merged = this.#merge<ToJSOptions>({ reviver: arg2 });
+      const merged = this.#merge<ToJSOptions>(
+        { reviver: arg2 },
+        OPTION_NAMES.fromCDN,
+        OPTION_NAMES.toJS
+      );
       return CBOR.fromCDN(text, merged).toJS(merged);
     }
-    const merged = this.#merge(arg2);
+    const merged = this.#merge(arg2, OPTION_NAMES.fromCDN, OPTION_NAMES.toJS);
     return CBOR.fromCDN(text, merged).toJS(merged);
   }
 
@@ -406,9 +503,11 @@ export class CBOR {
       arg2 === null ||
       (arg2 === undefined && arg3 !== undefined)
     ) {
-      const opts: FromJSOptions & ToCDNOptions = {
-        ...(this.#defaults as FromJSOptions & ToCDNOptions),
-      };
+      const opts: FromJSOptions & ToCDNOptions = this.#merge(
+        undefined,
+        OPTION_NAMES.fromJS,
+        OPTION_NAMES.toCDN
+      );
       if (arg2 === null) {
         opts.replacer = undefined;
       } else if (typeof arg2 === 'function' || Array.isArray(arg2)) {
@@ -417,11 +516,17 @@ export class CBOR {
       if (arg3 !== undefined) opts.indent = resolveSpace(arg3);
       return CBOR.stringify(value, opts);
     }
-    return CBOR.stringify(value, this.#merge(arg2 ?? undefined));
+    return CBOR.stringify(
+      value,
+      this.#merge(arg2 ?? undefined, OPTION_NAMES.fromJS, OPTION_NAMES.toCDN)
+    );
   }
 
   format(text: string, options?: FromCDNOptions & ToCDNOptions): string {
-    return CBOR.format(text, this.#merge(options));
+    return CBOR.format(
+      text,
+      this.#merge(options, OPTION_NAMES.fromCDN, OPTION_NAMES.toCDN)
+    );
   }
 
   // ─── Factory methods ────────────────────────────────────────────────────────
@@ -431,14 +536,16 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBOROptions
   ): CborItem {
-    return checkCddl(decodeCBOR(input, options), options);
+    const cddl = resolveCddl(options);
+    return assertCddl(decodeCBOR(input, options), cddl, options);
   }
 
   /** Parse a CDN text string into an AST node. */
   static fromCDN(text: string, options?: FromCDNOptions): CborItem {
-    const schema = resolveCddl(options?.cddl);
-    const item = parseCDN(text, withERefExtension(options, schema));
-    return assertCddl(item, schema, options?.cddlValidationOptions, options);
+    const own = ownOptions(options, OPTION_NAMES.fromCDN);
+    const cddl = resolveCddl(own);
+    const item = parseCDN(text, withERefExtension(own, cddl?.schema));
+    return assertCddl(item, cddl, own);
   }
 
   /**
@@ -455,6 +562,8 @@ export class CBOR {
     text: string,
     options?: FromHexDumpOptions
   ): Generator<CborItem> {
+    const own = ownOptions(options, OPTION_NAMES.fromCBORSeq);
+    const cddl = resolveCddl(own);
     const bytes: number[] = [];
     const uncommented = stripHexDumpComments(text);
     const tokens = uncommented.trim().split(/\s+/).filter(Boolean);
@@ -470,7 +579,8 @@ export class CBOR {
         );
       }
     }
-    yield* CBOR.fromCBORSeq(new Uint8Array(bytes), options);
+    maxDepthOf(own);
+    yield* decodeSeqItems(new Uint8Array(bytes), own, cddl);
   }
 
   /** CBOR Sequence (RFC 8742) を item ごとにデコードするジェネレータ。 */
@@ -478,9 +588,11 @@ export class CBOR {
     input: ArrayBufferView | ArrayBufferLike,
     options?: FromCBORSeqOptions
   ): Generator<CborItem> {
-    // Resolve up front so invalid CDDL source text throws even when the
-    // sequence turns out to be empty.
-    const cddlSchema = resolveCddl(options?.cddl);
+    // Check the options up front so that invalid ones (e.g. CDDL source text)
+    // throw even when the sequence turns out to be empty.
+    const own = ownOptions(options, OPTION_NAMES.fromCBORSeq);
+    const cddl = resolveCddl(own);
+    maxDepthOf(own);
     const bytes =
       input instanceof ArrayBuffer ||
       (typeof SharedArrayBuffer !== 'undefined' &&
@@ -491,21 +603,7 @@ export class CBOR {
             (input as ArrayBufferView).byteOffset,
             (input as ArrayBufferView).byteLength
           );
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const item = decodeCBOR(bytes, {
-        ...options,
-        offset,
-        allowTrailing: true,
-      });
-      yield assertCddl(
-        item,
-        cddlSchema,
-        options?.cddlValidationOptions,
-        options
-      );
-      offset = item.end!;
-    }
+    yield* decodeSeqItems(bytes, own, cddl);
   }
 
   /**
@@ -513,8 +611,8 @@ export class CBOR {
    *
    * `preserveComments` が有効な場合、item 間のコメントは次の item の
    * leading コメントとして、item と同じ行にあるコメントはその item の
-   * trailing コメントとして付与される。最後の item の後の行にだけ
-   * コメントが残る場合、そのコメントはどの item にも属さず破棄される。
+   * trailing コメントとして付与される(カンマの後ろにあるものも含む)。最後の item より後の行にある
+   * コメントは、最後の item の trailing コメント(`sameLine: false`)として付与される。
    */
   static *fromCDNSeq(
     text: string,
@@ -522,98 +620,22 @@ export class CBOR {
   ): Generator<CborItem> {
     // Resolve up front so invalid CDDL source text throws even when the
     // sequence turns out to be empty.
-    const cddlSchema = resolveCddl(options?.cddl);
-    const preserve = shouldEmitComments(options) || !!options?.preserveAll;
-    let offset = 0;
-    let isFirst = true;
-    while (true) {
-      const {
-        offset: next,
-        hadSeparator,
-        commaOffset,
-      } = skipCDNSeparator(
-        text,
-        offset,
-        options,
-        preserve ? (isFirst ? 'all' : 'after-newline') : 'none'
-      );
-      // Leading comma: comma before the first item (including comma-only input).
-      // Checked before the EOF break so that "," alone is also caught.
-      // Trailing comma is valid per ABNF SOC = S ["," S] and is silently accepted.
-      if (isFirst && commaOffset >= 0) {
-        const msg = 'leading comma in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, commaOffset, options);
-      }
-      if (next >= text.length) break;
-      // Stopped at a comment that should lead the next item: make sure an
-      // item actually follows. If only comments remain, we are done (the
-      // remaining comments belong to no item and are dropped, matching the
-      // behaviour of `preserveComments: false`).
-      if (preserve && isCDNCommentStart(text, next)) {
-        const lookahead = skipCDNSeparator(text, next, options);
-        if (lookahead.offset >= text.length) break;
-      }
-      if (!isFirst && !hadSeparator) {
-        const msg =
-          'CDN sequence items must be separated by whitespace, comma, or comment';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, next, options);
-      }
-      offset = next;
-      let item: CborItem;
-      try {
-        // _skipRS: true causes the tokenizer to treat RS (U+001E, RFC 7464) as
-        // whitespace, preventing it from corrupting string-literal contents via
-        // a global text replacement.
-        item = parseCDN(
-          text,
-          withERefExtension(
-            {
-              ...options,
-              offset,
-              allowTrailing: true,
-              _skipRS: true,
-            } as FromCDNOptions,
-            cddlSchema
-          )
-        );
-      } catch (e) {
-        if (options?.strict !== false) throw e;
-        emitCDNSeqWarning(
-          e instanceof Error ? e.message : String(e),
-          offset,
-          options,
-          true,
-          e instanceof CdnSyntaxError ? e : undefined
-        );
-        break;
-      }
-      yield assertCddl(
-        item,
-        cddlSchema,
-        options?.cddlValidationOptions,
-        options
-      );
-      offset = item.end!;
-      isFirst = false;
-    }
+    const own = ownOptions(options, OPTION_NAMES.fromCDNSeq);
+    const cddl = resolveCddl(own);
+    const items = parseCDNSeq(
+      text,
+      withERefExtension(own, cddl?.schema) ?? {},
+      (warning) => emitCDNSeqWarning(warning, own)
+    );
+    for (const item of items) yield assertCddl(item, cddl, own);
   }
 
   /** Convert a JavaScript value into an AST node. */
   static fromJS(value: unknown, options?: FromJSOptions): CborItem {
-    // Resolved up front (rather than via checkCddl(), which resolves after
-    // conversion) so `options.eRefKeys` can be honored during conversion
-    // itself — see `_fromJS()`'s own doc in `js/fromJS.ts`.
-    const schema = resolveCddl(options?.cddl);
-    const item = _fromJS(value, options, schema);
-    return assertCddl(
-      item,
-      schema,
-      options?.cddlValidationOptions,
-      options,
-      options ?? {}
-    );
+    const own = ownOptions(options, OPTION_NAMES.fromJS);
+    // `options.eRefKeys` needs the schema during conversion itself — see
+    // `_fromJS()`'s own doc in `js/fromJS.ts`.
+    return convertJS(value, own, resolveCddl(own));
   }
 
   /**
@@ -628,6 +650,7 @@ export class CBOR {
    * Lines with no hex content before the comment marker are ignored.
    */
   static fromHexDump(text: string, options?: FromHexDumpOptions): CborItem {
+    const cddl = resolveCddl(options);
     const bytes: number[] = [];
     const uncommented = stripHexDumpComments(text);
     const tokens = uncommented.trim().split(/\s+/).filter(Boolean);
@@ -643,7 +666,8 @@ export class CBOR {
         );
       }
     }
-    return checkCddl(decodeCBOR(new Uint8Array(bytes), options), options);
+    const item = decodeCBOR(new Uint8Array(bytes), options);
+    return assertCddl(item, cddl, options);
   }
 
   // ─── Shortcut API ───────────────────────────────────────────────────────────
@@ -695,14 +719,7 @@ export class CBOR {
     const byteArrays = [...CBOR.fromCDNSeq(text, options)].map((item) =>
       item.toCBOR(options)
     );
-    const total = byteArrays.reduce((s, b) => s + b.length, 0);
-    const result = new Uint8Array(total);
-    let off = 0;
-    for (const b of byteArrays) {
-      result.set(b, off);
-      off += b.length;
-    }
-    return result;
+    return concatBytes(byteArrays);
   }
 
   /**
@@ -742,14 +759,7 @@ export class CBOR {
     const byteArrays = [...CBOR.fromHexDumpSeq(text, options)].map((item) =>
       item.toCBOR(options)
     );
-    const total = byteArrays.reduce((s, b) => s + b.length, 0);
-    const result = new Uint8Array(total);
-    let off = 0;
-    for (const b of byteArrays) {
-      result.set(b, off);
-      off += b.length;
-    }
-    return result;
+    return concatBytes(byteArrays);
   }
 
   /**
@@ -761,9 +771,9 @@ export class CBOR {
    * into `warnings` instead of stopping decoding, while malformed input
    * (e.g. truncated data, hard syntax errors — including a CDN Sequence
    * abandoned after a hard syntax error) is reported via `error`.
-   * Informational hints about optional extensions that aren't registered
-   * (`ParseWarning.hint`) are not treated as violations; they are collected
-   * separately into `hints`.
+   * Informational hints, such as about optional extensions that aren't
+   * registered (`ParseWarning.hint`), are not treated as violations; they are
+   * collected separately into `hints`.
    *
    * @example
    * const result = CBOR.validate(bytes);
@@ -791,7 +801,12 @@ export class CBOR {
     const warnings: (DecodeWarning | ParseWarning)[] = [];
     const hints: ParseWarning[] = [];
     let fatal: ParseWarning | undefined;
-    const schema = resolveCddl(options?.cddl);
+    // A mistake in the options isn't one of the input. Extensions get the
+    // `maxDepth` as it was given, without the default.
+    const maxDepth = options?.maxDepth;
+    maxDepthOf({ maxDepth });
+    const cddl = resolveCddl(options);
+    const schema = cddl?.schema;
     // `cddl` is deliberately not forwarded to the Seq generators (a mismatch
     // must be collected below, not thrown from inside the generator), but
     // `e'...'` still needs to parse as CDN text when a schema is given — see
@@ -802,6 +817,7 @@ export class CBOR {
         ? [createERefExtension(schema), ...(options?.extensions ?? [])]
         : options?.extensions,
       builtinExtensions: options?.builtinExtensions,
+      maxDepth,
       onWarning: (w: DecodeWarning | ParseWarning) => {
         if ('hint' in w && w.hint) {
           hints.push(w);
@@ -816,9 +832,11 @@ export class CBOR {
     };
     const cddlErrors: CddlValidationError[] = [];
     const cddlWarnings: CddlValidationWarning[] = [];
+    const validateOptions = cddl && withItemDepth(cddl, { maxDepth });
     const checkItem = (item: CborItem) => {
-      if (!schema) return;
-      const result = schema.validate(item, options?.cddlValidationOptions);
+      if (!cddl) return;
+      // Not `validateItem()`: the schema can have a `validate()` of its own
+      const result = cddl.schema.validate(item, validateOptions);
       cddlErrors.push(...result.errors);
       if (result.warnings) cddlWarnings.push(...result.warnings);
     };
@@ -994,10 +1012,13 @@ export class CBOR {
       const indent = resolveSpace(arg3);
       if (replacer) {
         // Mirror JSON.stringify: if the replacer drops the root, return undefined.
-        const replaced = _applyReplacer(value, replacer);
+        const methodCache: MethodCache = {};
+        const replaced = withMethodCache(methodCache, () =>
+          _applyReplacer(value, replacer)
+        );
         if (replaced === undefined || replaced === CBOR_OMIT)
           return undefined as unknown as string;
-        return _fromJS(replaced).toCDN(
+        return convertJS(replaced, undefined, undefined, methodCache).toCDN(
           indent !== undefined ? { indent } : undefined
         );
       }
@@ -1006,45 +1027,25 @@ export class CBOR {
       );
     }
     // Options form: also mirror JSON.stringify root-drop semantics.
-    const opts = arg2 as (FromJSOptions & ToCDNOptions) | undefined;
-    // Resolved up front (rather than via checkCddl(), which resolves after
-    // conversion) so `opts.eRefKeys` can be honored during conversion
-    // itself — mirrors `CBOR.fromJS()`; see `_fromJS()`'s own doc.
-    const schema = resolveCddl(opts?.cddl);
-    if (opts?.replacer) {
-      const replaced = _applyReplacer(
-        value,
-        opts.replacer,
-        opts.extensions,
-        opts.undefinedOmits,
-        opts.builtinExtensions
+    const opts = ownOptions(
+      arg2 as (FromJSOptions & ToCDNOptions) | undefined,
+      OPTION_NAMES.fromJS,
+      OPTION_NAMES.toCDN
+    );
+    const cddl = resolveCddl(opts);
+    const replacer = opts?.replacer;
+    if (opts && replacer) {
+      const settings = replacerSettings(opts);
+      const methodCache: MethodCache = {};
+      const replaced = withMethodCache(methodCache, () =>
+        _applyReplacer(value, replacer, settings)
       );
       if (replaced === undefined || replaced === CBOR_OMIT)
         return undefined as unknown as string;
-      const { replacer: _r, ...restFromJS } = opts;
-      const item = _fromJS(
-        replaced,
-        Object.keys(restFromJS).length > 0
-          ? (restFromJS as FromJSOptions)
-          : undefined,
-        schema
-      );
-      return assertCddl(
-        item,
-        schema,
-        opts.cddlValidationOptions,
-        opts,
-        restFromJS as FromJSOptions
-      ).toCDN(opts);
+      const rest = withoutReplacer(opts, settings);
+      return convertJS(replaced, rest, cddl, methodCache).toCDN(opts);
     }
-    const item = _fromJS(value, opts as FromJSOptions | undefined, schema);
-    return assertCddl(
-      item,
-      schema,
-      opts?.cddlValidationOptions,
-      opts,
-      opts ?? {}
-    ).toCDN(opts);
+    return convertJS(value, opts, cddl).toCDN(opts);
   }
 
   /** Normalize a CDN text string by parsing and re-serializing it. */
@@ -1053,64 +1054,39 @@ export class CBOR {
   }
 }
 
+/** The items of a CBOR Sequence, for options that have been checked. */
+function* decodeSeqItems(
+  bytes: Uint8Array,
+  options: FromCBORSeqOptions | undefined,
+  cddl: ResolvedCddl | undefined
+): Generator<CborItem> {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const item = decodeCBOR(bytes, { ...options, offset, allowTrailing: true });
+    yield assertCddl(item, cddl, options);
+    offset = item.end!;
+  }
+}
+
+/** The comments of CDN, without escapes, and what starts with a dash. */
 function stripHexDumpComments(text: string): string {
   let out = '';
   let i = 0;
-
   while (i < text.length) {
-    const ch = text[i];
-    const next = text[i + 1] ?? '';
-
-    if (ch === '-' && next === '-') {
-      i = skipLineComment(text, i + 2);
-      out += ' ';
+    const isDash = text[i] === '—' || text.startsWith('--', i);
+    // Whatever starts a line comment, it ends like one with `#`
+    const marker = isDash ? '#' : commentMarkerAt(text, i);
+    if (marker === undefined) {
+      out += text[i++];
       continue;
     }
-
-    if (ch === '—') {
-      i = skipLineComment(text, i + 1);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '#') {
-      i = skipLineComment(text, i + 1);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      i = skipLineComment(text, i + 2);
-      out += ' ';
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      const end = text.indexOf('*/', i + 2);
-      if (end < 0) throw new SyntaxError('Unterminated comment in hex dump');
-      out += whitespaceLike(text.slice(i, end + 2));
-      i = end + 2;
-      continue;
-    }
-
-    if (ch === '/') {
-      const end = text.indexOf('/', i + 1);
-      if (end < 0) throw new SyntaxError('Unterminated comment in hex dump');
-      out += whitespaceLike(text.slice(i, end + 1));
-      i = end + 1;
-      continue;
-    }
-
-    out += ch;
-    i++;
+    const end = commentEnd(text, i, marker);
+    if (end === -1) throw new SyntaxError('Unterminated comment in hex dump');
+    const isLine = marker === '#' || marker === '//';
+    out += isLine ? ' ' : whitespaceLike(text.slice(i, end));
+    i = end;
   }
-
   return out;
-}
-
-function skipLineComment(text: string, start: number): number {
-  const end = text.indexOf('\n', start);
-  return end < 0 ? text.length : end;
 }
 
 function whitespaceLike(text: string): string {
@@ -1120,128 +1096,14 @@ function whitespaceLike(text: string): string {
 // ─── Module-scope helper ─────────────────────────────────────────────────────
 
 function emitCDNSeqWarning(
-  msg: string,
-  fallbackOffset: number,
-  options: FromCDNSeqOptions | undefined,
-  fatal?: boolean,
-  cause?: CdnSyntaxError
+  warning: ParseWarning,
+  options: FromCDNSeqOptions | undefined
 ): void {
-  const offset = cause?.offset ?? fallbackOffset;
-  const w: ParseWarning = { message: msg, offset };
-  if (fatal) w.fatal = true;
-  if (cause) w.cause = cause;
-  if (cause?.offset !== undefined) {
-    w.line = cause.line;
-    w.column = cause.column;
-    w.endOffset = cause.endOffset;
-  }
-  if (options?.onWarning) options.onWarning(w);
+  if (options?.onWarning) options.onWarning(warning);
   else if (!options?.silent)
-    console.warn(`CDN sequence warning at offset ${offset}: ${msg}`);
-}
-
-/** Whether `text[i]` starts a CDN comment (`#`, `//`, `/* … *\/`, or `/ … /`). */
-function isCDNCommentStart(text: string, i: number): boolean {
-  const ch = text[i];
-  return ch === '#' || ch === '/';
-}
-
-/**
- * CDN sequence の item 間にある空白・コメント・省略可能なカンマを読み飛ばし、
- * 次の item が始まる文字位置と、何らかの separator が存在したかどうかを返す。
- * 未終端のブロックコメントは strict モードでは throw し、
- * strict: false の場合は警告を emit して末尾まで読み飛ばす。
- *
- * `stopAtComments` は `preserveComments` 有効時にコメントを次の item の
- * leading コメントとして残すためのモード:
- * - `'none'`: コメントも読み飛ばす(従来動作)
- * - `'all'`: 最初のコメントで停止する(先頭 item 用)
- * - `'after-newline'`: 改行より後のコメントで停止する。直前 item と同じ行の
- *   コメントはその item の trailing コメントとして既に付与されているため読み飛ばす。
- */
-function skipCDNSeparator(
-  text: string,
-  from: number,
-  options: FromCDNSeqOptions | undefined,
-  stopAtComments: 'none' | 'after-newline' | 'all' = 'none'
-): { offset: number; hadSeparator: boolean; commaOffset: number } {
-  let i = from;
-  let hadSeparator = false;
-  let seenComma = false;
-  let seenNewline = false;
-  let commaOffset = -1;
-  const stopHere = (): boolean =>
-    stopAtComments === 'all' ||
-    (stopAtComments === 'after-newline' && seenNewline);
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\x1e') {
-      hadSeparator = true;
-      i++;
-      continue;
-    }
-    if (ch === '\n') {
-      hadSeparator = true;
-      seenNewline = true;
-      i++;
-      continue;
-    }
-    if (ch === '#') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const nl = text.indexOf('\n', i + 1);
-      i = nl < 0 ? text.length : nl + 1;
-      seenNewline = true;
-      continue;
-    }
-    if (ch === '/' && text[i + 1] === '/') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const nl = text.indexOf('\n', i + 2);
-      i = nl < 0 ? text.length : nl + 1;
-      seenNewline = true;
-      continue;
-    }
-    if (ch === '/' && text[i + 1] === '*') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const end = text.indexOf('*/', i + 2);
-      if (end < 0) {
-        const msg = 'unterminated /* comment in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, i, options, true);
-        i = text.length;
-      } else {
-        if (text.slice(i, end).includes('\n')) seenNewline = true;
-        i = end + 2;
-      }
-      continue;
-    }
-    if (ch === '/' && text[i + 1] !== '/') {
-      hadSeparator = true;
-      if (stopHere()) break;
-      const end = text.indexOf('/', i + 1);
-      if (end < 0) {
-        const msg = 'unterminated / comment in CDN sequence';
-        if (options?.strict !== false) throw new SyntaxError(msg);
-        emitCDNSeqWarning(msg, i, options, true);
-        i = text.length;
-      } else {
-        if (text.slice(i, end).includes('\n')) seenNewline = true;
-        i = end + 1;
-      }
-      continue;
-    }
-    if (ch === ',' && !seenComma) {
-      hadSeparator = true;
-      seenComma = true;
-      commaOffset = i;
-      i++;
-      continue;
-    }
-    break;
-  }
-  return { offset: i, hadSeparator, commaOffset };
+    console.warn(
+      `CDN sequence warning at offset ${warning.offset}: ${warning.message}`
+    );
 }
 
 /** Map JSON.stringify `space` argument to ToCDNOptions.indent. */

@@ -29,7 +29,7 @@ import type { CborItem } from './ast/CborItem';
 // so the main entry loads the CDDL chunks as well. Accepting only compiled
 // schemas would keep the compiler exclusive to the `/cddl` subpath.
 import type { CddlSchema } from './cddl/schema';
-import type { ValidateOptions as CddlValidateOptions } from './cddl/validator';
+import type { ValidateOptions as CddlValidateOptions } from './cddl/validation/options';
 import type { CddlValidationError, CddlValidationWarning } from './cddl/errors';
 
 // ─── Per-item option overrides ─────────────────────────────────────────────────
@@ -411,8 +411,9 @@ export interface ParseWarning {
 
   /**
    * `true` when this entry is an informational hint (e.g. an app-string
-   * prefix matches a known optional extension that isn't registered) rather
-   * than a validity violation. Parsing is unaffected either way, but tooling
+   * prefix matches a known optional extension that isn't registered, or the
+   * encoding indicator of an unresolved literal is ignored) rather than a
+   * validity violation. Parsing is unaffected either way, but tooling
    * that treats `onWarning` calls as failures (see `CBOR.validate()`) should
    * not count these against validity.
    */
@@ -483,12 +484,28 @@ export interface FromCBOROptions {
   builtinExtensions?: CborExtension[] | false;
 
   /**
+   * How many levels deep items may be nested. More is an error, also with
+   * `strict: false`. Every array, map and tag is a level, and so is embedded
+   * CBOR (`<<…>>`). The limit is the same for CBOR, CDN and JavaScript values.
+   *
+   * It keeps input from using up the call stack. With a higher value, all
+   * operations on the item can fail with the error that the JavaScript engine
+   * throws when the call stack is used up (a `RangeError` in most of them); at
+   * how many levels depends on the engine and on the item.
+   * Anything but a non-negative integer is a `RangeError`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
+
+  /**
    * Controls how CBOR validity violations are handled.
    *
    * - `true` (default): violations call `onWarning` and then throw, stopping
    *   decoding immediately.
    * - `false`: recoverable violations call `onWarning` and decoding continues
-   *   with a best-effort interpretation of the data.
+   *   with a best-effort interpretation of the data. Content of tag 24 that would
+   *   lose bytes that way is kept as a byte string.
    *
    * Truly malformed data (e.g. truncated input, reserved AI values) always
    * throws regardless of this setting. Trailing bytes after a successfully
@@ -562,6 +579,14 @@ export interface FromHexDumpOptions {
    * Mirrors `FromCBOROptions.builtinExtensions`.
    */
   builtinExtensions?: CborExtension[] | false;
+
+  /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * Controls how CBOR validity violations are handled during hex-dump decoding.
@@ -673,7 +698,12 @@ export interface FromCDNOptions {
    *
    * - `'cpa999'`: wrap the literal in a `CPA999` tag
    *   (`CborUnresolvedAppExt`) instead of failing. The resulting node
-   *   round-trips through `toCDN()` back to the original notation.
+   *   round-trips through `toCDN()` back to the original notation. It has no
+   *   place for an encoding indicator after the literal (`unk'a'_1`), which is
+   *   ignored with a hint (see `ParseWarning.hint`).
+   *   If there is an extension for the literal, which failed with `strict:
+   *   false` or returned such a node itself, it might read it as something
+   *   else without the indicator: `toCDN()` writes `999(["dt","x"])` then.
    * - `'error'`: throw `SyntaxError` for unknown prefixes.
    * @default 'cpa999'
    */
@@ -732,6 +762,27 @@ export interface FromCDNOptions {
    * @default false
    */
   preserveAll?: boolean;
+
+  /**
+   * How many levels deep items may be nested. More is an error, also with
+   * `strict: false`. Every array, map and tag is a level, and so is embedded
+   * CBOR (`<<…>>`). The limit is the same for CBOR, CDN and JavaScript values.
+   * An app-sequence counts as what it stands for: `t1<<"a">>` is no level.
+   * For the notation itself there is another limit, which is higher.
+   *
+   * `fromCDNSeq()` with `strict: false` reports the error like any other in the
+   * CDN text that it can't go on after: as a warning with `fatal: true`, and
+   * the sequence ends before that item.
+   *
+   * It keeps input from using up the call stack. With a higher value, all
+   * operations on the item can fail with the error that the JavaScript engine
+   * throws when the call stack is used up (a `RangeError` in most of them); at
+   * how many levels depends on the engine and on the item.
+   * Anything but a non-negative integer is a `RangeError`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * Controls how CDN/EDN validity violations are handled.
@@ -807,7 +858,8 @@ export interface FromJSOptions {
 
   /**
    * How to encode integer-valued JS `number`s.
-   * - `'int'`: encode as CborUint / CborNint
+   * - `'int'`: encode as CborUint / CborNint, or as CborFloat if the value is
+   *   outside the range of these, −2^64 … 2^64−1 (e.g. `1e30`)
    * - `'float'`: always encode as CborFloat
    * @default 'int'
    */
@@ -822,15 +874,24 @@ export interface FromJSOptions {
   uint8ArrayAs?: 'bytes' | 'array';
 
   /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`. A value that contains itself is an
+   * error for the same reason.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
+
+  /**
    * Pre-encoding replacer function or key allowlist, applied before the
    * JavaScript value is converted to a CBOR AST node.
    *
-   * - Function: called for every key/value pair (including `MapEntries`
-   *   entries with non-string keys).  Return `CBOR.OMIT` to remove the entry.
+   * - Function: called for every key/value pair (including entries of a
+   *   `MapEntries` or `Map` with non-string keys).  Return `CBOR.OMIT` to remove the entry.
    *   When `undefinedOmits` is `true`, returning `undefined` also removes it.
    * - Array of strings/numbers: allowlist of object keys to include.
-   *   `MapEntries` entries retain all entries; their values are recursively
-   *   filtered.
+   *   A `MapEntries` or `Map` retains all entries; their values are
+   *   recursively filtered.
    *
    * Note: this option is honoured by `fromJS()` and the `CBOR.*` shortcut
    * methods.
@@ -893,9 +954,8 @@ export interface FromJSOptions {
    * and can't resolve).
    *
    * Only applies to a plain object's own properties (`Object.entries()`), not
-   * to a `MapEntries` key, which is preserved exactly as given (a native
-   * `Map` is not currently recognized by `fromJS()` at all — see its own
-   * doc — independent of `eRefKeys`) — a `MapEntries` entry's *value* still
+   * to a key of a `MapEntries` or `Map`, which is preserved exactly as
+   * given — the *value* of such an entry still
    * gets a nested scope when its own key is a string naming a known map
    * property, the same way an ordinary property's value does, so a nested
    * object reached this way still converts correctly; an array element
@@ -950,13 +1010,11 @@ export interface FromJSOptions {
  * doing.
  *
  * Unlike `ItemContext`, a node's `toCDN()` `itemOptions` callback can run
- * more than once for reasons `toJS()`'s never does: `inlineLeafContainers`
- * (and a tag/app-sequence value's own multi-word check) render an entry a
- * second time, at the *same* depth and options, purely to answer a layout
- * question (does it fit on one line? is it multi-word?) before the real
- * render — an existing, deliberate characteristic of `toCDN()` itself (see
- * `serializeContainer` in `cdn/serialize-utils.ts`), not something
- * `itemOptions` introduces. Write this callback as a pure function of
+ * more than once for a reason `toJS()`'s never does: the layout of a
+ * container (does an entry fit on one line? does it show comments?) also
+ * depends on the options of its entries, which are asked for again when they
+ * are needed (see `serializeContainer` in `cdn/serializing/containers.ts`). An
+ * entry is only rendered once, though. Write this callback as a pure function of
  * `item`/`ctx`, the same guidance as `ItemContext`'s own, for the same
  * reason: it must not assume, or count, how many times it runs.
  */
@@ -1306,6 +1364,11 @@ export interface ToCDNOptions {
    * *both* unset keeps the spelling's comments exactly as originally
    * written, since nothing was explicitly requested.
    *
+   * Where comments are emitted, a spelling with comments inside is kept even
+   * without this option (a raw tag stays a raw tag), since `prefix'...'` has
+   * no place for them. An app-sequence is then also kept if an option such as
+   * `preserveByteString: false` would otherwise rewrite it.
+   *
    * Named after `app-prefix` (§6.1 of draft-ietf-cbor-edn-literals-27; e.g.
    * `dt`, `DT`, `ip`, `IP`), the identifier that `app-string`/`app-sequence`
    * notation is built from. The raw tag literal case is still covered: it's
@@ -1359,6 +1422,11 @@ export interface ToCDNOptions {
    * to `'app-extension'`, keeps that round-trip. Explicitly requesting
    * `'decimal'` or `'hex'` opts out of it and reformats the value like any
    * other float, since that's the point of asking for a different format.
+   *
+   * Leaving it unset also writes a NaN whose payload or sign `NaN` can't
+   * express as `float'...'` (e.g. `float'7f82'`), unless `appPrefix` is
+   * `false`, or the options that the value was read with leave out the `float`
+   * extension. An explicit `'decimal'` or `'hex'` writes `NaN` for it.
    * @default 'decimal'
    */
   floatFormat?: 'decimal' | 'hex' | 'app-extension';
@@ -1431,6 +1499,9 @@ export interface ToCDNOptions {
    * characters. Has no effect on values that did not originate from a CDN
    * concatenation, and only takes effect when `indent` enables
    * pretty-printing (single-line output joins the parts into one literal).
+   *
+   * Where comments are emitted, a chain with comments between its parts is
+   * kept even without this option.
    *
    * Also applies within an elision (`...`, §5.2 of
    * draft-ietf-cbor-edn-literals-27): a `+`-joined fragment on either side of
@@ -1630,8 +1701,16 @@ export interface CborComment {
    * line as the node it's attached to — e.g. `/ protected / << ... >>` in an
    * RFC 9052-style annotated array, as opposed to a comment on its own line
    * above the value. `toCDN()` renders these as an inline prefix on the
-   * value's own line instead of a separate line above it. `undefined` for
-   * `trailing`/`dangling` comments, where it doesn't apply.
+   * value's own line instead of a separate line above it.
+   *
+   * Also `true` for a `dangling` comment inside a concatenated text string
+   * that ends the source line of whatever precedes it (`"a" + // note`,
+   * `"a" /* note *\/ +`), as opposed to one starting a line between two parts.
+   * `toCDN()` keeps such a comment at the end of the line.
+   *
+   * `false` for a `trailing` comment on a later line than the end of a text or
+   * sequence's last item, which is put on a line of its own again. `undefined`
+   * for every other `trailing`/`dangling` comment, where it doesn't apply.
    */
   sameLine?: boolean;
 }
@@ -1666,6 +1745,14 @@ export interface ValidateOptions {
    * Mirrors `FromCBOROptions.builtinExtensions`.
    */
   builtinExtensions?: CborExtension[] | false;
+
+  /**
+   * How many levels deep items may be nested.
+   * Mirrors `FromCBOROptions.maxDepth`.
+   *
+   * @default 512
+   */
+  maxDepth?: number;
 
   /**
    * How to handle unrecognised app-extension identifiers.
@@ -1723,7 +1810,7 @@ export interface ValidateResult {
   /**
    * Informational hints (`ParseWarning.hint`) encountered while parsing,
    * e.g. an app-string prefix that matches a known optional extension which
-   * isn't registered. Hints never affect `valid`; they are collected here so
+   * isn't registered, or an ignored encoding indicator (`unk'a'_1`). Hints never affect `valid`; they are collected here so
    * tooling can still surface them.
    */
   hints: ParseWarning[];

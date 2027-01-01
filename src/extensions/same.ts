@@ -26,12 +26,7 @@
 
 import type { CborExtension } from './types';
 import type { CborItem } from '../ast/CborItem';
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
+import { bytesEqual } from '../utils/bytes';
 
 /**
  * Extension object for `same<<...>>`.

@@ -1,4 +1,9 @@
-import type { ToCDNOptions, ToCBOROptions, ToJSOptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToCBOROptions,
+  ToJSOptions,
+} from '../types';
 import {
   CborItem,
   needsItemDispatch,
@@ -8,10 +13,11 @@ import {
 } from './CborItem';
 import type { Occurrence, CdnOverrideTrackerBox } from './CborItem';
 import type { CborWriter } from '../cbor/encode';
-import {
-  isMultiWordRenderedLiteral,
-  resolveIndent,
-} from '../cdn/serialize-utils';
+import { isAsParsed, isStaleSource } from './source-check';
+import { isReadableSource } from './without-float';
+import type { RenderedCdn } from '../cdn/serializing/comments';
+import { resolveIndent } from '../cdn/serializing/layout';
+import { isMultiWordRenderedLiteral } from '../cdn/serializing/multiWord';
 
 /**
  * Wraps a resolved app-sequence result and preserves the original EDN source
@@ -58,6 +64,9 @@ import {
  * call is nested inside, never a sibling reached only through shared
  * top-level `options`.
  *
+ * If the inner item was changed after parsing, the source no longer applies,
+ * and the item is rendered as it is now.
+ *
  * CBOR encoding and JS conversion always delegate to the inner item so the
  * wrapper is fully transparent for those operations.
  */
@@ -82,7 +91,7 @@ export class CborAppSeqResult extends CborItem {
    * it as multi-word — but the *actual* rendering is the preserved
    * `ilbs<<...>>` app-sequence spelling, where that chunk appears as a
    * `h'...'` literal, never as decoded text; the semantic prediction and
-   * the real output disagree. Tokenizing `this._toCDN()` directly sees
+   * the real output disagree. Tokenizing the output itself sees
    * whichever one actually happens: the preserved `ednSource` verbatim
    * (`isMultiWordRenderedLiteral` peels the `prefix<<...>>` wrapper and
    * checks each item under the loose rule, same as `<<...>>` — a
@@ -95,15 +104,64 @@ export class CborAppSeqResult extends CborItem {
    * `s.includes('\n')` check picks up independently either way).
    */
   override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    strict = true,
-    path?: readonly unknown[]
+    _options: ToCDNOptions | undefined,
+    strict: boolean,
+    rendered: string
   ): boolean {
-    return isMultiWordRenderedLiteral(this._toCDN(options, 0, path), strict);
+    return isMultiWordRenderedLiteral(rendered, strict);
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
     this.inner._encode(writer, options);
+  }
+
+  /**
+   * @internal
+   * Whether to write the source, unless an `itemOptions` callback objects.
+   */
+  _sourceEligible(options: ToCDNOptions | undefined): boolean {
+    return (
+      options?.appPrefix !== false &&
+      (options?.encodingIndicators ?? 'auto') === 'auto' &&
+      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource)) &&
+      !isStaleSource(this, this.ednSource) &&
+      isReadableSource(options, this, this.ednSource) &&
+      isAsParsed(this)
+    );
+  }
+
+  /** The comments left to write if `inner` is written instead of the source. */
+  private _commentsAroundInner(
+    unwrittenInInner: readonly CborComment[]
+  ): readonly CborComment[] {
+    return [
+      ...(this.inner.comments?.leading ?? []),
+      ...unwrittenInInner,
+      ...(this.inner.comments?.trailing ?? []),
+      ...(this.comments?.dangling ?? []),
+    ].sort((a, b) => a.start - b.start);
+  }
+
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = this._commentsAroundInner(
+      this.inner._unwrittenComments(options)
+    );
+    return comments.length > 0 && this._sourceEligible(options) ? [] : comments;
+  }
+
+  /** `_unwrittenComments()` assumes that no callback objects. */
+  override _mayLeaveComments(options: ToCDNOptions | undefined): boolean {
+    if (!needsCdnItemDispatch(options)) return false;
+    // `inner` may get other options, so its own source doesn't count
+    const { inner } = this;
+    return (
+      inner._mayLeaveComments(options) ||
+      this._commentsAroundInner(
+        inner._holdsComments ? [] : (inner.comments?.dangling ?? [])
+      ).length > 0
+    );
   }
 
   _toCDN(
@@ -111,22 +169,43 @@ export class CborAppSeqResult extends CborItem {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    const mode = options?.encodingIndicators ?? 'auto';
-    const sourceEligible =
-      options?.appPrefix !== false &&
-      mode === 'auto' &&
-      (resolveIndent(options) !== null || !/[\r\n]/.test(this.ednSource));
-    if (!sourceEligible)
+    return this._render(options, depth, path).text;
+  }
+
+  override _render(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn {
+    const inner = this._renderInner(options, depth, path);
+    return inner
+      ? {
+          text: inner.text,
+          unwritten: this._commentsAroundInner(inner.unwritten),
+        }
+      : {
+          text: this.ednSource,
+          unwritten: [],
+        };
+  }
+
+  /** `inner`, or `undefined` if the source is to be written. */
+  private _renderInner(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn | undefined {
+    if (!this._sourceEligible(options))
       // Transparent wrapper — the inner item shares this wrapper's own path
       // (see CdnItemContext.path) and gets its own itemOptions resolved
       // against it (`_resolveCdnOptions` is a no-op when itemOptions isn't
       // in play, so this is always safe to call).
-      return this.inner._toCDN(
+      return this.inner._render(
         this.inner._resolveCdnOptions(options, path ?? [], { parent: this }),
         depth,
         path
       );
-    if (!needsCdnItemDispatch(options)) return this.ednSource;
+    if (!needsCdnItemDispatch(options)) return undefined;
     // itemOptions is configured, so some descendant *could* override
     // something the verbatim source doesn't reflect — but "undefined
     // everywhere = no change" must still hold. Render through the normal
@@ -154,13 +233,13 @@ export class CborAppSeqResult extends CborItem {
       ...options,
       [CDN_OVERRIDE_TRACKER]: tracker,
     };
-    const rendered = this.inner._toCDN(
+    const rendered = this.inner._render(
       this.inner._resolveCdnOptions(tracked, path ?? [], { parent: this }),
       depth,
       path
     );
     if (tracker.applied && ancestorTracker) ancestorTracker.applied = true;
-    return tracker.applied ? rendered : this.ednSource;
+    return tracker.applied ? rendered : undefined;
   }
 
   _toJS(

@@ -1,5 +1,17 @@
-import type { ToCDNOptions, ToJSOptions, ToCBOROptions } from '../types';
+import type {
+  CborComment,
+  ToCDNOptions,
+  ToJSOptions,
+  ToCBOROptions,
+} from '../types';
 import { CborItem } from './CborItem';
+import { canWritePrefix, unreadableFor } from './without-float';
+import {
+  HiddenValue,
+  copyBytes,
+  matchesAt,
+  type BytesCopy,
+} from './source-check';
 import { MT_BYTES } from '../cbor/constants';
 import {
   writeHeadTo,
@@ -7,19 +19,25 @@ import {
   type EncodingWidth,
 } from '../cbor/encode';
 import {
-  serializeBytes,
-  isMultiWordByteString,
+  commentsOutsideGaps,
+  danglingCommentsByGap,
+  shouldEmitComments,
+  keepingCommentedParts,
+  resolveCommentStyle,
+} from '../cdn/serializing/comments';
+import {
   resolveEiSuffix,
+  canonicalEncodingWidth,
+} from '../cdn/serializing/indicators';
+import {
   resolveIndent,
   joinConcatParts,
   joinAppSeqParts,
-  canonicalEncodingWidth,
-  stripByteLiteralComments,
-  danglingCommentsByGap,
-  shouldEmitComments,
-  resolveCommentStyle,
-  type ByteCommentSyntax,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/layout';
+import { stripByteLiteralComments } from '../cdn/serializing/literalComments';
+import { serializeBytes } from '../cdn/serializing/literals';
+import { isMultiWordByteString } from '../cdn/serializing/multiWord';
+import type { ByteCommentSyntax } from '../utils/comments';
 
 /**
  * A preserved literal source, with any embedded comment stripped unless
@@ -42,6 +60,29 @@ function preservedSource(
   if (shouldEmitComments(options) || commentSyntax === undefined) return source;
   return stripByteLiteralComments(source, commentSyntax);
 }
+
+/** An encoding indicator at the end of an `ednSource`. */
+const INDICATOR_RE = /_[0-7i]$/;
+
+/** For each `ednEncoding` whose literals need an extension to be read. */
+export const BASE32_PREFIXES: {
+  readonly [encoding: string]: string | undefined;
+} = { base32: 'b32', base32hex: 'h32' };
+
+/** The library reads h'...', b64'...' and '...' by itself. */
+export function isLibraryLiteral(source: string): boolean {
+  return /^(?:h|b64)?['`]/.test(source);
+}
+
+/** For a literal that has the same bytes whatever indicator it has. */
+export const ANY_INDICATOR = Symbol('anyIndicator');
+
+/**
+ * The encoding indicator that the literal in `ednSource` was read with, or
+ * `''`. Extensions are told that, so it may have other bytes with another one.
+ * Only set for a `prefix'...'` from the input.
+ */
+const sourceIndicator = new HiddenValue<string | typeof ANY_INDICATOR>();
 
 /** One part of a byte string parsed from a CDN `+` concatenation chain. */
 export interface CborByteStringPart {
@@ -83,6 +124,11 @@ export class CborByteString extends CborItem {
   readonly ednCommentSyntax: ByteCommentSyntax | undefined;
   /** Part boundaries of the original `+` concatenation chain, if any. */
   readonly ednParts: readonly CborByteStringPart[] | undefined;
+  /**
+   * @internal
+   * The bytes that `ednSource`/`ednParts` were given for. Not enumerable.
+   */
+  declare readonly _sourceBytes?: BytesCopy;
 
   constructor(
     value: Uint8Array,
@@ -101,6 +147,93 @@ export class CborByteString extends CborItem {
     this.ednSource = options?.ednSource;
     this.ednCommentSyntax = options?.ednCommentSyntax;
     this.ednParts = options?.ednParts;
+    if (this.ednSource !== undefined || this.ednParts !== undefined)
+      Object.defineProperty(this, '_sourceBytes', { value: copyBytes(value) });
+  }
+
+  /**
+   * @internal
+   * To be called if `ednSource` is for a literal that had this `indicator`.
+   * Returns `false` if it is known to be for one with another indicator, as
+   * this is in the result of another call, too.
+   */
+  _addSourceIndicator(indicator: string): boolean {
+    const known = sourceIndicator.get(this);
+    if (known === undefined) this._setSourceIndicator(indicator);
+    return known === undefined || known === indicator;
+  }
+
+  /** @internal The same for one that is only in this result. */
+  _setSourceIndicator(indicator: string | typeof ANY_INDICATOR): void {
+    sourceIndicator.set(this, indicator);
+  }
+
+  /**
+   * @internal
+   * `ednSource`, unless the contents of `value` were changed since.
+   */
+  get _currentSource(): string | undefined {
+    return this._hasSameLength && this._isUnchanged(this.value, 0)
+      ? this.ednSource
+      : undefined;
+  }
+
+  /**
+   * `_currentSource` without its indicator, if it can have `suffix` instead:
+   * `own'x'_2` of an extension may have other bytes than `own'x'`.
+   */
+  private _literalWith(
+    suffix: string,
+    options: ToCDNOptions | undefined
+  ): string | undefined {
+    const source = this._currentSource;
+    if (source === undefined) return undefined;
+    const isOwn = isLibraryLiteral(source);
+    const sources = unreadableFor(options)?.sources;
+    if (!isOwn && sources?.has(this, source) === false) return undefined;
+    const indicator =
+      sources?.indicatorOf(this) ??
+      sourceIndicator.get(this) ??
+      (isOwn ? ANY_INDICATOR : (INDICATOR_RE.exec(source)?.[0] ?? ''));
+    return indicator === ANY_INDICATOR || indicator === suffix
+      ? source.replace(INDICATOR_RE, '')
+      : undefined;
+  }
+
+  /**
+   * @internal
+   * `ednParts` if there is more than one, with their bytes taken from `value`
+   * as it is now, and without the source of those that were changed.
+   */
+  get _currentParts(): readonly CborByteStringPart[] | undefined {
+    const parts = this.ednParts;
+    if (parts === undefined || parts.length < 2) return undefined;
+    // Where the parts begin and end is only known for the original length
+    if (!this._hasSameLength) return undefined;
+    let offset = 0;
+    const current = parts.map((part) => {
+      const start = offset;
+      offset += part.bytes.length;
+      const bytes = this.value.subarray(start, offset);
+      return this._isUnchanged(bytes, start)
+        ? { ...part, bytes }
+        : { ...part, bytes, source: undefined };
+    });
+    return offset === this.value.length ? current : undefined;
+  }
+
+  /**
+   * @internal
+   * `value` can get shorter or longer, if its `ArrayBuffer` is resizable.
+   */
+  get _hasSameLength(): boolean {
+    return this._sourceBytes?.length === this.value.length;
+  }
+
+  /** @internal Whether `bytes`, a part of `value`, are the original ones. */
+  _isUnchanged(bytes: Uint8Array, offset: number): boolean {
+    const copy = this._sourceBytes;
+    return copy !== undefined && matchesAt(bytes, copy, offset);
   }
 
   /**
@@ -118,11 +251,7 @@ export class CborByteString extends CborItem {
    * needed here at all now — it's accepted purely for interface
    * consistency with the base class.
    */
-  override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
-  ): boolean {
+  override _isMultiWordText(options: ToCDNOptions | undefined): boolean {
     return isMultiWordByteString(this.value, options?.sqstr);
   }
 
@@ -131,26 +260,47 @@ export class CborByteString extends CborItem {
     writer.writeBytes(this.value);
   }
 
+  /** Those between the parts are written there. */
+  override _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const comments = super._unwrittenComments(options);
+    return comments.length === 0
+      ? comments
+      : commentsOutsideGaps(comments, this._currentParts);
+  }
+
+  /**
+   * @internal
+   * The comments that are lost when only the bytes of this are shown, as one
+   * literal or one for each of the parts: any but those between the parts.
+   */
+  get _commentsNotInGaps(): readonly CborComment[] {
+    const dangling = this.comments?.dangling;
+    return dangling?.length
+      ? commentsOutsideGaps(dangling, this._currentParts)
+      : [];
+  }
+
   _toCDN(
     options: ToCDNOptions | undefined,
     _depth: number,
     _path?: readonly unknown[]
   ): string {
+    options = keepingCommentedParts(options, !!this.comments?.dangling?.length);
     const indentStr = resolveIndent(options);
-    if (
-      options?.preserveConcatenation &&
-      // Preserved concatenation is a layout feature; single-line mode joins
-      // the parts into one literal instead.
-      indentStr !== null &&
-      this.ednParts !== undefined &&
-      this.ednParts.length > 1
-    ) {
+    // Preserved concatenation is a layout feature; single-line mode joins
+    // the parts into one literal instead.
+    const parts =
+      options?.preserveConcatenation && indentStr !== null
+        ? this._currentParts
+        : undefined;
+    if (parts !== undefined) {
       const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
         canonicalEncodingWidth(BigInt(this.value.length))
       );
-      let encoding = options?.bstrEncoding ?? this.ednEncoding;
-      if (options?.appPrefix === false && encoding !== 'hex') encoding = 'hex';
-      const literals = this.ednParts.map((part) => {
+      const encoding = this._encodingFor(options);
+      const literals = parts.map((part) => {
         const source = options?.preserveByteString
           ? preservedSource(part.source, options, part.commentSyntax)
           : undefined;
@@ -161,7 +311,7 @@ export class CborByteString extends CborItem {
       const midComments = shouldEmitComments(options)
         ? danglingCommentsByGap(
             this.comments?.dangling,
-            this.ednParts,
+            parts,
             resolveCommentStyle(options)
           )
         : undefined;
@@ -178,34 +328,47 @@ export class CborByteString extends CborItem {
       literals[literals.length - 1] += suffix;
       return joinConcatParts(literals, indentStr, _depth, midComments);
     }
-    const preservedWhole = options?.preserveByteString
-      ? preservedSource(this.ednSource, options, this.ednCommentSyntax)
+    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(BigInt(this.value.length))
+    );
+    const literal = options?.preserveByteString
+      ? this._literalWith(suffix, options)
       : undefined;
+    const preservedWhole = preservedSource(
+      literal,
+      options,
+      this.ednCommentSyntax
+    );
     if (
       preservedWhole !== undefined &&
       // In single-line mode a spelling that spans multiple lines (e.g. a
       // byte string with an interior line comment that survived stripping,
       // or a genuine interior line break) cannot be re-emitted.
       (indentStr !== null || !/[\r\n]/.test(preservedWhole))
-    ) {
-      // App-string byte strings (e.g. b32'...'_1) embed the EI inside ednSource.
-      // Regular byte strings (h'...', b64'...') store EI separately in encodingWidth.
-      if (/_[0-3i]$/.test(preservedWhole)) {
-        const mode = options?.encodingIndicators ?? 'auto';
-        if (mode === 'never') return preservedWhole.replace(/_[0-3i]$/, '');
-        return preservedWhole; // 'auto' or 'always': EI already present
-      }
-      const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(BigInt(this.value.length))
-      );
+    )
       return preservedWhole + suffix;
-    }
-    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(BigInt(this.value.length))
-    );
-    let encoding = options?.bstrEncoding ?? this.ednEncoding;
-    if (options?.appPrefix === false && encoding !== 'hex') encoding = 'hex';
+    const isRefused =
+      !!options?.preserveByteString &&
+      literal === undefined &&
+      this._currentSource !== undefined;
+    const encoding = this._encodingFor(options, isRefused);
     return serializeBytes(this.value, encoding, options?.sqstr) + suffix;
+  }
+
+  /**
+   * `isRefused` if this was the literal of an extension, which can't be written
+   * again. One of another extension may not be readable either.
+   */
+  private _encodingFor(
+    options: ToCDNOptions | undefined,
+    isRefused = false
+  ): CborByteString['ednEncoding'] {
+    if (options?.appPrefix === false) return 'hex';
+    if (options?.bstrEncoding) return options.bstrEncoding;
+    const prefix = BASE32_PREFIXES[this.ednEncoding];
+    return prefix && (isRefused || !canWritePrefix(options, prefix))
+      ? 'hex'
+      : this.ednEncoding;
   }
 
   _toJS(_options?: ToJSOptions): unknown {

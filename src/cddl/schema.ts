@@ -11,9 +11,12 @@ import { parseCDDL } from './parser';
 import { getPreludeRules } from './prelude';
 import { formatCddl, type CddlFormatOptions } from './writer';
 import type { CddlComment } from './tokenizer';
-import { validateItem, type ValidateOptions } from './validator';
+import { validateItem } from './validator';
+import { settledOptions, type ValidateOptions } from './validation/options';
+import { typeOfEntry } from './validation/rules';
 import { CborItem } from '../ast/CborItem';
 import { decodeCBOR } from '../cbor/decoder';
+import { OPTION_NAMES, ownOptions } from '../utils/options';
 import { parseCDN } from '../cdn/parser';
 import {
   CddlSemanticError,
@@ -96,7 +99,7 @@ export class CddlSchema {
    */
   format(options?: CddlFormatOptions): string {
     return formatCddl(this.ast, {
-      ...options,
+      ...ownOptions(options, OPTION_NAMES.cddlFormat),
       source: this.source,
       comments: this.comments,
     });
@@ -132,13 +135,14 @@ export class CddlSchema {
     input: CborItem | Uint8Array | string,
     options?: ValidateOptions
   ): ValidationResult {
+    const settled = settledOptions(options);
     const item =
       input instanceof CborItem
         ? input
         : typeof input === 'string'
           ? parseCDN(input)
           : decodeCBOR(input);
-    return validateItem(this, item, options);
+    return validateItem(this, item, settled);
   }
 }
 
@@ -231,7 +235,7 @@ export function compile(text: string, options?: CompileOptions): CddlSchema {
   // The first rule is the root of the data model, and "there is no way to
   // use a group as a root -- it must be a type" (RFC 8610 §2.2.4).
   const root = rules[0];
-  if (root && !isTypeBody(root.body))
+  if (root && !typeOfEntry(root.body))
     warnings.push({
       code: 'invalid-root',
       message: `the first rule '${root.name}' is the root of the data model and must define a type, not a group (RFC 8610 §2.2.4)`,
@@ -244,23 +248,6 @@ export function compile(text: string, options?: CompileOptions): CddlSchema {
 
   // An empty model has no root; `no-rules` was already reported above.
   return new CddlSchema(text, comments, rules, table, root, warnings);
-}
-
-/**
- * Whether a rule body is usable as a type: a plain entry (no occurrence, no
- * member key), or a parenthesized group that reduces to one such entry.
- * A trailing comma makes a parenthesized expression a group — `(int,)` is
- * never a parenthesized type.
- */
-function isTypeBody(entry: CddlGroupEntry): boolean {
-  if (entry.kind === 'entry') return !entry.occur && !entry.memberKey;
-  if (entry.occur || entry.group.trailingComma) return false;
-  const { choices } = entry.group;
-  return (
-    choices.length === 1 &&
-    choices[0]!.length === 1 &&
-    isTypeBody(choices[0]![0]!)
-  );
 }
 
 // ─── AST walk ─────────────────────────────────────────────────────────────────

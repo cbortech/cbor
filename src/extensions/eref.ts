@@ -63,31 +63,39 @@ import { CborMap } from '../ast/CborMap';
 import { CborTag } from '../ast/CborTag';
 import { CborByteString } from '../ast/CborByteString';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
-import { decodeCBOR } from '../cbor/decoder';
+import { decodeCBOR, enterContainer } from '../cbor/decoder';
+import { canWriteRef } from '../ast/without-float';
+import { eRefNames } from './erefNames';
 import type { EncodingWidth } from '../cbor/encode';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  escapeAppString,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { escapeAppString } from '../cdn/serializing/literals';
 import { getERefTables } from '../cddl/eref';
 import type { CddlSchema } from '../cddl/schema';
 import type { CddlType, CddlType1 } from '../cddl/ast';
 import {
   itemMatchesType,
-  mapGroupsOfType,
-  plainTextMemberKeys,
   traceMapGroup,
-  type CddlEnv,
-  type MapGroupTarget,
-  type MapMember,
-  type ValidateOptions,
+  validateItem,
 } from '../cddl/validator';
+import type { CddlEnv } from '../cddl/validation/context';
+import {
+  mapGroupsOfTypes,
+  plainTextMemberKeys,
+} from '../cddl/validation/mapGroups';
+import type { MapMember } from '../cddl/validation/maps';
+import {
+  settledOptions,
+  type TagTracing,
+  type ValidateOptions,
+} from '../cddl/validation/options';
 import {
   NO_POSITION,
   arrayScopeOfType,
   enumNameOfType,
-  matchingArrayAlternatives,
+  matchingElementTypes,
   mergeTypes,
   memberKeyName,
   resolveElementPosition,
@@ -97,10 +105,12 @@ import {
   scopeNameToValue,
   resolvesGloballyTo,
   typeAlternatives,
+  type ERefArrayScope,
   type ERefPosition,
 } from '../cddl/eRefScope';
+import { bytesEqual } from '../utils/bytes';
 
-export const PREFIX_EREF = 'e';
+const PREFIX_EREF = 'e';
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
 
@@ -124,12 +134,27 @@ function eRefJsObjectKey(
   node: CborERefUint | CborERefNint,
   options: ToJSOptions | undefined
 ): string | undefined {
+  // Default true: this key only exists in the first place because a schema
+  // named it, so `eRefKeys` unset means "use the name" — unless `jsKey` says
+  // `fromJS()` couldn't convert that name back here.
   if (options?.eRefKeys === false) return node.value.toString();
   if (node.jsKey) return node.refName;
   // Not object-eligible under 'auto' (so the map falls back to MapEntries
   // with the integer key intact); an explicit `mapAs: 'object'` gets the
   // same numeric property name a plain integer key would.
   return options?.mapAs === 'object' ? node.value.toString() : undefined;
+}
+
+/** `e'name'` with the indicator that `options` ask for; `argument` is CBOR's. */
+function eRefLiteral(
+  node: CborERefUint | CborERefNint,
+  argument: bigint,
+  options: ToCDNOptions | undefined
+): string {
+  const suffix = resolveEiSuffix(options, node.encodingWidth, () =>
+    canonicalEncodingWidth(argument)
+  );
+  return `${PREFIX_EREF}${escapeAppString(node.refName)}${suffix}`;
 }
 
 /**
@@ -157,17 +182,12 @@ export class CborERefUint extends CborUint {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(this.value)
-    );
-    return `${PREFIX_EREF}${escapeAppString(this.refName)}${suffix}`;
+    if (options?.appPrefix === false || !canWriteRef(options, this))
+      return super._toCDN(options, depth, path);
+    return eRefLiteral(this, this.value, options);
   }
 
   override _jsObjectKey(options: ToJSOptions | undefined): string | undefined {
-    // Default true: this key only exists in the first place because a
-    // schema named it, so `eRefKeys` unset means "use the name" — unless
-    // `jsKey` says `fromJS()` couldn't convert that name back here.
     return eRefJsObjectKey(this, options);
   }
 }
@@ -197,19 +217,25 @@ export class CborERefNint extends CborNint {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const suffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(this.argument)
-    );
-    return `${PREFIX_EREF}${escapeAppString(this.refName)}${suffix}`;
+    if (options?.appPrefix === false || !canWriteRef(options, this))
+      return super._toCDN(options, depth, path);
+    return eRefLiteral(this, this.argument, options);
   }
 
   override _jsObjectKey(options: ToJSOptions | undefined): string | undefined {
-    // Default true: this key only exists in the first place because a
-    // schema named it, so `eRefKeys` unset means "use the name" — unless
-    // `jsKey` says `fromJS()` couldn't convert that name back here.
     return eRefJsObjectKey(this, options);
   }
+}
+
+/** The node for an integer `value` of either sign that is called `refName`. */
+export function createERefNode(
+  value: bigint,
+  refName: string,
+  options?: ERefNodeOptions
+): CborERefUint | CborERefNint {
+  return value >= 0n
+    ? new CborERefUint(value, refName, options)
+    : new CborERefNint(value, refName, options);
 }
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
@@ -227,7 +253,7 @@ export class CborERefNint extends CborNint {
  */
 export function createERefExtension(schema: CddlSchema): CborExtension {
   const tables = getERefTables(schema);
-  return {
+  const extension: CborExtension = {
     appStringPrefixes: [PREFIX_EREF],
     parseAppString(_prefix: string, content: string): CborItem {
       const value = tables.byName.get(content);
@@ -239,11 +265,11 @@ export function createERefExtension(schema: CddlSchema): CborExtension {
             `constant is not currently supported)`;
         throw new SyntaxError(msg);
       }
-      return value >= 0n
-        ? new CborERefUint(value, content)
-        : new CborERefNint(value, content);
+      return createERefNode(value, content);
     },
   };
+  eRefNames.set(extension, tables.byName);
+  return extension;
 }
 
 // ─── Post-validation annotation ────────────────────────────────────────────────
@@ -315,6 +341,9 @@ export function createERefExtension(schema: CddlSchema): CborExtension {
  * field is ignored; the inner decode is always strict, and content that
  * doesn't decode that way is simply left as its bytes.
  *
+ * `passedOn` is what validation reported for `item` (`TagTracing.passedOn`);
+ * without it, `item` is validated again to find out.
+ *
  * Mutates `item` (and its descendants) in place; call only on a tree the
  * caller exclusively owns and has not yet handed to anyone else — this is
  * exactly the state a freshly decoded/parsed/constructed item is in right
@@ -325,10 +354,15 @@ export function annotateERefKeys(
   item: CborItem,
   schema: CddlSchema,
   ruleOrOptions?: string | ValidateOptions,
-  decodeOptions?: Pick<FromCBOROptions, 'extensions' | 'builtinExtensions'>
+  decodeOptions?: Pick<
+    FromCBOROptions,
+    'extensions' | 'builtinExtensions' | 'maxDepth'
+  >,
+  passedOn?: boolean
 ): void {
-  const options =
-    typeof ruleOrOptions === 'string' ? { rule: ruleOrOptions } : ruleOrOptions;
+  const options = settledOptions(
+    typeof ruleOrOptions === 'string' ? { rule: ruleOrOptions } : ruleOrOptions
+  );
   const ruleName = options?.rule ?? schema.root?.name;
   const candidates = ruleName
     ? [{ type: ruleRefType(ruleName), env: undefined }]
@@ -341,12 +375,25 @@ export function annotateERefKeys(
       decodeOptions: {
         extensions: decodeOptions?.extensions,
         builtinExtensions: decodeOptions?.builtinExtensions,
+        maxDepth: decodeOptions?.maxDepth,
       },
+      passOn: passedOn ?? isPassedOn(item, schema, options),
       seen: new WeakSet(),
     },
     candidates,
-    resolveRootPosition(schema, options?.rule)
+    resolveRootPosition(schema, options?.rule),
+    0
   );
+}
+
+function isPassedOn(
+  item: CborItem,
+  schema: CddlSchema,
+  options: ValidateOptions | undefined
+): boolean {
+  const tracing: TagTracing = { trail: [] };
+  validateItem(schema, item, options, tracing);
+  return tracing.passedOn ?? false;
 }
 
 interface AnnotateContext {
@@ -354,6 +401,11 @@ interface AnnotateContext {
   readonly options: ValidateOptions | undefined;
   /** Forwarded to each embedded-content decode (see `annotateERefKeys()`). */
   readonly decodeOptions: FromCBOROptions;
+  /**
+   * Whether validation had to pass on map entries. If not, whatever `item`
+   * could match only by doing so is not what governed it.
+   */
+  readonly passOn: boolean;
   readonly seen: WeakSet<CborItem>;
 }
 
@@ -378,7 +430,8 @@ function walkAnnotate(
   item: CborItem,
   ctx: AnnotateContext,
   candidates: Candidates | undefined,
-  jsPos: ERefPosition
+  jsPos: ERefPosition,
+  depth: number
 ): CborItem | undefined {
   if (ctx.seen.has(item)) return undefined;
   ctx.seen.add(item);
@@ -398,13 +451,9 @@ function walkAnnotate(
         members && members.every((m) => m !== false)
           ? (members as MapMember[])
           : undefined;
-      const keyValue =
-        key instanceof CborUint || key instanceof CborNint
-          ? key.value
-          : undefined;
       const name =
-        owners && keyValue !== undefined
-          ? agreedName(schema, owners, keyValue, traced!.plainNames)
+        owners && isInteger(key)
+          ? agreedName(schema, owners, key.value, traced!.plainNames)
           : undefined;
       const keyReplacement = eRefKeyFor(key, schema, name, jsNames);
       if (keyReplacement) entry[0] = keyReplacement;
@@ -421,12 +470,13 @@ function walkAnnotate(
         jsScope && jsIdentifier !== undefined
           ? resolveNestedPosition(schema, jsScope, jsIdentifier, false)
           : NO_POSITION;
-      walkAnnotate(entry[0], ctx, undefined, NO_POSITION);
+      walkAnnotate(entry[0], ctx, undefined, NO_POSITION, depth + 1);
       const expanded = walkAnnotate(
         entry[1],
         ctx,
         owners?.map((o) => ({ type: o.type, env: o.env })),
-        jsNested
+        jsNested,
+        depth + 1
       );
       if (expanded) entry[1] = expanded;
     });
@@ -438,21 +488,10 @@ function walkAnnotate(
     // data actually satisfies; for `jsPos`, by length alone, the same way
     // `fromJS()` itself positions them.
     const { items } = item;
-    const length = items.length;
-    const alternatives = candidates
-      ? arrayAlternatives(ctx, candidates, items)
+    const elementTypes = candidates
+      ? elementCandidates(ctx, candidates, items)
       : undefined;
-    items.forEach((child, i) => {
-      const expanded = walkAnnotate(
-        child,
-        ctx,
-        alternatives?.map((alt) => ({ type: alt[i]!, env: undefined })),
-        jsPos.array
-          ? resolveElementPosition(schema, jsPos.array, i, length)
-          : NO_POSITION
-      );
-      if (expanded) items[i] = expanded;
-    });
+    walkItems(items, ctx, elementTypes, jsPos.array, depth);
     return undefined;
   }
   if (item instanceof CborTag) {
@@ -460,20 +499,84 @@ function walkAnnotate(
       item.content,
       ctx,
       candidates ? tagContentTypes(ctx, item, candidates) : undefined,
-      NO_POSITION
+      NO_POSITION,
+      depth + 1
     );
     return undefined;
   }
   if (item instanceof CborEmbeddedCBOR) {
     if (candidates)
-      walkEmbedded(item, ctx, embeddedTypes(ctx, item, candidates));
+      walkEmbedded(item, ctx, embeddedTypes(ctx, item, candidates), depth);
     return undefined;
   }
   // Only a plain byte string — never an extension's own subclass (`ip'…'`,
   // …), which already renders its bytes some more specific way.
   if (candidates && Object.getPrototypeOf(item) === CborByteString.prototype)
-    return expandEmbedded(item as CborByteString, ctx, candidates);
+    return expandEmbedded(item as CborByteString, ctx, candidates, depth);
   return undefined;
+}
+
+/**
+ * `walkAnnotate()` for each of the `items` of a container that is itself at
+ * `depth`: `elementTypes` has the candidates for each, `jsArray` the positions
+ * that `fromJS()` would give them.
+ */
+function walkItems(
+  items: CborItem[],
+  ctx: AnnotateContext,
+  elementTypes: readonly Candidates[] | undefined,
+  jsArray: ERefArrayScope | undefined,
+  depth: number
+): void {
+  // Not with `forEach()`: that takes more of the stack for each level of nesting
+  const { length } = items;
+  for (let i = 0; i < length; i++) {
+    if (!(i in items)) continue; // a hole, in what an extension has made
+    const expanded = walkAnnotate(
+      items[i]!,
+      ctx,
+      elementTypes?.[i],
+      jsArray
+        ? resolveElementPosition(ctx.schema, jsArray, i, length)
+        : NO_POSITION,
+      depth + 1
+    );
+    if (expanded) items[i] = expanded;
+  }
+}
+
+/** `alternative` as a type of its own. */
+function typeOfAlternative(alternative: CddlType1): CddlType {
+  const { start, end } = alternative;
+  return { kind: 'type', start, end, alternatives: [alternative] };
+}
+
+/** `itemMatchesType()` as in the validation that `ctx` is about. */
+function matchesAlternative(
+  ctx: AnnotateContext,
+  item: CborItem,
+  alternative: CddlType1
+): boolean | undefined {
+  const type = typeOfAlternative(alternative);
+  return itemMatchesType(ctx.schema, item, type, ctx.options, ctx.passOn);
+}
+
+/**
+ * `typeAlternatives()` of all `candidates`, each once; `undefined` when some
+ * can't be expanded (including one with a generic binding in force).
+ */
+function candidateAlternatives(
+  ctx: AnnotateContext,
+  candidates: Candidates
+): ReadonlySet<CddlType1> | undefined {
+  const alternatives = new Set<CddlType1>();
+  for (const c of candidates) {
+    if (c.env !== undefined) return undefined;
+    const found = typeAlternatives(ctx.schema, c.type);
+    if (!found) return undefined;
+    for (const t1 of found) alternatives.add(t1);
+  }
+  return alternatives;
 }
 
 /**
@@ -488,22 +591,14 @@ function tagContentTypes(
   tag: CborTag,
   candidates: Candidates
 ): Candidates | undefined {
+  const alternatives = candidateAlternatives(ctx, candidates);
+  if (!alternatives) return undefined;
   const contents: { type: CddlType; env: undefined }[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const alts = typeAlternatives(ctx.schema, c.type);
-    if (!alts) return undefined;
-    for (const t1 of alts) {
-      const matches = itemMatchesType(
-        ctx.schema,
-        tag,
-        { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
-        ctx.options
-      );
-      if (matches === false) continue;
-      if (t1.op || t1.target.kind !== 'tagged') return undefined;
-      contents.push({ type: t1.target.item, env: undefined });
-    }
+  for (const t1 of alternatives) {
+    const matches = matchesAlternative(ctx, tag, t1);
+    if (matches === false) continue;
+    if (t1.op || t1.target.kind !== 'tagged') return undefined;
+    contents.push({ type: t1.target.item, env: undefined });
   }
   return contents.length > 0 ? contents : undefined;
 }
@@ -529,37 +624,21 @@ function embeddedTypes(
   item: CborItem,
   candidates: Candidates
 ): EmbeddedTypes | undefined {
-  const alternatives: CddlType1[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const alts = typeAlternatives(ctx.schema, c.type);
-    if (!alts) return undefined;
-    alternatives.push(...alts);
-  }
+  const alternatives = candidateAlternatives(ctx, candidates);
+  if (!alternatives) return undefined;
   const controllers: { type: CddlType; env: undefined }[] = [];
   const kinds = new Set<boolean>();
   let exclusive = true;
   for (const t1 of alternatives) {
-    const matches = itemMatchesType(
-      ctx.schema,
-      item,
-      { kind: 'type', start: t1.start, end: t1.end, alternatives: [t1] },
-      ctx.options
-    );
+    const matches = matchesAlternative(ctx, item, t1);
     if (matches === false) continue;
     const ctl = t1.op?.kind === 'ctl' ? t1.op.name : undefined;
     if (matches && (ctl === 'cbor' || ctl === 'cborseq') && t1.controller) {
       kinds.add(ctl === 'cborseq');
-      const c = t1.controller;
+      const target = t1.controller;
+      const { start, end } = target;
       controllers.push({
-        type: {
-          kind: 'type',
-          start: c.start,
-          end: c.end,
-          alternatives: [
-            { kind: 'type1', start: c.start, end: c.end, target: c },
-          ],
-        },
+        type: typeOfAlternative({ kind: 'type1', start, end, target }),
         env: undefined,
       });
     } else {
@@ -577,32 +656,33 @@ function embeddedTypes(
  * given unless the decoded items re-encode to exactly the same bytes, so
  * the replacement never changes `toCBOR()`. Like tag 24's own `<<…>>`
  * (`extensions/cbordata.ts`), the decoded items' byte offsets are relative
- * to the byte string's own content.
+ * to the byte string's own content. Also kept if the content would be nested
+ * too deep (`maxDepth`) in place of the bytes; `depth` is the number of
+ * containers that those are in.
  */
 function expandEmbedded(
   bytes: CborByteString,
   ctx: AnnotateContext,
-  candidates: Candidates
+  candidates: Candidates,
+  depth: number
 ): CborEmbeddedCBOR | undefined {
   const types = embeddedTypes(ctx, bytes, candidates);
   if (!types) return undefined;
   let items: CborItem[];
   try {
+    const inner = enterContainer(depth, ctx.decodeOptions);
     items = types.seq
-      ? decodeSequence(bytes.value, ctx.decodeOptions)
-      : [decodeCBOR(bytes.value, ctx.decodeOptions)];
+      ? decodeSequence(bytes.value, ctx.decodeOptions, inner)
+      : [decodeCBOR(bytes.value, ctx.decodeOptions, inner)];
   } catch {
     return undefined;
   }
   const node = new CborEmbeddedCBOR(items, {
     encodingWidth: bytes.encodingWidth,
   });
-  if (!sameBytes(node.toCBOR(), bytes.toCBOR())) return undefined;
-  node.start = bytes.start;
-  node.end = bytes.end;
-  node.comments = bytes.comments;
-  node.blankLineBefore = bytes.blankLineBefore;
-  walkEmbedded(node, ctx, types);
+  if (!bytesEqual(node.toCBOR(), bytes.toCBOR())) return undefined;
+  takePlaceOf(bytes, node);
+  walkEmbedded(node, ctx, types, depth);
   return node;
 }
 
@@ -614,51 +694,36 @@ function expandEmbedded(
 function walkEmbedded(
   node: CborEmbeddedCBOR,
   ctx: AnnotateContext,
-  types: EmbeddedTypes | undefined
+  types: EmbeddedTypes | undefined,
+  depth: number
 ): void {
   if (!types?.exclusive) return;
   const { items } = node;
-  if (!types.seq) {
-    if (items.length !== 1) return;
-    const expanded = walkAnnotate(
-      items[0]!,
-      ctx,
-      types.controllers,
-      NO_POSITION
-    );
-    if (expanded) items[0] = expanded;
-    return;
-  }
-  const alternatives = arrayAlternatives(ctx, types.controllers, items);
-  if (!alternatives) return;
-  items.forEach((child, i) => {
-    const expanded = walkAnnotate(
-      child,
-      ctx,
-      alternatives.map((alt) => ({ type: alt[i]!, env: undefined })),
-      NO_POSITION
-    );
-    if (expanded) items[i] = expanded;
-  });
+  let elementTypes: readonly Candidates[] | undefined;
+  if (types.seq)
+    elementTypes = elementCandidates(ctx, types.controllers, items);
+  else if (items.length === 1) elementTypes = [types.controllers];
+  if (elementTypes) walkItems(items, ctx, elementTypes, undefined, depth);
 }
 
 /** Every item of a CBOR Sequence (RFC 8742), decoded strictly. */
 function decodeSequence(
   bytes: Uint8Array,
-  options: FromCBOROptions
+  options: FromCBOROptions,
+  depth: number
 ): CborItem[] {
   const items: CborItem[] = [];
   let offset = 0;
   while (offset < bytes.length) {
-    const item = decodeCBOR(bytes, { ...options, offset, allowTrailing: true });
+    const item = decodeCBOR(
+      bytes,
+      { ...options, offset, allowTrailing: true },
+      depth
+    );
     items.push(item);
     offset = item.end!;
   }
   return items;
-}
-
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
 /**
@@ -680,15 +745,11 @@ function traceMapEntries(
       plainNames: ReadonlySet<string>;
     }
   | undefined {
-  const groups: MapGroupTarget[] = [];
-  for (const c of candidates) {
-    const found = mapGroupsOfType(ctx.schema, c.type, c.env);
-    if (!found) return undefined;
-    groups.push(...found);
-  }
+  const groups = mapGroupsOfTypes(ctx.schema, candidates);
+  if (!groups) return undefined;
   const owners: (readonly (MapMember | false)[])[] = [];
   for (const g of groups) {
-    const t = traceMapGroup(ctx.schema, map, g, ctx.options);
+    const t = traceMapGroup(ctx.schema, map, g, ctx.options, ctx.passOn);
     if (t === undefined) return undefined;
     if (t) owners.push(t);
   }
@@ -725,28 +786,30 @@ function agreedName(
 }
 
 /**
- * The fixed-shape array alternatives the candidates denote that `items`
- * actually satisfy, or `undefined` when that isn't known (a generic
- * binding in force, or a shape `arrayScopeOfType()` can't pin down).
+ * The candidates for each of an array's `items`: their types in the
+ * fixed-shape array alternatives of `candidates` that `items` actually
+ * satisfy, or `undefined` when that isn't known (a generic binding in force,
+ * or a shape `arrayScopeOfType()` can't pin down).
  */
-function arrayAlternatives(
+function elementCandidates(
   ctx: AnnotateContext,
   candidates: Candidates,
   items: readonly CborItem[]
-): readonly (readonly CddlType[])[] | undefined {
-  const elementTypes: (readonly CddlType[])[] = [];
-  for (const c of candidates) {
-    if (c.env !== undefined) return undefined;
-    const scope = arrayScopeOfType(ctx.schema, c.type);
+): readonly Candidates[] | undefined {
+  if (candidates.some((c) => c.env !== undefined)) return undefined;
+  const scopes: ERefArrayScope[] = [];
+  for (const type of new Set(candidates.map((c) => c.type))) {
+    const scope = arrayScopeOfType(ctx.schema, type);
     if (!scope) return undefined;
-    elementTypes.push(...scope.elementTypes);
+    scopes.push(scope);
   }
-  return matchingArrayAlternatives(
+  return matchingElementTypes(
     ctx.schema,
-    { elementTypes },
+    scopes,
     items,
-    ctx.options
-  ).elementTypes;
+    ctx.options,
+    ctx.passOn
+  ).map((types) => types.map((type) => ({ type, env: undefined })));
 }
 
 /**
@@ -757,11 +820,27 @@ function arrayAlternatives(
  * other key.
  */
 function jsIdentifierOf(key: CborItem): string | bigint | undefined {
-  if ((key instanceof CborERefUint || key instanceof CborERefNint) && key.jsKey)
-    return key.refName;
-  if (key instanceof CborTextString) return key.value;
-  if (key instanceof CborUint || key instanceof CborNint) return key.value;
+  if (isERef(key) && key.jsKey) return key.refName;
+  if (key instanceof CborTextString || isInteger(key)) return key.value;
   return undefined;
+}
+
+/** Without bignums, unlike `intValueOf()` of the validator: they get no name. */
+function isInteger(item: CborItem): item is CborUint | CborNint {
+  return item instanceof CborUint || item instanceof CborNint;
+}
+
+function isERef(item: CborItem): item is CborERefUint | CborERefNint {
+  return item instanceof CborERefUint || item instanceof CborERefNint;
+}
+
+/** Give `node` what belongs to the place in the source that `replaced` has. */
+function takePlaceOf<T extends CborItem>(replaced: CborItem, node: T): T {
+  node.start = replaced.start;
+  node.end = replaced.end;
+  node.comments = replaced.comments;
+  node.blankLineBefore = replaced.blankLineBefore;
+  return node;
 }
 
 /**
@@ -792,60 +871,24 @@ function eRefKeyFor(
   name: string | undefined,
   jsNames: ReadonlyMap<string, bigint> | undefined
 ): CborItem | undefined {
-  let node: CborItem;
-  if (key instanceof CborERefUint || key instanceof CborERefNint) {
-    if (name === key.refName) {
-      const jsKey = jsNames?.get(key.refName) === key.value;
-      if (key.jsKey === jsKey) return undefined;
-      node = eRefNode(key.value, key.refName, key, jsKey);
-    } else {
-      node =
+  if (!isInteger(key)) return undefined;
+  const { value, encodingWidth, ednSource } = key;
+  const jsKey = name !== undefined && jsNames?.get(name) === value;
+  if (isERef(key)) {
+    if (name !== key.refName) {
+      const options = { encodingWidth, ednSource };
+      return takePlaceOf(
+        key,
         key instanceof CborERefUint
-          ? new CborUint(key.value, {
-              encodingWidth: key.encodingWidth,
-              ednSource: key.ednSource,
-            })
-          : new CborNint(key.value, {
-              encodingWidth: key.encodingWidth,
-              ednSource: key.ednSource,
-            });
+          ? new CborUint(value, options)
+          : new CborNint(value, options)
+      );
     }
-  } else {
-    let value: bigint;
-    if (key instanceof CborUint) value = key.value;
-    else if (key instanceof CborNint) value = key.value;
-    else return undefined;
-    if (name === undefined || !resolvesGloballyTo(schema, name, value))
-      return undefined;
-    node = eRefNode(
-      value,
-      name,
-      key as CborUint | CborNint,
-      jsNames?.get(name) === value
-    );
-  }
-  node.start = key.start;
-  node.end = key.end;
-  node.comments = key.comments;
-  node.blankLineBefore = key.blankLineBefore;
-  return node;
-}
-
-/** A labeled integer node carrying `from`'s own encoding details. */
-function eRefNode(
-  value: bigint,
-  name: string,
-  from: CborUint | CborNint,
-  jsKey?: boolean
-): CborERefUint | CborERefNint {
-  const options = {
-    encodingWidth: from.encodingWidth,
-    ednSource: from.ednSource,
-    jsKey,
-  };
-  return value >= 0n
-    ? new CborERefUint(value, name, options)
-    : new CborERefNint(value, name, options);
+    if (key.jsKey === jsKey) return undefined;
+  } else if (name === undefined || !resolvesGloballyTo(schema, name, value))
+    return undefined;
+  const options = { encodingWidth, ednSource, jsKey };
+  return takePlaceOf(key, createERefNode(value, name, options));
 }
 
 /**
@@ -873,19 +916,11 @@ function eRefValueFor(
   schema: CddlSchema,
   valueType: CddlType
 ): CborItem | undefined {
-  if (value instanceof CborERefUint || value instanceof CborERefNint)
+  if (!isInteger(value) || isERef(value)) return undefined;
+  const { encodingWidth, ednSource } = value;
+  const name = enumNameOfType(schema, valueType, value.value);
+  if (name === undefined || !resolvesGloballyTo(schema, name, value.value))
     return undefined;
-  let v: bigint;
-  if (value instanceof CborUint) v = value.value;
-  else if (value instanceof CborNint) v = value.value;
-  else return undefined;
-  const refName = enumNameOfType(schema, valueType, v);
-  if (refName === undefined || !resolvesGloballyTo(schema, refName, v))
-    return undefined;
-  const node = eRefNode(v, refName, value as CborUint | CborNint);
-  node.start = value.start;
-  node.end = value.end;
-  node.comments = value.comments;
-  node.blankLineBefore = value.blankLineBefore;
-  return node;
+  const options = { encodingWidth, ednSource };
+  return takePlaceOf(value, createERefNode(value.value, name, options));
 }

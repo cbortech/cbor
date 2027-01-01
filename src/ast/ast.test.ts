@@ -12,6 +12,7 @@ import { CborMap } from './CborMap';
 import { CborTag } from './CborTag';
 import { CborFloat } from './CborFloat';
 import { CborSimple } from './CborSimple';
+import { CBOR } from '../cbor';
 import { Tag } from '../tag';
 
 // ─── CborUint ─────────────────────────────────────────────────────────────────
@@ -386,6 +387,38 @@ describe('CborTag', () => {
 
     expect(value).toBe('hello');
     expect(Tag.get(value)).toBeUndefined();
+  });
+
+  test('toJS never tags the bytes of the node itself', () => {
+    const content = new CborByteString(new Uint8Array([1, 2, 3]));
+    const node = new CborTag(37n, content);
+    const before = node.toJS({ stripTags: true });
+    const tagged = node.toJS();
+    const after = node.toJS({ stripTags: true });
+
+    expect(Tag.get(tagged)).toBe(37n);
+    expect(tagged).toBeInstanceOf(Uint8Array);
+    expect([...(tagged as Uint8Array)]).toEqual([1, 2, 3]);
+    for (const value of [before, after, content.toJS(), content.value])
+      expect(Tag.get(value)).toBeUndefined();
+  });
+
+  test('toJS can give the same bytes different tags', () => {
+    const content = new CborByteString(new Uint8Array([1, 2, 3]));
+    const first = new CborTag(1n, content).toJS();
+    const second = new CborTag(2n, new CborTag(3n, content)).toJS();
+
+    expect(Tag.get(first)).toBe(1n);
+    expect(Tag.get(second)).toBe(2n);
+  });
+
+  test('bytes from toJS with stripTags are encoded without the tag', () => {
+    const node = CBOR.fromCDN('{"a": 37(h\'010203\')}');
+    node.toJS();
+    const value = node.toJS({ stripTags: true });
+
+    expect(CBOR.fromJS(value).toCDN()).toBe('{"a":h\'010203\'}');
+    expect(CBOR.fromJS(node.toJS()).toCDN()).toBe('{"a":37(h\'010203\')}');
   });
 });
 

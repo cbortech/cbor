@@ -1,19 +1,10 @@
-/**
- * Syntax highlighting driven by the library's own lexer (tokenizeLenient),
- * so colors always agree with what the parser accepts.
- *
- * The whole document is re-tokenized on change; CDN documents in a playground
- * are small, and the scanner handles ~100 KB in about a millisecond.
- */
-import { RangeSetBuilder } from '@codemirror/state';
+/** CDN syntax highlighting; see token-highlight.ts. */
 import {
-  Decoration,
-  type DecorationSet,
-  EditorView,
-  ViewPlugin,
-  type ViewUpdate,
-} from '@codemirror/view';
-import { tokenizeLenient, type TokenType } from '@cbortech/cbor/cdn';
+  tokenizeLenient,
+  type TokenizeLenientResult,
+  type TokenType,
+} from '@cbortech/cbor/cdn';
+import { tokenHighlighter } from './token-highlight';
 
 const TOKEN_CLASS: Partial<Record<TokenType, string>> = {
   INTEGER: 'num',
@@ -50,58 +41,18 @@ const TOKEN_CLASS: Partial<Record<TokenType, string>> = {
   ERROR: 'invalid',
 };
 
-const decoCache = new Map<string, Decoration>();
-function mark(cls: string): Decoration {
-  let deco = decoCache.get(cls);
-  if (!deco) {
-    deco = Decoration.mark({ class: `cdn-${cls}` });
-    decoCache.set(cls, deco);
-  }
-  return deco;
-}
+const tokenizeSequence = (text: string): TokenizeLenientResult =>
+  tokenizeLenient(text, { sequence: true });
 
-function buildDecorations(text: string): DecorationSet {
-  const { tokens, comments } = tokenizeLenient(text);
-  // Merge the two already-sorted streams; RangeSetBuilder requires sorted adds.
-  const builder = new RangeSetBuilder<Decoration>();
-  let ti = 0;
-  let ci = 0;
-  while (ti < tokens.length || ci < comments.length) {
-    const tok = tokens[ti];
-    const com = comments[ci];
-    if (com && (!tok || com.start <= tok.offset)) {
-      if (com.end > com.start) builder.add(com.start, com.end, mark('comment'));
-      ci++;
-    } else if (tok) {
-      if (tok.type === 'APP_SEQUENCE' && tok.appPrefix !== undefined) {
-        // Color the prefix (e.g. "same") as 'app' and the '<<' as 'punct',
-        // so '<<' matches the closing '>>' (GT_GT → 'punct').
-        const prefixEnd = tok.offset + tok.appPrefix.length;
-        if (prefixEnd > tok.offset)
-          builder.add(tok.offset, prefixEnd, mark('app'));
-        if (tok.endOffset > prefixEnd)
-          builder.add(prefixEnd, tok.endOffset, mark('punct'));
-      } else {
-        const cls = TOKEN_CLASS[tok.type];
-        if (cls && tok.endOffset > tok.offset)
-          builder.add(tok.offset, tok.endOffset, mark(cls));
-      }
-      ti++;
-    }
+export const cdnHighlight = tokenHighlighter(tokenizeSequence, (tok, add) => {
+  if (tok.type === 'APP_SEQUENCE' && tok.appPrefix !== undefined) {
+    // Color the prefix (e.g. "same") as 'app' and the '<<' as 'punct',
+    // so '<<' matches the closing '>>' (GT_GT → 'punct').
+    const prefixEnd = tok.offset + tok.appPrefix.length;
+    add(tok.offset, prefixEnd, 'app');
+    add(prefixEnd, tok.endOffset, 'punct');
+    return;
   }
-  return builder.finish();
-}
-
-export const cdnHighlight = ViewPlugin.fromClass(
-  class {
-    decorations: DecorationSet;
-    constructor(view: EditorView) {
-      this.decorations = buildDecorations(view.state.doc.toString());
-    }
-    update(update: ViewUpdate) {
-      if (update.docChanged)
-        this.decorations = buildDecorations(update.state.doc.toString());
-    }
-  },
-  { decorations: (v) => v.decorations }
-);
+  const color = TOKEN_CLASS[tok.type];
+  if (color) add(tok.offset, tok.endOffset, color);
+});

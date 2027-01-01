@@ -1,3 +1,5 @@
+import { isBoxedBigInt } from './utils/builtin-objects';
+
 export const CBOR_TAG: unique symbol = Symbol.for('cbor.tag');
 
 // ─── Internal wrappers ────────────────────────────────────────────────────────
@@ -20,17 +22,15 @@ export class Undefined {
   }
 }
 
-// ─── Public helpers ───────────────────────────────────────────────────────────
+// ─── Implementation of the functions of `Tag` ─────────────────────────────────
 
-/** @internal */
-export function getCborTag(value: unknown): bigint | undefined {
+function getCborTag(value: unknown): bigint | undefined {
   if (!_canHaveTag(value)) return undefined;
   const sym = (value as Record<symbol, unknown>)[CBOR_TAG];
   return typeof sym === 'bigint' ? sym : undefined;
 }
 
-/** @internal */
-export function setCborTag(value: unknown, tag: bigint): object {
+function setCborTag(value: unknown, tag: bigint): object {
   let obj: object;
   switch (typeof value) {
     case 'number':
@@ -64,13 +64,11 @@ export function setCborTag(value: unknown, tag: bigint): object {
   return obj;
 }
 
-/** @internal */
-export function removeCborTag(value: unknown): unknown {
+function removeCborTag(value: unknown): unknown {
   if (value instanceof Number) return value.valueOf();
   if (value instanceof String) return value.valueOf();
   if (value instanceof Boolean) return value.valueOf();
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return (value as { valueOf(): bigint }).valueOf();
+  if (isBoxedBigInt(value)) return value.valueOf();
   if (value instanceof Null) return null;
   if (value instanceof Undefined) return undefined;
   if (typeof value === 'object' && value !== null) {
@@ -80,13 +78,11 @@ export function removeCborTag(value: unknown): unknown {
   return value;
 }
 
-/** @internal */
-export function getCborTaggedValue(value: unknown): unknown {
+function getCborTaggedValue(value: unknown): unknown {
   if (value instanceof Number) return value.valueOf();
   if (value instanceof String) return value.valueOf();
   if (value instanceof Boolean) return value.valueOf();
-  if (Object.prototype.toString.call(value) === '[object BigInt]')
-    return (value as { valueOf(): bigint }).valueOf();
+  if (isBoxedBigInt(value)) return value.valueOf();
   if (value instanceof Null) return null;
   if (value instanceof Undefined) return undefined;
   return value;

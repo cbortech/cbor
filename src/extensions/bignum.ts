@@ -16,32 +16,20 @@ import { CborByteString } from '../ast/CborByteString';
 import {
   CborBigUint,
   CborBigNint,
-  bytesToBigint,
+  exceedsUint64,
   BIGNUM_UINT_TAG,
   BIGNUM_NINT_TAG,
 } from '../ast/CborBignum';
-
-const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
-const NINT64_MIN = -(UINT64_MAX + 1n);
 
 export const bignum: CborExtension = {
   tagNumbers: [BIGNUM_UINT_TAG, BIGNUM_NINT_TAG],
 
   parseTag(tag: bigint, value: CborItem): CborItem | undefined {
-    if (!(value instanceof CborByteString)) return undefined;
-
-    if (tag === BIGNUM_UINT_TAG) {
-      const n = bytesToBigint(value.value);
-      if (n > UINT64_MAX) return new CborBigUint(n);
-      return undefined; // fits in uint64 — leave as plain CborTag
-    }
-
-    if (tag === BIGNUM_NINT_TAG) {
-      const n = -1n - bytesToBigint(value.value);
-      if (n < NINT64_MIN) return new CborBigNint(n);
-      return undefined; // fits in nint64 — leave as plain CborTag
-    }
-
+    // In-range values stay plain CborTag nodes.
+    if (!(value instanceof CborByteString) || !exceedsUint64(value.value))
+      return undefined;
+    if (tag === BIGNUM_UINT_TAG) return new CborBigUint(value);
+    if (tag === BIGNUM_NINT_TAG) return new CborBigNint(value);
     return undefined;
   },
 };

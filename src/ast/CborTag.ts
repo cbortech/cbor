@@ -9,13 +9,13 @@ import {
   type CborWriter,
   type EncodingWidth,
 } from '../cbor/encode';
+import { renderSingleChildWithComments } from '../cdn/serializing/containers';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  isMultiWordRenderedLiteral,
-  pushAll,
-  renderSingleChildWithComments,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { isMultiWordRenderedLiteral } from '../cdn/serializing/multiWord';
+import { pushAll } from '../utils/arrays';
 import { bytesToSpacedHexUpper } from '../utils/hex';
 import { rfc9277TagLabel } from '../cbor/tagLabels';
 
@@ -59,7 +59,7 @@ export class CborTag extends CborItem {
   }
 
   /**
-   * Checked by tokenizing `this._toCDN()`'s own actual output — not by
+   * Checked by tokenizing the actual output of `_toCDN()` — not by
    * delegating to `this.content._isMultiWordText()` (a semantic prediction
    * from the AST) — because a subclass may override `_toCDN()` to render
    * something that doesn't match generic `tagNum(content)` notation at all
@@ -71,30 +71,26 @@ export class CborTag extends CborItem {
    * generic-tag case (peeling `tagNum[_EI](...)` to see what's inside, so
    * `100(dt'...')` and `100("two words")` still work the same as before).
    *
-   * Deliberately *not* cached: an earlier version cached this render on
-   * the instance keyed by `options` reference alone, which was wrong two
-   * ways — (1) `preserveConcatenation`'s continuation-line indentation
-   * *does* depend on depth even for leaf content, so a render cached at
-   * depth 0 here and reused by `_toCDN`'s real render at a different depth
-   * produced under-indented continuation lines; (2) the cache persisted
-   * on the node forever and was keyed only by object identity, so
-   * mutating the same `options` object between two `toCDN()` calls
-   * silently returned the first call's stale result. `this` is re-rendered
-   * here and again by the real `_toCDN` call from whatever holds this
-   * entry — an accepted, narrow cost (only tag-wrapped entries reach this
-   * at all).
+   * That output is `rendered`, from the container that holds this entry.
+   * Rendering it again here would double the work at every level of
+   * `24(<<24(<<…>>)>>)`. Nor may it be kept on the node: with other options,
+   * or if these are changed, it would be a different one.
    */
   override _isMultiWordText(
-    options: ToCDNOptions | undefined,
-    strict = true,
-    path?: readonly unknown[]
+    _options: ToCDNOptions | undefined,
+    strict: boolean,
+    rendered: string
   ): boolean {
-    return isMultiWordRenderedLiteral(this._toCDN(options, 0, path), strict);
+    return isMultiWordRenderedLiteral(rendered, strict);
   }
 
   override _encodeTo(writer: CborWriter, options?: ToCBOROptions): void {
     writeHeadTo(writer, MT_TAG, this.tag, this.encodingWidth);
     this.content._encode(writer, options);
+  }
+
+  override get _holdsComments(): boolean {
+    return true;
   }
 
   override _toCDN(
@@ -124,7 +120,7 @@ export class CborTag extends CborItem {
       options,
       contentOptions,
       depth,
-      (childDepth) => this.content._toCDN(contentOptions, childDepth, path),
+      (childDepth) => this.content._render(contentOptions, childDepth, path),
       '(',
       ')'
     );
@@ -152,10 +148,7 @@ export class CborTag extends CborItem {
         comment: this.hexDumpComment(),
       },
     ];
-    pushAll(
-      lines,
-      this.content._toHexDump(depth + 1, { ...options, appPrefix: false })
-    );
+    pushAll(lines, this.content._toHexDump(depth + 1, options));
     return lines;
   }
 
@@ -190,6 +183,11 @@ export class CborTag extends CborItem {
       (this._implicit && options?.implicitTags !== false)
     )
       return value;
-    return Tag.set(value, this.tag);
+    // Bytes can be the `value` of the content node itself, which is not to get
+    // the tag. The new object is a view of the same memory, not a copy.
+    return Tag.set(
+      value instanceof Uint8Array ? value.subarray() : value,
+      this.tag
+    );
   }
 }

@@ -29,26 +29,12 @@ import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
 import { CborArray } from '../ast/CborArray';
-
-const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
+import { concatBytes } from '../utils/bytes';
+import { textEncoder, utf8Lenient, utf8Strict } from '../utils/utf8';
 
 /** Marker for an elision within the flattened argument list. */
 const ELLIPSIS = Symbol('ellipsis');
 type Part = Uint8Array | typeof ELLIPSIS;
-
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
-  }
-  return out;
-}
 
 /**
  * Flatten one argument into byte spans and ellipsis markers.
@@ -77,11 +63,11 @@ function flattenArg(prefix: string, item: CborItem, parts: Part[]): void {
     return;
   }
   if (item instanceof CborIndefiniteTextString) {
-    parts.push(textEncoder.encode(item.chunks.map((c) => c.value).join('')));
+    parts.push(textEncoder.encode(item._joinChunks()));
     return;
   }
   if (item instanceof CborIndefiniteByteString) {
-    parts.push(concatBytes(item.chunks.map((c) => c.value)));
+    parts.push(item._joinChunks());
     return;
   }
   throw new SyntaxError(

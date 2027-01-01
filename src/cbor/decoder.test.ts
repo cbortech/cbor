@@ -14,7 +14,7 @@ import { CborSimple } from '../ast/CborSimple';
 import { CborEmbeddedCBOR } from '../ast/CborEmbeddedCBOR';
 import { CborBigUint } from '../ast/CborBignum';
 import { dt, CborTaggedEpochDtExt } from '../extensions/dt';
-import { BUILTIN_EXTENSIONS } from '../extensions/builtins';
+import { BUILTIN_EXTENSIONS } from '../extensions/default-set';
 
 /** Convert a hex string (spaces allowed) to Uint8Array. */
 function hex(s: string): Uint8Array {

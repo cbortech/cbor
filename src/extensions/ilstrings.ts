@@ -30,23 +30,8 @@ import { CborIndefiniteTextString } from '../ast/CborIndefiniteTextString';
 import { CborIndefiniteByteString } from '../ast/CborIndefiniteByteString';
 import { CborEllipsis } from '../ast/CborEllipsis';
 import { CborAppSeqResult } from '../ast/CborAppSeqResult';
-import { escapeAppString } from '../cdn/serialize-utils';
-
-const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-const utf8Lenient = new TextDecoder('utf-8', { fatal: false });
-
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
-  }
-  return out;
-}
+import { escapeAppString } from '../cdn/serializing/literals';
+import { textEncoder, utf8Lenient, utf8Strict } from '../utils/utf8';
 
 function buildIndefinite(
   prefix: string,
@@ -78,9 +63,9 @@ function buildIndefinite(
       argBytes = item.value;
       ew = item.encodingWidth;
     } else if (item instanceof CborIndefiniteTextString) {
-      argText = item.chunks.map((c) => c.value).join('');
+      argText = item._joinChunks();
     } else if (item instanceof CborIndefiniteByteString) {
-      argBytes = concatBytes(item.chunks.map((c) => c.value));
+      argBytes = item._joinChunks();
     } else {
       throw new SyntaxError(
         `${prefix}<<...>> arguments must be (text or byte) strings`

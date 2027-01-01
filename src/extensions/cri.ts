@@ -8,21 +8,29 @@
  *   cri'https://example.com/path'   → bare CRI array (no CBOR tag)
  *   CRI'https://example.com/path'   → tag(99, CRI array)
  *
- * CRI array structures (trailing defaults removed):
- *   Absolute:       [scheme, authority, path, ?query, ?fragment]
- *   Network-path:   [false, authority, path, ?query, ?fragment]
- *   Absolute-path:  [true, path, ?query, ?fragment]
- *   Relative-path:  [uint(discard), path, ?query, ?fragment]
- *   Same-document:  [0, ?query, ?fragment]
+ * CRI array structures (draft-ietf-core-href-30 §5.1). The meaning of an element
+ * depends on its position, so only trailing ones can be left out:
+ *   Absolute:       [scheme, authority, path, query, fragment]
+ *   Network-path:   [null, authority, path, query, fragment]
+ *   Absolute-path:  [true, path, query, fragment]
+ *   Relative-path:  [uint(discard), path, query, fragment]
+ *   Same-document:  [0, null, query, fragment], or [] if there is neither
+ * What a URI doesn't have is `[]` in an absolute CRI, otherwise `null`; the
+ * fragment is always `null` then. E.g. `#f` is `[0, null, null, "f"]`.
  *
  * where:
  *   scheme    = scheme-id (nint, e.g. -4 for https) or scheme-name (text)
- *   authority = [?userinfo, host, ?port]  — host is text labels or IP bytes
+ *   authority = [?userinfo, host, ?port]  — host is text labels or IP bytes;
+ *               null or true without one, before a path with or without a "/"
  *   path      = ["seg1", "seg2", ...]
  *   query     = ["k=v", ...]
  *   fragment  = text
  *   discard   = uint — number of path segments to remove from base before appending
  *               (1 = same directory, 2 = one level up "../", N = (N-1) levels up)
+ * A path never has "." or ".." as a segment (§2.1, §2.3): they are resolved as far
+ * as possible, and the rest is the discard count.
+ * Any text but the scheme-name is an array of text and byte strings instead if it
+ * has percent-encoded bytes that aren't UTF-8 (`TextOrPet`).
  *
  * Tag number 99 is used for the tagged "CRI" variant (§3.7 of draft-ietf-cbor-edn-literals-27).
  */
@@ -38,13 +46,15 @@ import { CborTextString } from '../ast/CborTextString';
 import { CborByteString } from '../ast/CborByteString';
 import { CborSimple } from '../ast/CborSimple';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
+import { bytesEqual } from '../utils/bytes';
+import { textEncoder } from '../utils/utf8';
+import { renderAppLiteral } from '../cdn/serializing/appSeqSource';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  decideTaggedAppSeqRendering,
-  adjustRawAppSeqSource,
-  adjustAppSeqIndicator,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { escapeAppString } from '../cdn/serializing/literals';
+import { stringFromAppSequence } from './app-sequence';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -80,22 +90,106 @@ const SCHEME_NAME_BY_ID = new Map<bigint, string>(
   [...SCHEME_ID_BY_NAME.entries()].map(([name, id]) => [id, name])
 );
 
+/**
+ * The largest discard count (§5.1). Each level takes a `../` in a URI, so a few
+ * bytes of CBOR could otherwise ask for gigabytes of text.
+ */
+const MAX_DISCARD = 127n;
+
 // ─── Percent-encoding helpers ─────────────────────────────────────────────────
 
-function pctDecode(s: string): string {
+/**
+ * `text-or-pet` of draft-ietf-core-href-30 §7.2: the text of a URI component.
+ * If percent-encoded bytes in it aren't UTF-8, it is an array in which those
+ * bytes alternate with the text around them, e.g. `["a", h'ff', "b"]`. Then
+ * the bytes also include the escaped delimiters that text can't tell from
+ * unescaped ones: `%3B` in a path, but not `%2F`, as a "/" in text is escaped.
+ */
+type TextOrPet = CborTextString | CborArray;
+
+/** (1) a percent-encoded character in UTF-8, or (2) a byte outside of one. */
+const PCT_ENCODED_RE = (() => {
+  const hex = '[0-9A-F]';
+  const tail = `%[89AB]${hex}`;
+  const char = [
+    `%[0-7]${hex}`,
+    `%(?:C[2-9A-F]|D${hex})${tail}`,
+    `%(?:E0%[AB]${hex}|E[1-9A-CEF]${tail}|ED%[89]${hex})${tail}`,
+    `%(?:F0%[9AB]${hex}|F[1-3]${tail}|F4%8${hex})${tail}${tail}`,
+  ].join('|');
+  return new RegExp(`(${char})|%(${hex}{2})`, 'gi');
+})();
+
+function pctDecode(
+  s: string,
+  isAllowed: (c: string) => boolean,
+  normalize: (text: string) => string = (text) => text
+): TextOrPet {
   try {
-    return decodeURIComponent(s);
+    return new CborTextString(normalize(decodeURIComponent(s)));
   } catch {
-    return s;
+    // Not UTF-8, or a `%` without two digits, which is kept as text
   }
+  // Matched again below, as there can be too many matches to keep them all
+  let hasBytes = false;
+  for (const match of s.matchAll(PCT_ENCODED_RE)) {
+    if (match[2] === undefined) continue;
+    hasBytes = true;
+    break;
+  }
+  const parts: CborItem[] = [];
+  let text = '';
+  let bytes: number[] = [];
+  const endText = () => {
+    if (text !== '') parts.push(new CborTextString(normalize(text)));
+    text = '';
+  };
+  const endBytes = () => {
+    if (bytes.length > 0)
+      parts.push(new CborByteString(Uint8Array.from(bytes)));
+    bytes = [];
+  };
+  const addText = (more: string) => {
+    if (more === '') return;
+    endBytes();
+    text += more;
+  };
+  let end = 0;
+  for (const match of s.matchAll(PCT_ENCODED_RE)) {
+    addText(s.slice(end, match.index));
+    end = match.index + match[0].length;
+    const char =
+      match[1] === undefined ? undefined : decodeURIComponent(match[1]);
+    if (
+      char === undefined ||
+      (hasBytes && isAllowed(char) && !isUnreserved(char))
+    ) {
+      endText();
+      bytes.push(parseInt(match[0].slice(1), 16));
+    } else addText(char);
+  }
+  addText(s.slice(end));
+  if (!hasBytes) return new CborTextString(normalize(text));
+  endText();
+  endBytes();
+  return new CborArray(parts);
 }
 
-const textEncoder = new TextEncoder();
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+/** Report a `%` that isn't followed by two hex digits (RFC 3986 §2.1). */
+function checkPercentSigns(
+  uri: string,
+  onError: ((msg: string) => void) | undefined
+): void {
+  const match = /%(?![0-9A-Fa-f]{2})[^/?#]{0,2}/.exec(uri);
+  if (!match) return;
+  const msg = `cri: "%" must be followed by two hex digits: ${JSON.stringify(match[0])}`;
+  if (!onError) throw new SyntaxError(msg);
+  onError(msg);
+}
 
-function pctEncodeChar(c: string): string {
+function pctEncodeBytes(bytes: Uint8Array): string {
   return Array.from(
-    textEncoder.encode(c),
+    bytes,
     (b) => `%${b.toString(16).toUpperCase().padStart(2, '0')}`
   ).join('');
 }
@@ -103,9 +197,27 @@ function pctEncodeChar(c: string): string {
 function encodePct(s: string, isAllowed: (c: string) => boolean): string {
   let out = '';
   for (const c of s) {
-    out += isAllowed(c) ? c : pctEncodeChar(c);
+    out += isAllowed(c) ? c : pctEncodeBytes(textEncoder.encode(c));
   }
   return out;
+}
+
+/** The URI text for a `TextOrPet`. */
+function encodeTextOrPet(
+  item: CborItem | undefined,
+  isAllowed: (c: string) => boolean
+): string {
+  if (item instanceof CborTextString) return encodePct(item.value, isAllowed);
+  if (!(item instanceof CborArray))
+    throw new Error('cri: expected a text string');
+  return item.items
+    .map((part) => {
+      if (part instanceof CborByteString) return pctEncodeBytes(part.value);
+      if (part instanceof CborTextString)
+        return encodePct(part.value, isAllowed);
+      throw new Error('cri: expected a text or byte string');
+    })
+    .join('');
 }
 
 // unreserved  = A-Za-z0-9 "-" "." "_" "~"
@@ -137,9 +249,13 @@ function isUserinfoAllowed(c: string): boolean {
   return isUnreserved(c) || isSubDelim(c) || c === ':';
 }
 
-// registered name label: unreserved | sub-delims
-function isRegNameAllowed(c: string): boolean {
-  return isUnreserved(c) || isSubDelim(c);
+// registered name label: unreserved | sub-delims — but NOT "." (label separator)
+function isLabelAllowed(c: string): boolean {
+  return (isUnreserved(c) || isSubDelim(c)) && c !== '.';
+}
+
+function isSimple(item: CborItem | undefined, simple: CborSimple): boolean {
+  return item instanceof CborSimple && item.value === simple.value;
 }
 
 // ─── Authority conversion ──────────────────────────────────────────────────────
@@ -158,10 +274,10 @@ function parseAuthorityStr(authStr: string): CborArray {
   let str = authStr;
 
   // Strip userinfo (everything up to the last '@')
-  const atIdx = str.indexOf('@');
+  const atIdx = str.lastIndexOf('@');
   if (atIdx >= 0) {
     items.push(CborSimple.FALSE);
-    items.push(new CborTextString(pctDecode(str.slice(0, atIdx))));
+    items.push(pctDecode(str.slice(0, atIdx), isUserinfoAllowed));
     str = str.slice(atIdx + 1);
   }
 
@@ -197,8 +313,10 @@ function parseAuthorityStr(authStr: string): CborArray {
       items.push(new CborByteString(parseIPv4(hostStr)));
     } else {
       // Registered name: split by '.' into lowercase labels
-      for (const label of hostStr.toLowerCase().split('.')) {
-        items.push(new CborTextString(label));
+      for (const label of hostStr.split('.')) {
+        items.push(
+          pctDecode(label, isLabelAllowed, (text) => text.toLowerCase())
+        );
       }
     }
   }
@@ -224,14 +342,9 @@ function criAuthorityToUri(auth: CborArray): string {
   let result = '';
 
   // Userinfo: (false, text) as two consecutive elements
-  if (
-    idx < items.length &&
-    items[idx] instanceof CborSimple &&
-    (items[idx] as CborSimple).value === 20
-  ) {
+  if (isSimple(items[idx], CborSimple.FALSE)) {
     idx++; // skip false sentinel
-    const user = items[idx++] as CborTextString;
-    result += encodePct(user.value, isUserinfoAllowed) + '@';
+    result += encodeTextOrPet(items[idx++], isUserinfoAllowed) + '@';
   }
 
   if (idx >= items.length) return result; // empty host
@@ -247,17 +360,14 @@ function criAuthorityToUri(auth: CborArray): string {
     } else {
       throw new Error(`cri: unexpected host-ip byte length: ${length}`);
     }
-    // Optional zone-id (text string immediately after the IP bytes)
-    if (idx < items.length && items[idx] instanceof CborTextString) {
-      result += `%25${encodePct((items[idx++] as CborTextString).value, isRegNameAllowed)}`;
-    }
   } else {
-    // Registered name: consecutive text strings up to the optional uint port
+    // Registered name: consecutive labels up to the optional uint port
     const labels: string[] = [];
-    while (idx < items.length && items[idx] instanceof CborTextString) {
-      labels.push(
-        encodePct((items[idx++] as CborTextString).value, isRegNameAllowed)
-      );
+    while (
+      items[idx] instanceof CborTextString ||
+      items[idx] instanceof CborArray
+    ) {
+      labels.push(encodeTextOrPet(items[idx++], isLabelAllowed));
     }
     result += labels.join('.');
   }
@@ -272,24 +382,80 @@ function criAuthorityToUri(auth: CborArray): string {
 
 // ─── CRI array ↔ URI string ───────────────────────────────────────────────────
 
+// Dot segments mean the same if they are percent-encoded (RFC 3986 §2.3)
+const DOT_RE = /^(?:\.|%2e)$/i;
+const DOT_DOT_RE = /^(?:\.|%2e){2}$/i;
+
+/**
+ * Parse a path without its leading `/`, and resolve the dot segments in it.
+ * `excess` counts the ".." that had no segment before them to remove.
+ */
+function _parsePath(path: string): { segments: TextOrPet[]; excess: number } {
+  const segments: string[] = [];
+  let excess = 0;
+  let endsWithDots = false;
+  for (const segment of path.split('/')) {
+    const isDotDot = DOT_DOT_RE.test(segment);
+    endsWithDots = isDotDot || DOT_RE.test(segment);
+    if (!endsWithDots) segments.push(segment);
+    else if (isDotDot && segments.pop() === undefined) excess++;
+  }
+  // "a/." and "a/b/.." are the directory "a/"
+  if (endsWithDots) segments.push('');
+  return {
+    segments: segments.map((s) => pctDecode(s, isPathAllowed)),
+    excess,
+  };
+}
+
+/** Parse a path that starts with `/`, where excess ".." have no effect. */
+function _parseRootedPath(path: string, hasAuthority: boolean): TextOrPet[] {
+  const { segments } = _parsePath(path.slice(1));
+  // §2.3: the "//" would start an authority. Only dot segments lead to this.
+  if (!hasAuthority && segments.length > 1) {
+    const [first] = segments;
+    if (first instanceof CborTextString && first.value === '')
+      throw new SyntaxError(
+        `cri: a path without an authority must not start with "//" after removing dot segments: ${JSON.stringify(path)}`
+      );
+  }
+  return segments;
+}
+
+/**
+ * Resolve the dot segments that are special in a path after a scheme without a
+ * leading `/` (RFC 3986 §5.2.4): those at the start are dropped, and a ".." that
+ * removes the first segment leaves the `/` after it, so `a/../b` becomes `/b`.
+ */
+function _normalizeRootlessPath(path: string): string {
+  const segments = path.split('/');
+  const isDots = (s: string) => DOT_RE.test(s) || DOT_DOT_RE.test(s);
+  let start = 0;
+  while (start < segments.length && isDots(segments[start])) start++;
+  let depth = 0;
+  for (let i = start; i < segments.length; i++) {
+    if (!isDots(segments[i])) depth++;
+    else if (DOT_DOT_RE.test(segments[i]) && --depth === 0)
+      return '/' + segments.slice(i + 1).join('/');
+  }
+  return segments.slice(start).join('/');
+}
+
 /**
  * Parse `//authority/path` from a string starting with `//`.
  * Returns the CRI authority array and path segments.
  */
 function _parseHierarchicalPart(rest: string): {
   authority: CborArray;
-  pathSegments: CborTextString[];
+  pathSegments: TextOrPet[];
 } {
   const afterSlashes = rest.slice(2);
   const slashIdx = afterSlashes.indexOf('/');
   let authStr: string;
-  let pathSegments: CborTextString[];
+  let pathSegments: TextOrPet[];
   if (slashIdx >= 0) {
     authStr = afterSlashes.slice(0, slashIdx);
-    const pathStr = afterSlashes.slice(slashIdx + 1);
-    pathSegments = pathStr
-      .split('/')
-      .map((s) => new CborTextString(pctDecode(s)));
+    pathSegments = _parseRootedPath(afterSlashes.slice(slashIdx), true);
   } else {
     authStr = afterSlashes;
     pathSegments = [];
@@ -302,42 +468,43 @@ function _parseHierarchicalPart(rest: string): {
  *
  * Supports all RFC 3986 reference forms:
  *   Absolute URI:       https://example.com/path  → [scheme, authority, path, ...]
- *   Network-path ref:   //other.example.com/path  → [false, authority, path, ...]
+ *   Network-path ref:   //other.example.com/path  → [null, authority, path, ...]
  *   Absolute-path ref:  /abs/path                 → [true, path, ...]
  *   Relative-path ref:  foo, ../bar               → [uint(discard), path, ...]
- *   Same-document ref:  #frag, ?q=1, (empty)      → [0, ...]
+ *   Same-document ref:  #frag, ?q=1, (empty)      → [0, null, ...] or []
  *
- * Produces a compact representation with trailing defaults removed.
+ * Trailing defaults are left out, and dot segments are resolved.
  */
 function uriToCriItems(str: string): CborItem[] {
   // ── 1. Fragment ────────────────────────────────────────────────────────────
   let rest = str;
-  let fragment: string | null = null;
+  let fragment: TextOrPet | null = null;
   const hashIdx = rest.indexOf('#');
   if (hashIdx >= 0) {
-    fragment = pctDecode(rest.slice(hashIdx + 1));
+    fragment = pctDecode(rest.slice(hashIdx + 1), isFragmentAllowed);
     rest = rest.slice(0, hashIdx);
   }
 
   // ── 2. Query ───────────────────────────────────────────────────────────────
-  let queryItems: CborTextString[] | null = null;
+  let query: TextOrPet[] | null = null;
   const qIdx = rest.indexOf('?');
   if (qIdx >= 0) {
     const qs = rest.slice(qIdx + 1);
     rest = rest.slice(0, qIdx);
-    // Per draft-ietf-core-href §5.1:
-    //   [] (empty array) = absent query (no "?")  — this is the trailing default
-    //   [""] (one empty string) = present but empty query ("?")
-    //   ["k=v", ...] = query with parameters
-    queryItems = qs.split('&').map((s) => new CborTextString(pctDecode(s)));
+    // "?" without anything after it is `[""]`
+    query = qs.split('&').map((s) => pctDecode(s, isQueryItemAllowed));
   }
 
-  // ── 3. Detect reference form and build leading items ───────────────────────
+  // ── 3. Reference form: leading items and path ──────────────────────────────
   const items: CborItem[] = [];
+  let path: TextOrPet[];
+  // For what the URI doesn't have before something that it has
+  let unset = (): CborItem => CborSimple.NULL;
 
   const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.\-]*):([\s\S]*)$/.exec(rest);
   if (schemeMatch) {
     // Absolute URI: scheme + hier-part
+    unset = () => new CborArray([]);
     const schemeName = schemeMatch[1].toLowerCase();
     const hierPart = schemeMatch[2];
     const schemeId = SCHEME_ID_BY_NAME.get(schemeName);
@@ -348,293 +515,241 @@ function uriToCriItems(str: string): CborItem[] {
     );
     if (hierPart.startsWith('//')) {
       const { authority, pathSegments } = _parseHierarchicalPart(hierPart);
-      items.push(authority, new CborArray(pathSegments));
-    } else if (hierPart.startsWith('/')) {
-      const pathSegments = hierPart
-        .slice(1)
-        .split('/')
-        .map((s) => new CborTextString(pctDecode(s)));
-      items.push(CborSimple.NULL, new CborArray(pathSegments));
+      items.push(authority);
+      path = pathSegments;
     } else {
-      const pathSegments = hierPart
-        .split('/')
-        .map((s) => new CborTextString(pctDecode(s)));
-      items.push(CborSimple.TRUE, new CborArray(pathSegments));
+      const hierPath = hierPart.startsWith('/')
+        ? hierPart
+        : _normalizeRootlessPath(hierPart);
+      if (hierPath.startsWith('/')) {
+        items.push(CborSimple.NULL);
+        path = _parseRootedPath(hierPath, false);
+      } else if (hierPath === '') {
+        // `true` requires a path (§2.3). `null` is the default, left out at the end
+        if (query !== null || fragment !== null) items.push(CborSimple.NULL);
+        path = [];
+      } else {
+        items.push(CborSimple.TRUE);
+        path = _parsePath(hierPath).segments;
+      }
     }
   } else if (rest.startsWith('//')) {
     // Network-path reference: //authority/path
     const { authority, pathSegments } = _parseHierarchicalPart(rest);
-    items.push(CborSimple.FALSE, authority, new CborArray(pathSegments));
+    items.push(CborSimple.NULL, authority);
+    path = pathSegments;
   } else if (rest.startsWith('/')) {
     // Absolute-path reference: /path
-    const pathSegments = rest
-      .slice(1)
-      .split('/')
-      .map((s) => new CborTextString(pctDecode(s)));
-    items.push(CborSimple.TRUE, new CborArray(pathSegments));
+    items.push(CborSimple.TRUE);
+    path = _parseRootedPath(rest, false);
   } else if (rest === '') {
     // Same-document reference (only query/fragment differ from base)
     items.push(new CborUint(0n));
+    path = [];
   } else {
-    // Relative-path reference: count leading ../ sequences
-    let discard = 1n;
-    let pathRest = rest;
-    let hasDotSlash = false;
-    if (pathRest.startsWith('./')) {
-      hasDotSlash = true;
-      pathRest = pathRest.slice(2);
-    }
-    while (pathRest.startsWith('../')) {
-      discard++;
-      pathRest = pathRest.slice(3);
-    }
-    // Handle lone '..' or '.' at end
-    if (pathRest === '..') {
-      discard++;
-      pathRest = '';
-    } else if (pathRest === '.') {
-      pathRest = '';
-    }
+    // Relative-path reference
     // RFC 3986 §3.3 path-noscheme: the first segment of a relative-path reference
-    // must not contain ':' unless the path was explicitly prefixed with "./"
-    // (which disambiguates it from a scheme). Without "./" the colon makes the
-    // reference look like an absolute URI to parsers, and is most likely a typo.
-    // This check applies only when discard=1 (same-directory) and no "./" was given.
-    // For discard≥2 (e.g. "../foo:bar") the leading "../" already disambiguates.
-    if (discard === 1n && !hasDotSlash && pathRest !== '') {
-      const firstSeg = pathRest.split('/')[0];
-      if (firstSeg.includes(':'))
-        throw new SyntaxError(
-          `cri: invalid relative-path reference — first segment must not contain ':' without a './' prefix (RFC 3986 §3.3): ${JSON.stringify(str)}`
-        );
-    }
-    const pathSegments =
-      pathRest === ''
-        ? []
-        : pathRest.split('/').map((s) => new CborTextString(pctDecode(s)));
-    items.push(new CborUint(discard), new CborArray(pathSegments));
+    // must not contain ':', which would make the reference look like an absolute
+    // URI to parsers, and is most likely a typo. A segment before it, such as in
+    // "./foo:bar" or "../foo:bar", disambiguates it from a scheme.
+    if (rest.split('/', 1)[0].includes(':'))
+      throw new SyntaxError(
+        `cri: invalid relative-path reference — first segment must not contain ':' without a './' prefix (RFC 3986 §3.3): ${JSON.stringify(str)}`
+      );
+    const { segments, excess } = _parsePath(rest);
+    const discard = BigInt(excess + 1);
+    if (discard > MAX_DISCARD)
+      throw new SyntaxError(
+        `cri: discard count ${discard} exceeds ${MAX_DISCARD}`
+      );
+    items.push(new CborUint(discard));
+    // Never empty: "../" goes to a directory, and its path ends with a "/". So
+    // an empty segment has to replace the last one that is not discarded.
+    path = segments;
   }
 
-  // ── 4. Append query and fragment ──────────────────────────────────────────
-  if (queryItems !== null) items.push(new CborArray(queryItems));
-  if (fragment !== null) {
-    // When fragment is present but query is absent, use null as placeholder so that
-    // "no query" is distinguishable from "empty query []" at the query position.
-    if (queryItems === null) items.push(CborSimple.NULL);
-    items.push(new CborTextString(fragment));
-  }
+  // ── 4. The sections after that, up to the last one that is set ─────────────
+  const sections = [
+    path.length > 0 ? new CborArray(path) : null,
+    query !== null ? new CborArray(query) : null,
+    fragment,
+  ];
+  while (sections.at(-1) === null) sections.pop();
+  items.push(...sections.map((section) => section ?? unset()));
 
-  // ── 5. Trim trailing defaults ─────────────────────────────────────────────
-  // Remove null placeholder for absent query (always at items.length - 2 when present)
-  if (fragment !== null && queryItems === null) {
-    items.splice(items.length - 2, 1);
-  }
-  // Remove trailing empty PATH array — but only when it is truly the last element
-  // (i.e., neither a query nor a fragment follows it). An empty QUERY array []
-  // means "query is present but empty" (?), which must be preserved.
-  if (queryItems === null && fragment === null) {
-    const last = items[items.length - 1];
-    if (last instanceof CborArray && last.items.length === 0) {
-      items.pop();
-    }
-  }
-
-  // ── 6. Canonical same-document form ──────────────────────────────────────
-  // Per §5.2: [discard=0] with no other items is sent as [] (empty array).
-  if (
-    items.length === 1 &&
-    items[0] instanceof CborUint &&
-    (items[0] as CborUint).value === 0n
-  ) {
-    return [];
-  }
-
+  // §5.2: `[0]` is sent as an empty array
+  if (items.length === 1 && items[0] instanceof CborUint) return [];
   return items;
 }
 
-/**
- * Encode query and fragment items from `items[startIdx..]` into a URI suffix string.
- * Handles both the `[] = empty query`, `[items] = query params`, `null = absent query`,
- * and optional trailing text fragment.
- */
-function _criSuffix(items: readonly CborItem[], startIdx: number): string {
-  let idx = startIdx;
-  let result = '';
-
-  if (idx < items.length) {
-    const qi = items[idx];
-    if (qi instanceof CborArray) {
-      idx++;
-      // Per §5.1 / draft-ietf-core-href:
-      //   [] (empty array) = absent query — omit "?" entirely (trailing default)
-      //   [""] = present but empty query — emit "?"
-      //   ["k=v", ...] = query with parameters — emit "?k=v&..."
-      if (qi.items.length > 0) {
-        const params = qi.items.map((s) => {
-          if (!(s instanceof CborTextString))
-            throw new Error('cri: query item must be a text string');
-          return encodePct(s.value, isQueryItemAllowed);
-        });
-        result += '?' + params.join('&');
-      }
-      // [] = absent query → no '?' emitted
-    } else if (qi instanceof CborSimple && qi.value === 22) {
-      idx++; // explicit null = absent query component
-    }
-    // else: not a query item (text fragment follows); leave idx unchanged
-  }
-
-  if (idx < items.length && items[idx] instanceof CborTextString) {
-    result +=
-      '#' + encodePct((items[idx] as CborTextString).value, isFragmentAllowed);
-  }
-
-  return result;
+/** The segments of a path section, none if it isn't set. */
+function _pathSegments(section: CborItem | undefined): string[] {
+  return _sectionItems(section).map((s) => encodeTextOrPet(s, isPathAllowed));
 }
 
-/**
- * Encode a CRI path array into URI path segments.
- */
-function _criPathSegs(pathArr: CborArray): string[] {
-  return pathArr.items.map((s) => {
-    if (!(s instanceof CborTextString))
-      throw new Error('cri: path segment must be a text string');
-    return encodePct(s.value, isPathAllowed);
-  });
+/** The items of a path or query section, none if it isn't set. */
+function _sectionItems(section: CborItem | undefined): readonly CborItem[] {
+  if (_isUnset(section)) return [];
+  if (!(section instanceof CborArray))
+    throw new Error('cri: path and query must be arrays');
+  return section.items;
+}
+
+function _isUnset(section: CborItem | undefined): boolean {
+  return section === undefined || isSimple(section, CborSimple.NULL);
+}
+
+/** URI text for the query and the fragment. `[]` is no query, `[""]` is "?". */
+function _criSuffix(
+  query: CborItem | undefined,
+  fragment: CborItem | undefined
+): string {
+  const params = _sectionItems(query).map((s) =>
+    encodeTextOrPet(s, isQueryItemAllowed)
+  );
+  return (
+    (params.length > 0 ? '?' + params.join('&') : '') +
+    (_isUnset(fragment)
+      ? ''
+      : '#' + encodeTextOrPet(fragment, isFragmentAllowed))
+  );
 }
 
 /**
  * Convert CRI array items → URI string.
  *
- * Handles all CRI reference forms:
- *   Absolute:       first element is CborNint or CborTextString (scheme)
- *   Network-path:   first element is false (CborSimple(20))
- *   Absolute-path:  first element is true (CborSimple(21))
- *   Relative-path:  first element is CborUint (discard count ≥ 1)
- *   Same-document:  first element is CborUint(0)
+ * Doesn't notice everything a URI has no place for (extra items, IPv6 zone
+ * ids, …) — `criLiteral()` does, by converting the result back.
  */
 function criItemsToUri(items: readonly CborItem[]): string {
-  // Per §5.2: [] (empty array) is the canonical form of the same-document
-  // reference [discard=0] with no query or fragment.
+  // §5.2: [] is short for [0]
   if (items.length === 0) return '';
+  const [first, second] = items;
 
-  let idx = 0;
-  const first = items[idx++];
-
-  // ── Absolute URI ──────────────────────────────────────────────────────────
-  if (first instanceof CborNint || first instanceof CborTextString) {
-    let schemePart: string;
+  // ── Absolute URI, network-path reference ──────────────────────────────────
+  const isNetworkPath = _isUnset(first);
+  if (
+    first instanceof CborNint ||
+    first instanceof CborTextString ||
+    isNetworkPath
+  ) {
+    let result = '';
     if (first instanceof CborNint) {
       const name = SCHEME_NAME_BY_ID.get(first.value);
       if (name === undefined)
         throw new Error(`cri: unrecognised scheme-id ${first.value}`);
-      schemePart = name + ':';
-    } else {
-      schemePart = (first as CborTextString).value + ':';
+      result = name + ':';
+    } else if (first instanceof CborTextString) {
+      result = first.value + ':';
     }
 
-    if (idx >= items.length) return schemePart;
-
-    const second = items[idx++];
-    let authorityPart = '';
-    let rootedPath = false;
-
+    let isRooted = true;
     if (second instanceof CborArray) {
-      authorityPart = '//' + criAuthorityToUri(second);
-      rootedPath = true;
-    } else if (second instanceof CborSimple) {
-      if (second.value === 22)
-        rootedPath = true; // null = NOAUTH-ROOTBASED
-      else if (second.value === 21)
-        rootedPath = false; // true = NOAUTH-ROOTLESS
-      else
-        throw new Error(
-          `cri: unexpected no-authority value: simple(${second.value})`
-        );
-    } else {
+      result += '//' + criAuthorityToUri(second);
+    } else if (isNetworkPath) {
+      throw new Error('cri: a scheme or an authority is required after null');
+    } else if (isSimple(second, CborSimple.TRUE)) {
+      isRooted = false; // true = NOAUTH-ROOTLESS
+    } else if (!_isUnset(second)) {
       throw new Error('cri: unexpected type for authority element');
     }
 
-    let pathPart = '';
-    if (idx < items.length && items[idx] instanceof CborArray) {
-      const pathArr = items[idx++] as CborArray;
-      if (pathArr.items.length > 0) {
-        pathPart = (rootedPath ? '/' : '') + _criPathSegs(pathArr).join('/');
-      }
-    }
-
-    return schemePart + authorityPart + pathPart + _criSuffix(items, idx);
+    const suffix = _criSuffix(items[3], items[4]);
+    const segments = _pathSegments(items[2]);
+    if (segments.length > 0)
+      result += (isRooted ? '/' : '') + segments.join('/');
+    return result + suffix;
   }
 
-  // ── Network-path reference: [false, authority-array, path-array, ...] ─────
-  if (first instanceof CborSimple && first.value === 20) {
-    if (idx >= items.length || !(items[idx] instanceof CborArray))
-      throw new Error(
-        'cri: network-path reference requires an authority array'
-      );
-    const authority = criAuthorityToUri(items[idx++] as CborArray);
-    let pathPart = '';
-    if (idx < items.length && items[idx] instanceof CborArray) {
-      const pathArr = items[idx++] as CborArray;
-      if (pathArr.items.length > 0) {
-        pathPart = '/' + _criPathSegs(pathArr).join('/');
-      }
-    }
-    return '//' + authority + pathPart + _criSuffix(items, idx);
-  }
-
-  // ── Absolute-path reference: [true, path-array, ...] ─────────────────────
-  if (first instanceof CborSimple && first.value === 21) {
-    let pathPart = '/';
-    if (idx < items.length && items[idx] instanceof CborArray) {
-      const pathArr = items[idx++] as CborArray;
-      pathPart = '/' + _criPathSegs(pathArr).join('/');
-    }
-    return pathPart + _criSuffix(items, idx);
+  // ── Absolute-path reference: [true, path, ...] ────────────────────────────
+  if (isSimple(first, CborSimple.TRUE)) {
+    const suffix = _criSuffix(items[2], items[3]);
+    return '/' + _pathSegments(second).join('/') + suffix;
   }
 
   // ── Relative-path / same-document: [uint(discard), ...] ──────────────────
   if (first instanceof CborUint) {
+    // Checked before converting any text, which can be long
     const discard = first.value;
-
     if (discard === 0n) {
-      // Same-document reference: path unchanged, only query/fragment differ
-      return _criSuffix(items, idx);
+      // §6.1: adding to the path of the base can't be expressed
+      if (!_isUnset(second))
+        throw new Error('cri: no URI has a path with a discard count of 0');
+      return _criSuffix(items[2], items[3]);
     }
+    if (discard > MAX_DISCARD)
+      throw new Error(`cri: discard count ${discard} is too large`);
+    if (_sectionItems(second).length === 0)
+      throw new Error('cri: a discard count requires a path');
 
-    // discard=1 → same directory (no "../" prefix)
-    // discard=N → (N-1) "../" prefixes
-    const dotdots = discard === 1n ? '' : '../'.repeat(Number(discard) - 1);
-
-    let pathPart: string;
-    if (idx < items.length && items[idx] instanceof CborArray) {
-      const pathArr = items[idx++] as CborArray;
-      if (pathArr.items.length > 0) {
-        const segs = _criPathSegs(pathArr);
-        // §6.1: when discard=1, prefix with "./" if the first segment contains ":"
-        // to prevent URI parsers from misreading it as a scheme (RFC 3986 §3.3).
-        const needsDotSlash = discard === 1n && segs[0].includes(':');
-        pathPart = (needsDotSlash ? './' : dotdots) + segs.join('/');
-      } else {
-        // Empty path array (should be trimmed, but handle defensively)
-        pathPart = dotdots === '' ? './' : dotdots;
-      }
-    } else {
-      // No path array (trimmed away)
-      pathPart = dotdots === '' ? './' : dotdots;
-    }
-
-    return pathPart + _criSuffix(items, idx);
+    const suffix = _criSuffix(items[2], items[3]);
+    const segments = _pathSegments(second);
+    // discard=N → (N-1) "../" prefixes. Without one, a first segment that is
+    // empty or contains ":" would be read as something else (RFC 3986 §4.2).
+    const dots =
+      discard > 1n
+        ? '../'.repeat(Number(discard) - 1)
+        : segments[0] === '' || segments[0].includes(':')
+          ? './'
+          : '';
+    return dots + segments.join('/') + suffix;
   }
 
   throw new Error(`cri: unrecognised first element type in CRI array`);
+}
+
+/** Whether both encode to the same CBOR; `b` comes from `uriToCriItems()`. */
+function sameItem(a: CborItem, b: CborItem): boolean {
+  if (a instanceof CborSimple)
+    return b instanceof CborSimple && a.value === b.value;
+  if (a instanceof CborArray)
+    return (
+      b instanceof CborArray &&
+      a.encodingWidth === undefined &&
+      !a.indefiniteLength &&
+      sameItems(a.items, b.items)
+    );
+  if (a instanceof CborByteString)
+    return (
+      b instanceof CborByteString &&
+      a.encodingWidth === undefined &&
+      bytesEqual(a.value, b.value)
+    );
+  for (const type of [CborTextString, CborUint, CborNint])
+    if (a instanceof type)
+      return (
+        b instanceof type &&
+        a.encodingWidth === undefined &&
+        a.value === b.value
+      );
+  return false;
+}
+
+function sameItems(a: readonly CborItem[], b: readonly CborItem[]): boolean {
+  return a.length === b.length && a.every((item, i) => sameItem(item, b[i]));
+}
+
+/**
+ * `cri'…'` / `CRI'…'` for a CRI array, or `undefined` when no URI converts back
+ * to exactly these items. The array's own encoding width is left to the caller.
+ */
+function criLiteral(prefix: string, array: CborArray): string | undefined {
+  if (array.indefiniteLength) return undefined;
+  try {
+    const uri = criItemsToUri(array.items);
+    return sameItems(array.items, uriToCriItems(uri))
+      ? prefix + escapeAppString(uri)
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ─── CborItem subclasses ──────────────────────────────────────────────────────
 
 /**
  * Bare CRI array whose toCDN() emits cri'…' notation.
- * Falls back to generic array notation if the content cannot be expressed as a URI.
+ * Falls back to generic array notation if no URI converts back to the content.
  */
 export class CborCriExt extends CborArray {
   override _toCDN(
@@ -642,35 +757,24 @@ export class CborCriExt extends CborArray {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(BigInt(this.items.length))
-    );
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures
-    );
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    try {
-      return `${PREFIX_CRI}'${criItemsToUri(this.items)}'${eiSuffix}`;
-    } catch {
-      return super._toCDN(options, depth, path);
-    }
+        undefined,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(BigInt(this.items.length))
+          ),
+        () => criLiteral(PREFIX_CRI, this)
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
 /**
  * tag(99, CRI array) whose toCDN() emits CRI'…' notation.
- * Falls back to generic tag notation if the content cannot be expressed as a URI.
+ * Falls back to generic tag notation if no URI converts back to the content.
  */
 export class CborTaggedCriExt extends CborTag {
   constructor(content: CborArray) {
@@ -682,66 +786,60 @@ export class CborTaggedCriExt extends CborTag {
     depth: number,
     path?: readonly unknown[]
   ): string {
+    // Said already, so without a copy of the options
     if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const decision = decideTaggedAppSeqRendering(
+    const inner = this.content as CborArray;
+    // Unless it is asked for a literal, the notation of the source is kept
+    let keepsNotation = true;
+    const text = renderAppLiteral(
+      this,
       options,
-      this.appSeqSource,
       this.ednSource,
-      this.appSeqSourceFeatures,
-      this.appSeqEncodingEditsComplete
+      () =>
+        resolveEiSuffix(options, this.encodingWidth, () =>
+          canonicalEncodingWidth(TAG_CRI)
+        ),
+      () => {
+        keepsNotation = false;
+        // CRI'...'_N only encodes the tag's width. A non-canonical count header
+        // of the array is kept by the generic notation, as in 99(cri'...'_N).
+        return inner.encodingWidth === undefined
+          ? criLiteral(PREFIX_CRI_TAGGED, inner)
+          : undefined;
+      }
     );
-    if (decision === 'verbatim') return this.appSeqSource!;
-    if (decision === 'source')
-      return adjustRawAppSeqSource(
-        this.appSeqSource!,
-        options,
-        this.appSeqComments,
-        this.appSeqEncodingEdits
-      );
+    if (text !== undefined) {
+      // The preserved CRI'...' has no place for a width that was set later.
+      // `isAsParsed()` can't tell for a node that wasn't parsed itself, such
+      // as a copy made with `Object.assign()`.
+      if (this.ednSource === undefined && inner.encodingWidth !== undefined)
+        return super._toCDN(options, depth, path);
+      return text;
+    }
     // Like dt's content classes, cri's content (CborCriExt) re-switches to
     // its own app-string notation unless `appPrefix` is forced false here.
-    if (decision === 'structural')
-      return super._toCDN({ ...options, appPrefix: false }, depth, path);
-    try {
-      const inner = this.content as CborArray;
-      // CRI'...'_N only encodes the tag's width. If the inner array uses a
-      // non-canonical count header, fall back to generic tag notation to preserve it.
-      if (inner.encodingWidth !== undefined)
-        return super._toCDN(options, depth, path);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(TAG_CRI)
-      );
-      if (decision === 'adjusted')
-        return adjustAppSeqIndicator(
-          this.appSeqSource!,
-          eiSuffix,
-          options,
-          this.appSeqInnerEnd,
-          this.appSeqComments
-        );
-      return `${PREFIX_CRI_TAGGED}'${criItemsToUri(inner.items)}'${eiSuffix}`;
-    } catch {
-      return super._toCDN(options, depth, path);
-    }
+    // Content that has no such notation is left alone, as the option would
+    // also change the app-sequences nested in it.
+    return super._toCDN(
+      keepsNotation && criLiteral(PREFIX_CRI, inner) !== undefined
+        ? { ...options, appPrefix: false }
+        : options,
+      depth,
+      path
+    );
   }
 }
 
 // ─── Builder ──────────────────────────────────────────────────────────────────
 
-function stringFromAppSequence(items: CborItem[]): string {
-  if (items.length !== 1)
-    throw new SyntaxError('cri<<...>>: expected exactly one item');
-  const item = items[0];
-  if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborByteString) return utf8Strict.decode(item.value);
-  throw new SyntaxError('cri<<...>>: expected a text string or byte string');
-}
-
-function buildCriValue(prefix: string, uri: string): CborItem {
-  const criItems = uriToCriItems(uri);
-  const arr = new CborCriExt(criItems);
-  if (prefix === PREFIX_CRI_TAGGED) return new CborTaggedCriExt(arr);
-  return arr;
+function buildCriValue(
+  prefix: string,
+  uri: string,
+  onError: ((msg: string) => void) | undefined
+): CborItem {
+  checkPercentSigns(uri, onError);
+  const array = new CborCriExt(uriToCriItems(uri));
+  return prefix === PREFIX_CRI_TAGGED ? new CborTaggedCriExt(array) : array;
 }
 
 // ─── Extension factory ────────────────────────────────────────────────────────
@@ -762,12 +860,12 @@ export const cri: CborExtension = {
   // is set, without changing the returned node's class/identity.
   preserveAppSeqSource: 'optional',
 
-  parseAppString(prefix: string, content: string): CborItem {
-    return buildCriValue(prefix, content);
+  parseAppString(prefix, content, onError): CborItem {
+    return buildCriValue(prefix, content, onError);
   },
 
-  parseAppSequence(prefix: string, items: CborItem[]): CborItem {
-    return buildCriValue(prefix, stringFromAppSequence(items));
+  parseAppSequence(prefix, items, onError): CborItem {
+    return buildCriValue(prefix, stringFromAppSequence('cri', items), onError);
   },
 
   parseTag(tag: bigint, value: CborItem): CborItem | undefined {

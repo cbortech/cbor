@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest';
+import { CBOR } from '../index';
 import { fromJS } from './fromJS';
 import { toJS } from './toJS';
 import { CborUint } from '../ast/CborUint';
@@ -16,6 +17,7 @@ import { CborFloat } from '../ast/CborFloat';
 import { CborSimple } from '../ast/CborSimple';
 import { CborBigUint, CborBigNint } from '../ast/CborBignum';
 import { Simple } from '../simple';
+import { bytesToHex } from '../utils/hex';
 
 // ─── fromJS ───────────────────────────────────────────────────────────────────
 
@@ -103,6 +105,37 @@ describe("fromJS — number (integerAs default='int')", () => {
     const node = fromJS(Infinity);
     expect(node).toBeInstanceOf(CborFloat);
   });
+
+  // The largest and smallest numbers that fit, and the ones next to them
+  test.each([
+    [2 ** 64 - 2048, '1bfffffffffffff800'],
+    [2 ** 64, 'fa5f800000'],
+    [-(2 ** 64), '3bffffffffffffffff'],
+    [-(2 ** 64) - 4096, 'fbc3f0000000000001'],
+    [1e20, 'fb4415af1d78b58c40'],
+    [1e30, 'fb46293e5939a08cea'],
+    [-1e30, 'fbc6293e5939a08cea'],
+    [Number.MAX_VALUE, 'fb7fefffffffffffff'],
+  ])('%d → %s', (value, hex) => {
+    const bytes = CBOR.encode(value);
+    expect(bytesToHex(bytes)).toBe(hex);
+    expect(Number(CBOR.decode(bytes))).toBe(value);
+    expect(CBOR.fromCDN(CBOR.stringify(value)!).toCBOR()).toEqual(bytes);
+    expect(CBOR.encode({ a: [value] })).toEqual(
+      CBOR.fromCDN(`{"a": [${CBOR.stringify(value)}]}`).toCBOR()
+    );
+  });
+
+  test('a map with a large float as a key can be written as JSON', () => {
+    const js = CBOR.fromCDN('{1e30: 2, {-1e20: 1}: [3]}').toJS();
+    expect(js).toBeInstanceOf(MapEntries);
+    expect(JSON.stringify(js)).toBe(
+      '{"1e+30":2,"{-100000000000000000000.0:1}":[3]}'
+    );
+    expect(CBOR.encode(js)).toEqual(
+      CBOR.fromCDN('{1e30: 2, {-1e20: 1}: [3]}').toCBOR()
+    );
+  });
 });
 
 describe("fromJS — number with encodeIntegerAs='float'", () => {
@@ -165,6 +198,49 @@ describe('fromJS — Array', () => {
   test('nested [[1, 2]]', () => {
     const node = fromJS([[1, 2]]) as CborArray;
     expect(node.items[0]).toBeInstanceOf(CborArray);
+  });
+  test('a hole becomes undefined', () => {
+    const node = fromJS([, 1]) as CborArray;
+    expect(node.items[0]).toBe(CborSimple.UNDEFINED);
+    expect(node.toCDN()).toBe('[undefined,1]');
+    expect(bytesToHex(node.toCBOR())).toBe('82f701');
+    expect(node.toJS()).toStrictEqual([undefined, 1]);
+    expect(fromJS({ a: [1, , [,]] }).toCDN()).toBe(
+      '{"a":[1,undefined,[undefined]]}'
+    );
+    expect(fromJS(new Array(2)).toCDN()).toBe('[undefined,undefined]');
+    expect(fromJS(Tag.set([, 1], 100n)).toCDN()).toBe('100([undefined,1])');
+  });
+  describe('a Proxy can have any length', () => {
+    const withLength = (length: unknown) =>
+      new Proxy([1, 2], {
+        get(target, key, receiver) {
+          if (key === 'length') return length;
+          if (key === '2') throw new Error('read past the end');
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      });
+    const replacers = [undefined, (_: unknown, v: unknown) => v, ['a']];
+
+    test.each([
+      [1.5, '[1]'],
+      ['1', '[1]'],
+      [NaN, '[]'],
+      [-1, '[]'],
+    ])('%o → %s', (length, cdn) => {
+      for (const replacer of replacers)
+        expect(CBOR.stringify(withLength(length), { replacer })).toBe(cdn);
+    });
+    test.each([
+      [1n, TypeError],
+      [2 ** 32, RangeError],
+      [Infinity, RangeError],
+    ])('%o is an error', (length, error) => {
+      for (const replacer of replacers)
+        expect(() => CBOR.stringify(withLength(length), { replacer })).toThrow(
+          error
+        );
+    });
   });
 });
 
@@ -702,5 +778,94 @@ describe('fromJS — MapEntries', () => {
       [42, 'x'],
       ['y', 2],
     ]);
+  });
+});
+
+// ─── Map / Set / Date ─────────────────────────────────────────────────────────
+
+describe('fromJS — Map', () => {
+  test('becomes a map with the keys and values converted', () => {
+    const map = new Map<unknown, unknown>([
+      ['a', 1],
+      [2, new Map([[-1n, null]])],
+      [[1.5], { b: new Uint8Array([1]) }],
+      [new Map([[1, 2]]), undefined],
+    ]);
+    expect(CBOR.stringify(map)).toBe(
+      `{"a":1,2:{-1:null},[1.5]:{"b":h'01'},{1:2}:undefined}`
+    );
+    expect(bytesToHex(CBOR.encode(new Map([[1, 2]])))).toBe('a10102');
+    expect(CBOR.stringify({ m: new Map() })).toBe('{"m":{}}');
+  });
+
+  test('can have a tag', () => {
+    const map = Tag.set(new Map([[1, 2]]), 259n);
+    expect(CBOR.stringify(map)).toBe('259({1:2})');
+  });
+
+  test('that contains itself is an error', () => {
+    const map = new Map<unknown, unknown>();
+    map.set('self', map);
+    expect(() => fromJS(map)).toThrow('a value contains itself');
+  });
+
+  test('is given to extensions first', () => {
+    const tagged = {
+      fromJS: (value: unknown) =>
+        value instanceof Map ? new CborTextString(`${value.size}`) : undefined,
+    };
+    expect(CBOR.stringify([new Map([[1, 2]])], { extensions: [tagged] })).toBe(
+      '["1"]'
+    );
+  });
+});
+
+describe('fromJS — Set / Date need an extension', () => {
+  const asArray = {
+    fromJS: (value: unknown) =>
+      value instanceof Set ? fromJS([...value]) : undefined,
+  };
+
+  test.each([
+    ['Set', new Set([1]), "import { set } from '@cbortech/set-map-extensions'"],
+    ['empty Set', new Set(), 'extensions: [set]'],
+    ['Date', new Date(0), "import { dt_as_Date } from '@cbortech/cbor'"],
+    ['invalid Date', new Date(NaN), 'extensions: [dt_as_Date]'],
+  ])('%s', (_, value, hint) => {
+    for (const part of [value, { a: [value] }, new Map([[value, 1]])])
+      for (const convert of [CBOR.fromJS, CBOR.encode, CBOR.stringify]) {
+        expect(() => convert(part)).toThrow(TypeError);
+        expect(() => convert(part)).toThrow(hint);
+      }
+  });
+
+  test('and are converted with one', () => {
+    const value = { set: new Set([1, 2]), date: new Date(0) };
+    expect(
+      CBOR.stringify(value, { extensions: [asArray, CBOR.dt_as_Date] })
+    ).toBe(`{"set":[1,2],"date":DT'1970-01-01T00:00:00Z'}`);
+  });
+});
+
+test('JSON.stringify() works for MapEntries with a Set or Date as a key', () => {
+  const entries = MapEntries.from<[unknown, unknown]>([
+    [new Date(NaN), 1],
+    [[new Set([1]), 2], 3],
+  ]);
+  expect(JSON.stringify(entries)).toBe('{"{}":1,"[{},2]":3}');
+});
+
+test('JSON.stringify() keeps the tag and properties of such a key', () => {
+  const entries = MapEntries.from<[unknown, unknown]>([
+    [Tag.set(new Date(0), 100n), 1],
+    [Tag.set(new Date(0), 101n), 2],
+    [Object.assign(new Set([1]), { a: 1 }), 3],
+    [new Map([[1, Tag.set(new Set(), 102n)]]), 4],
+  ]);
+  expect(JSON.parse(JSON.stringify(entries))).toEqual({
+    '100({})': 1,
+    '101({})': 2,
+    '{"a":1}': 3,
+    '{1:102({})}': 4,
   });
 });

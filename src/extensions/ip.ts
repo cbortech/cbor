@@ -27,31 +27,18 @@ import { CborByteString } from '../ast/CborByteString';
 import { CborTag } from '../ast/CborTag';
 import { CborArray } from '../ast/CborArray';
 import { CborUint } from '../ast/CborUint';
-import { CborTextString } from '../ast/CborTextString';
 import { parseIPv4, parseIPv6, formatIPv4, formatIPv6 } from '../utils/ip';
+import { renderAppLiteral } from '../cdn/serializing/appSeqSource';
 import {
   resolveEiSuffix,
   canonicalEncodingWidth,
-  decideTaggedAppSeqRendering,
-  adjustRawAppSeqSource,
-  adjustAppSeqIndicator,
-} from '../cdn/serialize-utils';
+} from '../cdn/serializing/indicators';
+import { stringFromAppSequence } from './app-sequence';
 
 const PREFIX_IP = 'ip';
 const PREFIX_IP_TAGGED = 'IP';
 const TAG_IPV4 = 52n;
 const TAG_IPV6 = 54n;
-
-const utf8Strict = new TextDecoder('utf-8', { fatal: true });
-
-function stringFromAppSequence(items: CborItem[]): string {
-  if (items.length !== 1)
-    throw new SyntaxError('ip<<...>>: expected exactly one item');
-  const item = items[0];
-  if (item instanceof CborTextString) return item.value;
-  if (item instanceof CborByteString) return utf8Strict.decode(item.value);
-  throw new SyntaxError('ip<<...>>: expected a text string or byte string');
-}
 
 // ─── Address parsing ──────────────────────────────────────────────────────────
 
@@ -63,10 +50,11 @@ function parseAddress(str: string): { bytes: Uint8Array; isV4: boolean } {
 
 // ─── Address formatting ───────────────────────────────────────────────────────
 
-function formatAddress(bytes: Uint8Array): string {
+/** The spelling of an address, or `undefined` if the length isn't one's. */
+function formatAddress(bytes: Uint8Array): string | undefined {
   if (bytes.length === 4) return formatIPv4(bytes);
   if (bytes.length === 16) return formatIPv6(bytes);
-  throw new SyntaxError(`ip: unexpected byte length: ${bytes.length}`);
+  return undefined;
 }
 
 // ─── CIDR helpers ─────────────────────────────────────────────────────────────
@@ -86,13 +74,52 @@ function truncateToPrefix(bytes: Uint8Array, prefixLen: number): Uint8Array {
   return masked.slice(0, end);
 }
 
-function expandToFull(truncated: Uint8Array, fullLen: number): Uint8Array {
+/** The items that stand for a prefix, with or without a tag around them. */
+function prefixItems(prefixLen: number, truncated: Uint8Array): CborItem[] {
+  return [new CborUint(BigInt(prefixLen)), new CborByteString(truncated)];
+}
+
+/**
+ * The `address/length` spelling of a `[prefixLen, truncatedBytes]` array, or
+ * `undefined` when parsing it would not give back the same items: another
+ * shape (e.g. RFC 9164's interface format), an indefinite-length array, a
+ * prefix length out of range, bytes that aren't in the truncated form, or a
+ * non-canonical item encoding. The array's own width is left to the caller.
+ */
+function formatPrefix(array: CborArray, isV4: boolean): string | undefined {
+  if (array.indefiniteLength || array.items.length !== 2) return undefined;
+  const [len, bytes] = array.items;
+  if (!(len instanceof CborUint) || !(bytes instanceof CborByteString))
+    return undefined;
+  if (len.encodingWidth !== undefined || bytes.encodingWidth !== undefined)
+    return undefined;
+
+  const fullLen = isV4 ? 4 : 16;
+  if (len.value > BigInt(fullLen * 8) || bytes.value.length > fullLen)
+    return undefined;
+  const prefixLen = Number(len.value);
   const full = new Uint8Array(fullLen);
-  full.set(truncated);
-  return full;
+  full.set(bytes.value);
+  // `full` starts with `bytes.value`, so equal lengths leave only the host
+  // bits of the last byte to compare.
+  const truncated = truncateToPrefix(full, prefixLen);
+  if (
+    truncated.length !== bytes.value.length ||
+    truncated.some((b, i) => b !== bytes.value[i])
+  )
+    return undefined;
+  return `${formatAddress(full)}/${prefixLen}`;
 }
 
 // ─── CborItem subclasses ─────────────────────────────────────────────────────
+
+/** `ip'…'` / `IP'…'` around a spelling from the functions above, if any. */
+function ipLiteral(
+  prefix: string,
+  text: string | undefined
+): string | undefined {
+  return text === undefined ? undefined : `${prefix}'${text}'`;
+}
 
 /**
  * Bare IP address byte string whose toCDN() emits ip'…' notation.
@@ -100,29 +127,21 @@ function expandToFull(truncated: Uint8Array, fullLen: number): Uint8Array {
 export class CborIpExt extends CborByteString {
   override _toCDN(
     options: ToCDNOptions | undefined,
-    _depth: number,
+    depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false)
-      return super._toCDN(options, _depth, path);
-    const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-      canonicalEncodingWidth(BigInt(this.value.length))
-    );
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures
-    );
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    return `${PREFIX_IP}'${formatAddress(this.value)}'${eiSuffix}`;
+        undefined,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(BigInt(this.value.length))
+          ),
+        () => ipLiteral(PREFIX_IP, formatAddress(this.value))
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
@@ -134,7 +153,7 @@ export class CborIpPrefixExt extends CborArray {
   private readonly _isV4: boolean;
 
   constructor(prefixLen: number, truncated: Uint8Array, isV4: boolean) {
-    super([new CborUint(BigInt(prefixLen)), new CborByteString(truncated)]);
+    super(prefixItems(prefixLen, truncated));
     this._isV4 = isV4;
   }
 
@@ -143,27 +162,18 @@ export class CborIpPrefixExt extends CborArray {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      undefined,
-      this.appSeqSourceFeatures
-    );
-    // This form never emits an encoding indicator of its own (unlike the
-    // other ip/dt notations), so 'adjusted' only ever strips one.
-    if (decision === 'adjusted')
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        '',
+    return (
+      renderAppLiteral(
+        this,
         options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    const prefixLen = Number((this.items[0] as CborUint).value);
-    const truncated = (this.items[1] as CborByteString).value;
-    const full = expandToFull(truncated, this._isV4 ? 4 : 16);
-    return `${PREFIX_IP}'${formatAddress(full)}/${prefixLen}'`;
+        undefined,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(BigInt(this.items.length))
+          ),
+        () => ipLiteral(PREFIX_IP, formatPrefix(this, this._isV4))
+      ) ?? super._toCDN(options, depth, path)
+    );
   }
 }
 
@@ -182,94 +192,58 @@ export class CborTaggedIpExt extends CborTag {
     depth: number,
     path?: readonly unknown[]
   ): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth, path);
-    const decision = decideTaggedAppSeqRendering(
-      options,
-      this.appSeqSource,
-      this.ednSource,
-      this.appSeqSourceFeatures,
-      this.appSeqEncodingEditsComplete
+    return (
+      renderAppLiteral(
+        this,
+        options,
+        this.ednSource,
+        () =>
+          resolveEiSuffix(options, this.encodingWidth, () =>
+            canonicalEncodingWidth(this.tag)
+          ),
+        () => ipLiteral(PREFIX_IP_TAGGED, this._addressText())
+      ) ??
+      // Unlike dt's content classes, ip's content (CborByteString / CborArray
+      // / CborUint) never self-switches on `appPrefix`, so no need to force
+      // it false here — doing so would also force hex byte-string encoding
+      // (see CborByteString._toCDN), overriding `bstrEncoding`/`sqstr`.
+      super._toCDN(options, depth, path)
     );
-    if (decision === 'verbatim') return this.appSeqSource!;
-    if (decision === 'source')
-      return adjustRawAppSeqSource(
-        this.appSeqSource!,
-        options,
-        this.appSeqComments,
-        this.appSeqEncodingEdits
-      );
-    // Unlike dt's content classes, ip's content (CborByteString / CborArray
-    // / CborUint) never self-switches on `appPrefix`, so no need to force
-    // it false here — doing so would also force hex byte-string encoding
-    // (see CborByteString._toCDN), overriding `bstrEncoding`/`sqstr`.
-    if (decision === 'structural') return super._toCDN(options, depth, path);
-    if (decision === 'adjusted') {
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(this.tag)
-      );
-      return adjustAppSeqIndicator(
-        this.appSeqSource!,
-        eiSuffix,
-        options,
-        this.appSeqInnerEnd,
-        this.appSeqComments
-      );
-    }
-    const fullLen = this.tag === TAG_IPV4 ? 4 : 16;
-    const c = this.content as CborItem;
-    if (c instanceof CborByteString) {
-      // IP'...'_N only encodes the tag's width. If the inner byte string uses a
-      // non-canonical length header, fall back to generic tag notation to preserve it.
-      if (c.encodingWidth !== undefined)
-        return super._toCDN(options, depth, path);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(this.tag)
-      );
-      return `${PREFIX_IP_TAGGED}'${formatAddress(c.value)}'${eiSuffix}`;
-    }
-    if (
-      c instanceof CborArray &&
-      c.items.length === 2 &&
-      c.items[0] instanceof CborUint &&
-      c.items[1] instanceof CborByteString
-    ) {
-      // Fall back if the inner array or either of its items has non-canonical encoding.
-      if (
-        c.encodingWidth !== undefined ||
-        (c.items[0] as CborUint).encodingWidth !== undefined ||
-        (c.items[1] as CborByteString).encodingWidth !== undefined
-      )
-        return super._toCDN(options, depth, path);
-      const prefixLen = Number((c.items[0] as CborUint).value);
-      const full = expandToFull((c.items[1] as CborByteString).value, fullLen);
-      const eiSuffix = resolveEiSuffix(options, this.encodingWidth, () =>
-        canonicalEncodingWidth(this.tag)
-      );
-      return `${PREFIX_IP_TAGGED}'${formatAddress(full)}/${prefixLen}'${eiSuffix}`;
-    }
-    return super._toCDN(options, depth, path);
+  }
+
+  /**
+   * What to write between the quotes of IP'…', or `undefined` when only the
+   * generic tag notation keeps the content as it is. The indicator after
+   * IP'…' stands for the tag's width, so the content's has to be canonical.
+   */
+  private _addressText(): string | undefined {
+    const c = this.content;
+    const isV4 = this.tag === TAG_IPV4;
+    if (c instanceof CborByteString)
+      return c.encodingWidth === undefined && c.value.length === (isV4 ? 4 : 16)
+        ? formatAddress(c.value)
+        : undefined;
+    if (c instanceof CborArray && c.encodingWidth === undefined)
+      return formatPrefix(c, isV4);
+    return undefined;
   }
 }
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
 
 function buildIpValue(prefix: string, content: string): CborItem {
+  const tagged = prefix === PREFIX_IP_TAGGED;
+  const tagOf = (isV4: boolean) => (isV4 ? TAG_IPV4 : TAG_IPV6);
   const slashIdx = content.indexOf('/');
 
   if (slashIdx === -1) {
     const { bytes, isV4 } = parseAddress(content);
-    if (prefix === PREFIX_IP_TAGGED)
-      return new CborTaggedIpExt(
-        isV4 ? TAG_IPV4 : TAG_IPV6,
-        new CborByteString(bytes)
-      );
-    return new CborIpExt(bytes);
+    return tagged
+      ? new CborTaggedIpExt(tagOf(isV4), new CborByteString(bytes))
+      : new CborIpExt(bytes);
   }
 
   // CIDR notation — supported with both lowercase ip and uppercase IP.
-  // lowercase ip → bare [prefixLen, truncatedBytes] (no tag)
-  // uppercase IP → tag(52/54, [prefixLen, truncatedBytes])
-  const addrStr = content.slice(0, slashIdx);
   const lenStr = content.slice(slashIdx + 1);
   if (!/^\d+$/.test(lenStr))
     throw new SyntaxError(
@@ -277,7 +251,7 @@ function buildIpValue(prefix: string, content: string): CborItem {
     );
   const prefixLen = parseInt(lenStr, 10);
 
-  const { bytes, isV4 } = parseAddress(addrStr);
+  const { bytes, isV4 } = parseAddress(content.slice(0, slashIdx));
   const maxLen = isV4 ? 32 : 128;
   if (prefixLen > maxLen)
     throw new SyntaxError(
@@ -285,19 +259,15 @@ function buildIpValue(prefix: string, content: string): CborItem {
     );
 
   const truncated = truncateToPrefix(bytes, prefixLen);
-  if (prefix === PREFIX_IP_TAGGED) {
-    return new CborTaggedIpExt(
-      isV4 ? TAG_IPV4 : TAG_IPV6,
-      new CborArray([
-        new CborUint(BigInt(prefixLen)),
-        new CborByteString(truncated),
-      ])
-    );
-  }
-  return new CborIpPrefixExt(prefixLen, truncated, isV4);
+  return tagged
+    ? new CborTaggedIpExt(
+        tagOf(isV4),
+        new CborArray(prefixItems(prefixLen, truncated))
+      )
+    : new CborIpPrefixExt(prefixLen, truncated, isV4);
 }
 
-// ─── Factory ──────────────────────────────────────────────────────────────────
+// ─── Extension ───────────────────────────────────────────────────────────────
 
 /**
  * Create an ip/IP CborExtension (RFC 9164 / §3.3 of draft-ietf-cbor-edn-literals-27).
@@ -323,7 +293,7 @@ export const ip: CborExtension = {
   },
 
   parseAppSequence(prefix: string, items: CborItem[]): CborItem {
-    return buildIpValue(prefix, stringFromAppSequence(items));
+    return buildIpValue(prefix, stringFromAppSequence('ip', items));
   },
 
   parseTag(tag: bigint, value: CborItem): CborItem | undefined {

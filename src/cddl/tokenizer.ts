@@ -7,9 +7,11 @@
  * syntax highlighters stays in exact agreement with parsing behavior.
  */
 
+import { positionAt } from '../utils/lines';
 import { CddlSyntaxError } from './errors';
 import { hexToBytes } from '../utils/hex';
 import { base64ToBytes } from '../utils/base64';
+import { textEncoder } from '../utils/utf8';
 
 export type CddlTokenType =
   | 'ID'
@@ -84,10 +86,6 @@ export interface CddlComment {
   col: number;
 }
 
-// Shared codec instance — constructing TextEncoder per token is measurably
-// expensive in hot parsing paths (same pattern as cdn/parser.ts).
-const textEncoder = new TextEncoder();
-
 const isDigit = (c: string): boolean => c >= '0' && c <= '9';
 const isHexDigit = (c: string): boolean =>
   isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
@@ -128,6 +126,12 @@ export class CddlTokenizer {
     return this.input[this.pos] ?? '';
   }
 
+  /** Like `_ch()`, but both halves of a surrogate pair. */
+  private _char(): string {
+    const cp = this.input.codePointAt(this.pos);
+    return cp === undefined ? '' : String.fromCodePoint(cp);
+  }
+
   private _advance(): string {
     const ch = this.input[this.pos] ?? '';
     this.pos++;
@@ -140,11 +144,19 @@ export class CddlTokenizer {
     return ch;
   }
 
-  private _fail(message: string, line?: number, col?: number): never {
+  /**
+   * Fail at the current position, or for what starts at `offset` and has been
+   * read up to here.
+   */
+  private _fail(message: string, offset = this.pos): never {
+    // At least one character, except at the end of the input
+    const end = Math.max(this.pos, offset + 1);
+    // Not in between the two halves of a surrogate pair
+    const isSplit = (this.input.codePointAt(end - 1) ?? 0) > 0xffff;
     throw new CddlSyntaxError(message, {
-      offset: this.pos,
-      line: line ?? this.line,
-      column: col ?? this.col,
+      offset,
+      endOffset: Math.min(isSplit ? end + 1 : end, this.input.length),
+      ...positionAt(this.input, offset),
     });
   }
 
@@ -285,9 +297,8 @@ export class CddlTokenizer {
         }
         if (!isEAlpha(this._ch()))
           this._fail(
-            `expected a control operator name after '.' (e.g. .size), got ${this._eof() ? 'end of input' : JSON.stringify(this._ch())}`,
-            line,
-            col
+            `expected a control operator name after '.' (e.g. .size), got ${this._eof() ? 'end of input' : JSON.stringify(this._char())}`,
+            start
           );
         const op = this._scanIdText();
         return this._make('CTLOP', op, start, line, col);
@@ -341,7 +352,7 @@ export class CddlTokenizer {
         this._advance();
         return this._make('CARET', '^', start, line, col);
       default:
-        this._fail(`unexpected character ${JSON.stringify(ch)}`);
+        this._fail(`unexpected character ${JSON.stringify(this._char())}`);
     }
   }
 
@@ -393,8 +404,7 @@ export class CddlTokenizer {
    */
   private _scanNumber(start: number, line: number, col: number): CddlToken {
     if (this._ch() === '-') this._advance();
-    if (!isDigit(this._ch()))
-      this._fail(`expected a digit after '-'`, line, col);
+    if (!isDigit(this._ch())) this._fail(`expected a digit after '-'`, start);
 
     let isFloat = false;
 
@@ -402,7 +412,7 @@ export class CddlTokenizer {
       this._advance(); // 0
       this._advance(); // x
       if (!isHexDigit(this._ch()))
-        this._fail('expected hex digits after 0x', line, col);
+        this._fail('expected hex digits after 0x', start);
       while (isHexDigit(this._ch())) this._advance();
       // hexfloat fraction/exponent
       if (
@@ -416,15 +426,14 @@ export class CddlTokenizer {
         if (!/[pP]/.test(this._ch()))
           this._fail(
             "hexadecimal fraction requires a 'p' exponent (hexfloat)",
-            line,
-            col
+            start
           );
       }
       if (/[pP]/.test(this._ch())) {
         this._advance(); // p
         if (this._ch() === '+' || this._ch() === '-') this._advance();
         if (!isDigit(this._ch()))
-          this._fail("expected exponent digits after 'p'", line, col);
+          this._fail("expected exponent digits after 'p'", start);
         while (isDigit(this._ch())) this._advance();
         isFloat = true;
       }
@@ -435,11 +444,13 @@ export class CddlTokenizer {
       this._advance(); // 0
       this._advance(); // b
       if (!/[01]/.test(this._ch()))
-        this._fail('expected binary digits after 0b', line, col);
+        this._fail('expected binary digits after 0b', start);
       while (/[01]/.test(this._ch())) this._advance();
     } else {
-      if (this._ch() === '0' && isDigit(this.input[this.pos + 1] ?? ''))
-        this._fail('leading zeros are not allowed in CDDL numbers', line, col);
+      if (this._ch() === '0' && isDigit(this.input[this.pos + 1] ?? '')) {
+        this._advance();
+        this._fail('leading zeros are not allowed in CDDL numbers', start);
+      }
       while (isDigit(this._ch())) this._advance();
       // fraction — but never consume '..' (range operator)
       if (this._ch() === '.' && isDigit(this.input[this.pos + 1] ?? '')) {
@@ -451,7 +462,7 @@ export class CddlTokenizer {
         this._advance(); // e
         if (this._ch() === '+' || this._ch() === '-') this._advance();
         if (!isDigit(this._ch()))
-          this._fail("expected exponent digits after 'e'", line, col);
+          this._fail("expected exponent digits after 'e'", start);
         while (isDigit(this._ch())) this._advance();
         isFloat = true;
       }
@@ -592,9 +603,9 @@ export class CddlTokenizer {
         return out;
       }
       if (ch === '\\') {
-        const eLine = this.line;
-        const eCol = this.col;
+        const eStart = this.pos;
         this._advance();
+        const escaped = this._char();
         const e = this._advance();
         switch (e) {
           case '"':
@@ -622,19 +633,18 @@ export class CddlTokenizer {
             out += '\t';
             break;
           case 'u':
-            out += this._readUnicodeEscape(eLine, eCol);
+            out += this._readUnicodeEscape(eStart);
             break;
           case "'":
             if (!isBytes)
               this._fail(
                 `\\' is only valid in byte string literals; text strings do not need it`,
-                eLine,
-                eCol
+                eStart
               );
             out += "'";
             break;
           default:
-            this._fail(`invalid escape sequence \\${e}`, eLine, eCol);
+            this._fail(`invalid escape sequence \\${escaped}`, eStart);
         }
         continue;
       }
@@ -645,9 +655,9 @@ export class CddlTokenizer {
             'text string literals cannot span lines (escape the newline as \\n)'
           );
         if (ch === '\r') {
-          this._advance();
-          if (this._ch() !== '\n')
+          if (this.input[this.pos + 1] !== '\n')
             this._fail('bare CR is not allowed in byte string literals');
+          this._advance();
           this._advance();
           out += '\r\n';
         } else {
@@ -677,28 +687,26 @@ export class CddlTokenizer {
    * (leading zeros allowed, surrogates rejected) or 4 hex digits, where a
    * high surrogate must be immediately followed by `\uXXXX` low surrogate.
    */
-  private _readUnicodeEscape(eLine: number, eCol: number): string {
+  private _readUnicodeEscape(eStart: number): string {
     if (this._ch() === '{') {
       this._advance();
       let hex = '';
       while (isHexDigit(this._ch())) hex += this._advance();
       if (hex.length === 0)
-        this._fail('\\u{} escape requires at least one hex digit', eLine, eCol);
+        this._fail('\\u{} escape requires at least one hex digit', eStart);
       if (this._ch() !== '}')
-        this._fail("expected '}' to close \\u{...} escape", eLine, eCol);
+        this._fail("expected '}' to close \\u{...} escape", eStart);
       this._advance();
       const cp = parseInt(hex, 16);
       if (cp > 0x10ffff)
         this._fail(
           `\\u{${hex}} is above the Unicode code point maximum U+10FFFF`,
-          eLine,
-          eCol
+          eStart
         );
       if (cp >= 0xd800 && cp <= 0xdfff)
         this._fail(
           `\\u{${hex}} is a surrogate code point, not a Unicode scalar value`,
-          eLine,
-          eCol
+          eStart
         );
       return String.fromCodePoint(cp);
     }
@@ -706,7 +714,7 @@ export class CddlTokenizer {
       let hex = '';
       for (let i = 0; i < 4; i++) {
         if (!isHexDigit(this._ch()))
-          this._fail('\\u escape requires four hex digits', eLine, eCol);
+          this._fail('\\u escape requires four hex digits', eStart);
         hex += this._advance();
       }
       return parseInt(hex, 16);
@@ -717,8 +725,7 @@ export class CddlTokenizer {
       if (this._ch() !== '\\' || this.input[this.pos + 1] !== 'u')
         this._fail(
           'high surrogate \\u escape must be followed by a low surrogate \\u escape',
-          eLine,
-          eCol
+          eStart
         );
       this._advance();
       this._advance();
@@ -726,15 +733,14 @@ export class CddlTokenizer {
       if (lo < 0xdc00 || lo > 0xdfff)
         this._fail(
           'high surrogate \\u escape must be followed by a low surrogate \\u escape',
-          eLine,
-          eCol
+          eStart
         );
       return String.fromCodePoint(
         0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
       );
     }
     if (cp >= 0xdc00 && cp <= 0xdfff)
-      this._fail('lone low surrogate \\u escape', eLine, eCol);
+      this._fail('lone low surrogate \\u escape', eStart);
     return String.fromCodePoint(cp);
   }
 }

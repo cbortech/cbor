@@ -14,15 +14,27 @@ import type {
   ReadonlyToCDNOptions,
 } from '../types';
 import { CBOR_OMIT } from '../types';
+import { decideTaggedAppSeqRendering } from '../cdn/serializing/appSeqSource';
 import {
-  convertCommentText,
-  resolveIndent,
+  deleteInternalOptions,
+  hideUnreadableSource,
+  shownAs,
+  unreadableFor,
+} from './without-float';
+import {
+  formatTrailingComments,
   splitLeadingComments,
-  shouldEmitComments,
   resolveCommentStyle,
-} from '../cdn/serialize-utils';
+  showsComments,
+  ADDED_COMMENTS,
+  IN_CHAIN,
+  IN_RETRY,
+  type RenderedCdn,
+} from '../cdn/serializing/comments';
 import { CborWriter } from '../cbor/encode';
+import { Comparison } from '../cbor/comparison';
 import { bytesToSpacedHexUpper } from '../utils/hex';
+import { OPTION_NAMES, ownOptions, withDefaults } from '../utils/options';
 
 /** @internal One line of an annotated hex dump. */
 export interface AnnotatedLine {
@@ -42,8 +54,8 @@ export interface AppSeqEncodingEdit {
 }
 
 /**
- * Original literal features used by the sole item inside a preserved
- * `prefix<<item>>` source. They let serialization honour an explicitly
+ * Original literal features used by the items inside a preserved
+ * `prefix<<item, ...>>` source. They let serialization honour an explicitly
  * disabled sibling `preserve*` option instead of replaying that literal
  * verbatim through `preserveAppPrefix`.
  */
@@ -152,7 +164,85 @@ function normalizeCdnOverride(
  * `_toJS()`/`_toJSChild()` so that not using `itemOptions` never allocates a
  * path array.
  */
+const NO_COMMENTS: readonly CborComment[] = [];
+
 const EMPTY_PATH: readonly unknown[] = Object.freeze([]);
+
+/** What the default `_toCBOR()` returned or threw, and that to compare. */
+interface DefaultEncoding {
+  node: CborItem;
+  result: Uint8Array | { error: unknown };
+  bytes: Uint8Array;
+  marks: readonly number[];
+}
+
+/** Set while comparing: where the default `_toCBOR()` adds what it did. */
+let defaultEncodings: DefaultEncoding[] | undefined;
+
+/** `CborItem._encode()` for comparing nodes. Doesn't throw. */
+function encodeToCompare(
+  node: CborItem,
+  writer: CborWriter,
+  comparison: Comparison,
+  options: ToCBOROptions | undefined
+): void {
+  const endSpan = comparison.startSpan(node, writer);
+  try {
+    if (node._toCBOR === CborItem.prototype._toCBOR)
+      node._encodeTo(writer, options);
+    else writeWithMarks(node, writer, comparison, options);
+  } catch (error) {
+    comparison.failure ??= { error };
+    // One that no CBOR item starts with
+    writer.writeByte(0x1c);
+  }
+  endSpan?.();
+}
+
+/**
+ * `writer.writeBytes(node._toCBOR(options))`, but also with the marks, if that
+ * gets to the default `_toCBOR()`: through `super`, or because a `Proxy` wraps
+ * the methods of the node.
+ */
+function writeWithMarks(
+  node: CborItem,
+  writer: CborWriter,
+  comparison: Comparison,
+  options: ToCBOROptions | undefined
+): void {
+  const outer = defaultEncodings;
+  const found: DefaultEncoding[] = (defaultEncodings = []);
+  let bytes: Uint8Array | undefined;
+  let failure: { error: unknown } | undefined;
+  try {
+    bytes = node._toCBOR(options);
+  } catch (error) {
+    failure = { error };
+  } finally {
+    defaultEncodings = outer;
+  }
+  // Other nodes can have been encoded meanwhile. A `Proxy` may have called the
+  // method for the node itself, which then isn't `node` but has the same class.
+  const prototype: unknown = Object.getPrototypeOf(node);
+  const own =
+    found.find(({ result }) =>
+      failure
+        ? 'error' in result && result.error === failure.error
+        : result === bytes
+    ) ??
+    found.find((encoding) => encoding.node === node) ??
+    found.find(
+      (encoding) => Object.getPrototypeOf(encoding.node) === prototype
+    );
+  if (failure) {
+    comparison.failure ??= failure;
+    if (!own) throw failure.error;
+  }
+  const written = bytes ?? own!.bytes;
+  for (const mark of own?.marks ?? [])
+    if (mark < written.length) comparison.addMark(writer.length + mark);
+  writer.writeBytes(written);
+}
 
 /**
  * @internal
@@ -220,10 +310,9 @@ export function withoutReviver(
  * the only field on `ToJSOptions` that's an ordinary mutable container, so
  * it's the only one that needs its own copy here.
  */
-export function toReadonlyNodeOptions(
-  options: ToJSOptions
-): ReadonlyToJSNodeOptions {
+function toReadonlyNodeOptions(options: ToJSOptions): ReadonlyToJSNodeOptions {
   const { reviver: _reviver, extensions, ...rest } = options;
+  deleteInternalOptions(rest);
   return extensions ? { ...rest, extensions: [...extensions] } : rest;
 }
 
@@ -450,14 +539,10 @@ function recordOccurrence(
 // Much simpler than toJS()'s: there is no reviver, so no scenario ever
 // needs a node's itemOptions decision to be tied to *which* of two
 // differently-revived contexts produced it — the one thing DispatchCache's
-// whole occurrence/RAW_PASS_MARKER design exists for. toCDN() already has
-// its own, unrelated reason a node can be rendered more than once per
-// parent render (see `CdnItemContext`'s own doc), and the existing code's
-// own answer to that (see `serializeContainer` in cdn/serialize-utils.ts)
-// is to accept it rather than cache around it — a real, resolved
-// instance-level cache having already turned out unsafe there (see
-// `CborTag._isMultiWordText`). So `itemOptions` here just resolves fresh
-// on every call, with no cache at all.
+// whole occurrence/RAW_PASS_MARKER design exists for. A container renders
+// each entry once, but may resolve its options a few times (see
+// `CdnItemContext`'s own doc). `itemOptions` just resolves fresh on every
+// call, with no cache at all.
 
 /**
  * @internal
@@ -476,18 +561,23 @@ export function needsCdnItemDispatch(
  * Build the copied-`textStringFormat` view of `options` handed to
  * `CdnItemContext.options` — the `toCDN()` analogue of
  * `toReadonlyNodeOptions`; see `ReadonlyToCDNOptions`. Also strips
- * `CDN_OVERRIDE_TRACKER` (see there) — `ctx.options` is documented as
- * reflecting the current *effective options*, so it should never expose an
- * internal, out-of-band bookkeeping key that isn't part of `ToCDNOptions` at
- * all, even though it isn't otherwise observable through any named field.
+ * the internal options, which have symbols as keys — `ctx.options` is
+ * documented as reflecting the current *effective options*, so it should never
+ * expose one that isn't part of `ToCDNOptions` at all. It would also have an
+ * effect on another node that `ctx.options` is passed on to.
  */
-export function toReadonlyCdnOptions(
-  options: ToCDNOptions
-): ReadonlyToCDNOptions {
+function toReadonlyCdnOptions(options: ToCDNOptions): ReadonlyToCDNOptions {
   const { textStringFormat, ...rest } = options as ToCDNOptions & {
     [CDN_OVERRIDE_TRACKER]?: CdnOverrideTrackerBox;
+    [ADDED_COMMENTS]?: unknown;
+    [IN_CHAIN]?: unknown;
+    [IN_RETRY]?: unknown;
   };
   delete rest[CDN_OVERRIDE_TRACKER];
+  delete rest[ADDED_COMMENTS];
+  delete rest[IN_CHAIN];
+  delete rest[IN_RETRY];
+  deleteInternalOptions(rest);
   return textStringFormat
     ? { ...rest, textStringFormat: [...textStringFormat] }
     : rest;
@@ -567,6 +657,14 @@ export abstract class CborItem {
   blankLineBefore?: boolean;
 
   /**
+   * @internal
+   * Whether this is encoded as another value than the one in its source.
+   */
+  get _isRounded(): boolean {
+    return false;
+  }
+
+  /**
    * Original app-string/-sequence source text — `prefix'...'`,
    * `` prefix`...` ``, or `prefix<<...>>` — set by the parser when the
    * resolving extension declares `preserveAppSeqSource: 'optional'`. A
@@ -574,7 +672,9 @@ export abstract class CborItem {
    * `ToCDNOptions.preserveAppPrefix`) to round-trip the exact original
    * spelling instead of always regenerating `prefix'...'` notation from the
    * resolved value. Left `undefined` for nodes not parsed from one of these
-   * forms.
+   * forms, and if the text may not say what the node is: with an encoding
+   * indicator that was ignored in it, or one that is outside of it. Nor is it
+   * set if the text can only be read with `strict: false`, due to a `... + 1`.
    */
   appSeqSource?: string;
 
@@ -610,19 +710,20 @@ export abstract class CborItem {
 
   /**
    * For an `appSeqSource` parsed from `prefix<<item>>` notation: the offset
-   * within `appSeqSource`, relative to its own start, where the sole inner
+   * within `appSeqSource`, relative to its own start, where the inner
    * item's own consumption ends — i.e. right after its own encoding
-   * indicator, if it had one. Lets `adjustAppSeqIndicator` locate and strip
-   * that inner indicator exactly, regardless of what (whitespace, a
-   * trailing comma, a comment) separates it from the closing `>>`, rather
+   * indicator, if it had one. With several items, the offsets for all of
+   * them, in order. Lets `adjustAppSeqIndicator` locate and strip
+   * the inner indicators exactly, regardless of what (whitespace, a
+   * trailing comma, a comment) separates them from the closing `>>`, rather
    * than pattern-matching text near `>>`. `undefined` when `appSeqSource`
-   * isn't `<<...>>` notation, or wasn't captured with a single inner item.
+   * isn't `<<...>>` notation, or has no items.
    */
-  appSeqInnerEnd?: number;
+  appSeqInnerEnd?: number | readonly number[];
 
   /**
-   * Literal-preservation features present in the sole item of a captured
-   * `prefix<<item>>` source. Used to resolve explicitly disabled
+   * Literal-preservation features present in the items of a captured
+   * `prefix<<item, ...>>` source. Used to resolve explicitly disabled
    * `preserve*` options without treating unrelated options as conflicts.
    */
   appSeqSourceFeatures?: AppSeqSourceFeatures;
@@ -663,7 +764,7 @@ export abstract class CborItem {
    * such a string onto the container's own line, even though the entry
    * itself has no nested array/map, since a multi-word string reads better
    * with room of its own. See `isMultiWordText()`/`isMultiWordByteString()`
-   * in `cdn/serialize-utils.ts`. Takes `options` because whether a byte
+   * in `cdn/serializing/multiWord.ts`. Takes `options` because whether a byte
    * string even renders as text (`'...'`) rather than a prefixed literal
    * (`h'...'`, `b64'...'`, ...) depends on the `sqstr` option.
    *
@@ -696,21 +797,15 @@ export abstract class CborItem {
    * it either way) — only `CborTag` (and, transitively, `CborAppSeqResult`
    * delegating to its inner value) actually consult it.
    *
-   * `path` is this entry's own full path (see `CdnItemContext.path`),
-   * passed down by the same caller for the same reason `renderEntry`
-   * receives it: `CborTag`/`CborAppSeqResult` re-render `this` here (see
-   * their own overrides) purely to answer this method's question, and that
-   * re-render must resolve any of *its own* descendants' `itemOptions`
-   * against the entry's real path — not an empty one — or a descendant
-   * several levels inside a tag-wrapped entry could see a different
-   * `ctx.path` here than the real render further down gives it. Only
-   * `CborTag`/`CborAppSeqResult` consult it; every other override ignores
-   * it, the same as `strict`.
+   * `rendered` is what this was rendered as, without a line break: with one,
+   * the container can't be on one line anyway, so nobody asks. Rendering it
+   * here instead would take exponential time for nested items. Only
+   * `CborTag`/`CborAppSeqResult` consult it, the same as `strict`.
    */
   _isMultiWordText(
     _options: ToCDNOptions | undefined,
-    _strict = true,
-    _path?: readonly unknown[]
+    _strict: boolean,
+    _rendered: string
   ): boolean {
     return false;
   }
@@ -735,7 +830,8 @@ export abstract class CborItem {
 
   /** Serialize this node to CBOR binary. */
   toCBOR(options?: ToCBOROptions): Uint8Array {
-    const merged = this._defaults ? { ...this._defaults, ...options } : options;
+    // There are no options for this yet, so there is nothing to read
+    const merged = withDefaults(this._defaults, options);
     const writer = new CborWriter();
     this._encode(writer, merged);
     return writer.finish();
@@ -743,23 +839,23 @@ export abstract class CborItem {
 
   /** Serialize this node to a CDN text string. */
   toCDN(options?: ToCDNOptions): string {
-    let merged = this._defaults ? { ...this._defaults, ...options } : options;
+    let merged: ToCDNOptions | undefined = withDefaults(
+      this._defaults,
+      options,
+      OPTION_NAMES.toCDN
+    );
     if (merged) merged = resolveDeprecatedAppPrefixAliases(merged);
     if (merged?.preserveAll) merged = expandPreserveAll(merged);
     const eff = this._resolveCdnOptions(merged, EMPTY_PATH, {});
-    const body = this._toCDN(eff, 0, EMPTY_PATH);
+    const { text, unwritten } = this._render(eff, 0, EMPTY_PATH);
     // Single-line output strips comments: `#`/`//` comments need a newline
     // to terminate, so they cannot be emitted without breaking the guarantee
     // that single-line output contains no newlines.
-    if (!shouldEmitComments(eff) || resolveIndent(eff) === null) return body;
+    if (!showsComments(eff)) return text;
     const style = resolveCommentStyle(eff);
     const { ownLines, inlinePrefix } = splitLeadingComments(this, '', style);
-    const trailing = this.comments?.trailing ?? [];
-    const bodyWithTrailing =
-      trailing.length === 0
-        ? body
-        : `${body} ${trailing.map((c) => convertCommentText(c, style).trimEnd()).join(' ')}`;
-    return [...ownLines, `${inlinePrefix}${bodyWithTrailing}`].join('\n');
+    const trailing = formatTrailingComments(this, unwritten, eff, '');
+    return [...ownLines, `${inlinePrefix}${text}${trailing}`].join('\n');
   }
 
   /**
@@ -780,7 +876,7 @@ export abstract class CborItem {
    * children during conversion, so the walk is bottom-up.
    */
   toJS(options?: ToJSOptions): unknown {
-    const merged = this._defaults ? { ...this._defaults, ...options } : options;
+    const merged = withDefaults(this._defaults, options, OPTION_NAMES.toJS);
     const result = needsItemDispatch(merged)
       ? this._toJSChild(
           withDispatchCache(merged!),
@@ -809,14 +905,23 @@ export abstract class CborItem {
    * // FF        -- "break"
    */
   toHexDump(options?: ToHexDumpOptions): string {
-    let merged: (ToHexDumpOptions & ToCDNOptions) | undefined = this._defaults
-      ? { ...this._defaults, ...options }
-      : options;
+    let merged: (ToHexDumpOptions & ToCDNOptions) | undefined = withDefaults(
+      this._defaults,
+      ownOptions(options, OPTION_NAMES.toHexDump),
+      // The defaults also have those for the CDN in the comments
+      OPTION_NAMES.toHexDump,
+      OPTION_NAMES.toCDN
+    );
     if (merged) merged = resolveDeprecatedAppPrefixAliases(merged);
     const raw = merged?.indent ?? 3;
     const indentStr = typeof raw === 'string' ? raw : ' '.repeat(raw);
     const marker = (merged?.commentStyle ?? '--') + ' ';
-    const lines = this._toHexDump(0, merged);
+    // `indent` is that of the lines, so not for values within a comment. These
+    // have to fit on one line, as the next would be read as hex digits.
+    const lines = this._toHexDump(
+      0,
+      merged && { ...merged, indent: undefined }
+    );
     // A plain loop, not Math.max(...spread): spreading one argument per line
     // overflows the call stack for items with hundreds of thousands of lines.
     let maxPrefixLen = 0;
@@ -828,7 +933,12 @@ export abstract class CborItem {
     return lines
       .map((l) => {
         const prefix = indentStr.repeat(l.depth) + l.hex;
-        return prefix.padEnd(col) + marker + l.comment;
+        // Whole runs of white space: a pattern for those with a line break in
+        // them would start over at each space
+        const comment = /[\r\n]/.test(l.comment)
+          ? l.comment.replace(/\s+/g, (s) => (/[\r\n]/.test(s) ? ' ' : s))
+          : l.comment;
+        return prefix.padEnd(col) + marker + comment;
       })
       .join('\n');
   }
@@ -845,11 +955,12 @@ export abstract class CborItem {
    * built-in base classes implements `_encodeTo()`.
    */
   _encode(writer: CborWriter, options?: ToCBOROptions): void {
-    if (this._toCBOR !== CborItem.prototype._toCBOR) {
-      writer.writeBytes(this._toCBOR(options));
-      return;
-    }
-    this._encodeTo(writer, options);
+    if (writer.comparison)
+      encodeToCompare(this, writer, writer.comparison, options);
+    else if (writer.countOnce) writer.countOnce(this, options);
+    else if (this._toCBOR === CborItem.prototype._toCBOR)
+      this._encodeTo(writer, options);
+    else writer.writeBytes(this._toCBOR(options));
   }
 
   /**
@@ -878,8 +989,19 @@ export abstract class CborItem {
    */
   _toCBOR(options?: ToCBOROptions): Uint8Array {
     const writer = new CborWriter();
+    const encodings = defaultEncodings;
+    if (!encodings) {
+      this._encodeTo(writer, options);
+      return writer.finish();
+    }
+    // Something else than CBOR is only for `encodings`, not for the caller
+    const comparison = (writer.comparison = new Comparison());
     this._encodeTo(writer, options);
-    return writer.finish();
+    const bytes = writer.finish();
+    const { failure, marks } = comparison;
+    encodings.push({ node: this, result: failure ?? bytes, bytes, marks });
+    if (failure) throw failure.error;
+    return bytes;
   }
 
   /**
@@ -904,13 +1026,75 @@ export abstract class CborItem {
 
   /**
    * @internal
+   * `_toCDN()`, along with the comments from within this node that are not
+   * part of the text, for the caller to put after it. Which ones that are can
+   * depend on what happens while rendering, so this is the only reliable way
+   * to know. Nodes don't keep anything of it for later calls.
+   */
+  _render(
+    options: ToCDNOptions | undefined,
+    depth: number,
+    path?: readonly unknown[]
+  ): RenderedCdn {
+    // Not in here, as items can be nested as deep as the stack allows
+    if (unreadableFor(options))
+      return renderReadable(this, options, depth, path);
+    return {
+      text: this._toCDN(options, depth, path),
+      unwritten: this._unwrittenComments(options),
+    };
+  }
+
+  /**
+   * @internal
+   * The comments from within this node that `_toCDN()` certainly doesn't write
+   * with these options, for decisions to make before rendering.
+   */
+  _unwrittenComments(
+    options: ToCDNOptions | undefined
+  ): readonly CborComment[] {
+    const dangling = this.comments?.dangling;
+    if (!dangling?.length) return NO_COMMENTS;
+    if (this._holdsComments) return NO_COMMENTS;
+    return this.appSeqComments?.length &&
+      options?.appPrefix !== false &&
+      decideTaggedAppSeqRendering(
+        options,
+        this.appSeqSource,
+        undefined,
+        this.appSeqSourceFeatures,
+        undefined,
+        this
+      ) === 'adjusted'
+      ? NO_COMMENTS
+      : dangling;
+  }
+
+  /**
+   * @internal
+   * Whether `_unwrittenComments()` may turn out to have missed some comments
+   * once this is rendered. If it does not, the text is one that is the same at
+   * any depth.
+   */
+  _mayLeaveComments(_options: ToCDNOptions | undefined): boolean {
+    return false;
+  }
+
+  /**
+   * @internal
+   * Whether there are brackets that `_toCDN()` writes the comments in.
+   */
+  get _holdsComments(): boolean {
+    return false;
+  }
+
+  /**
+   * @internal
    * Resolve `options.itemOptions` for this node (if any), returning the
    * options a caller should use for both this node's own `_toCDN()` call
    * and (via `_isMultiWordText()`) any layout probe of it — see
    * `CdnItemContext`. Unlike `toJS()`'s `_toJSChild()`, this never caches:
-   * see the "toCDN() per-item dispatch" note above `needsCdnItemDispatch`
-   * for why that's both unnecessary and, per this codebase's own prior
-   * experience with `CborTag._isMultiWordText`, unsafe here specifically.
+   * see the "toCDN() per-item dispatch" note above `needsCdnItemDispatch`.
    *
    * `ctx` follows the same "no `key`, derived from `path`'s last element"
    * convention `_toJSChild()` uses (see there) — a caller passes
@@ -924,12 +1108,16 @@ export abstract class CborItem {
     if (!needsCdnItemDispatch(options)) return options;
     const key =
       ctx.isMapKey || path.length === 0 ? undefined : path[path.length - 1];
-    const override = options!.itemOptions!(this, {
-      ...ctx,
-      key,
-      path,
-      options: toReadonlyCdnOptions(options!),
-    });
+    const override = ownOptions(
+      options!.itemOptions!(shownAs(this, options), {
+        ...ctx,
+        parent: shownAs(ctx.parent, options),
+        key,
+        path,
+        options: toReadonlyCdnOptions(options!),
+      }),
+      OPTION_NAMES.toCDN
+    );
     if (!override) return options;
     const tracker = (
       options as ToCDNOptions & {
@@ -1053,12 +1241,16 @@ export abstract class CborItem {
       // mutating what it read. Computed fresh here (never cached) so it
       // always reflects exactly what's in effect for *this* call, not a
       // stale snapshot from an earlier resolution of the same occurrence.
-      override = options.itemOptions(this, {
-        ...ctx,
-        key,
-        path,
-        options: toReadonlyNodeOptions(options),
-      });
+      override = ownOptions(
+        options.itemOptions(shownAs(this, options), {
+          ...ctx,
+          parent: shownAs(ctx.parent, options),
+          key,
+          path,
+          options: toReadonlyNodeOptions(options),
+        }),
+        OPTION_NAMES.toJSNode
+      );
       if (override) eff = { ...options, ...override };
     }
     if (eff?.extensions?.length) {
@@ -1099,5 +1291,23 @@ export abstract class CborItem {
   _toHexDump(depth: number, options?: ToCDNOptions): AnnotatedLine[] {
     const hex = bytesToSpacedHexUpper(this._toCBOR());
     return [{ depth, hex, comment: this._toCDN(options, 0) }];
+  }
+}
+
+/** `_render()`, without an `appSeqSource` that can't be written. */
+function renderReadable(
+  item: CborItem,
+  options: ToCDNOptions | undefined,
+  depth: number,
+  path: readonly unknown[] | undefined
+): RenderedCdn {
+  const showAgain = hideUnreadableSource(item, options);
+  try {
+    return {
+      text: item._toCDN(options, depth, path),
+      unwritten: item._unwrittenComments(options),
+    };
+  } finally {
+    showAgain?.();
   }
 }
