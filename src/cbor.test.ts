@@ -2083,29 +2083,19 @@ describe('CBOR.format()', () => {
     ).toBe('"[" +\n    "h\'\' + \'two words\'" +\n  "]"');
   });
 
-  test("inlineLeafContainers: an elision chain's continuation may be any value shape, not just a string/byte literal", () => {
-    // consumeOneItem's ELLIPSIS-start handling (added in the previous round)
-    // still used the string/byte-literal-only CHAIN_ATOM_TYPES rule for
-    // each continuation after `+` — but src/cdn/parsing/items.ts's own grammar
-    // reads an elision chain's continuations with the *general* value
-    // parser (parseValue()), so any value shape is valid there: a tag, a
-    // container, an indefinite-length string group, an app-sequence, even
-    // a nested ellipsis chain. `... + (_ "a")` (an indefinite-length text
-    // string group as the continuation) previously made consumeOneItem
-    // return null (LPAREN isn't in CHAIN_ATOM_TYPES), which made
-    // splitTopLevelItems give up on the *entire* app-sequence item list —
-    // so the second, clearly multi-word item was never reached.
-    expect(
-      CBOR.format('<<t1<<... + (_ "a"), "two words">>>>', {
-        indent: 2,
-        inlineLeafContainers: true,
-        preserveAppPrefix: true,
-        extensions: [t1],
-      })
-    ).toBe('<<\n  t1<<... + (_ "a"), "two words">>\n>>');
-    // A plain string-leading chain keeps the restricted rule as-is —
-    // unaffected by this fix (only an ELLIPSIS-led chain gets the general
-    // value-shape continuation rule).
+  test("inlineLeafContainers: an elision chain's continuation may have brackets, not just be a string/byte literal", () => {
+    // After a leading `...`, `<<...>>` and an app-sequence are parts of a
+    // chain as well. If consumeOneItem can't find where they end,
+    // splitTopLevelItems gives up on the *entire* app-sequence item list, so
+    // the second, clearly multi-word item is never reached.
+    for (const part of ['ilts<<"a">>', '<<"a">>', 'zz<<1, "a">>'])
+      expect(
+        CBOR.format(`<<zz<<... + ${part}, "two words">>>>`, {
+          indent: 2,
+          inlineLeafContainers: true,
+        })
+      ).toBe(`<<\n  zz<<... + ${part}, "two words">>\n>>`);
+    // A plain string-leading chain keeps the restricted rule
     expect(
       CBOR.format('[ilts<<"one " + "word">>]', {
         indent: 2,
@@ -2115,21 +2105,17 @@ describe('CBOR.format()', () => {
     ).toBe('[\n  ilts<<"one " + "word">>\n]');
   });
 
-  test("splitCdn: an elision chain's continuation may be any value shape (collectCdnBreakpoints already handles this via its bracket-frame stack)", () => {
-    // Unlike multiWord.ts's flat, index-based consumeOneItem (which
-    // needed an explicit recursive fix above), collectCdnBreakpoints scans
-    // token-by-token with its own bracket-frame stack, so a nested value
-    // like `(_ "a")` is already handled as its own independent
-    // sub-structure regardless of chain state — no code change was needed
-    // here, but this locks in that it stays correct.
+  test("splitCdn: an elision chain's continuation may have brackets", () => {
+    // collectCdnBreakpoints scans token by token with its own stack of
+    // brackets, unlike the index-based consumeOneItem
     expect(
-      CBOR.format('"t1<<... + (_ \\"a\\"), \\"two words\\">>"', {
+      CBOR.format('"zz<<... + <<\\"a\\">>, \\"two words\\">>"', {
         indent: 2,
         splitCdn: true,
         inlineLeafContainers: true,
       })
     ).toBe(
-      '"t1<<" +\n    "... + (_ \\"a\\"), " +\n    "\\"two words\\"" +\n  ">>"'
+      '"zz<<" +\n    "... + <<\\"a\\">>, " +\n    "\\"two words\\"" +\n  ">>"'
     );
   });
 
@@ -2166,178 +2152,72 @@ describe('CBOR.format()', () => {
     ).toBe('<<t1<<... + "two words">>>>');
   });
 
-  test("splitCdn: an ellipsis-led chain's poisoned state survives a bracketed continuation and resumes if a further `+` follows", () => {
-    // `... + (_ "a") + "two words"` is one continuous elision chain — the
-    // bracketed `(_ "a")` is just one continuation value among several, per
-    // consumeOneItem's recursive handling in multiWord.ts. But
-    // collectCdnBreakpoints's chainCanContinueHere didn't treat a bracket
-    // opener as a valid way to keep the chain going, so it finalized right
-    // before `(_ "a")` — losing the poisoned (indeterminate) state — and
-    // then `+ "two words"` afterward looked like a brand-new, unpoisoned
-    // chain, whose own multi-word content wrongly forced a break. Under a
-    // strict parent this was masked by the round-12 synthetic-container
-    // check (which disqualifies regardless), but a loose `<<...>>` — which
-    // ignores that flag — exposed the disagreement directly.
+  test('splitCdn: an ellipsis-led chain goes on after a part that is no literal', () => {
+    // What is hidden makes the number of words of the whole chain unknown. A
+    // part before `"two words"` must not make that a chain of its own, whose
+    // words would count.
     const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + (_ "a") + "two words">>', options)).toBe(
-      '<<... + (_ "a") + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + (_ \\"a\\") + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + (_ \\"a\\") + \\"two words\\">>"');
-    // Independent checks still fire correctly on tokens *inside* the
-    // suspended bracket — a prefixed byte literal there still disqualifies
-    // its own strict frame (an indefinite-length group has no literal
-    // brackets of its own, so this only works if the byte-literal's
-    // unconditional check still ran despite the outer suspension).
-    expect(
-      CBOR.format('"[... + (_ h\'00\')]"', { ...options, splitCdn: true })
-    ).toBe('"[" +\n    "... + (_ " +\n      "h\'00\'" +\n    ")" +\n  "]"');
-  });
-
-  test("splitCdn: an ellipsis-led chain's continuation may be a bare atom or a tag, not just a bracketed value", () => {
-    // Round 13 only suspended chain tracking for OPEN_TOKENS (bracketed)
-    // continuations — but parseValue() (what src/cdn/parsing/items.ts actually
-    // uses to parse an ellipsis-led chain's continuations) also accepts a
-    // bare atom (a number, e.g.) or a tag (`INTEGER [EI] LPAREN ... RPAREN`
-    // — which *starts* with an INTEGER token, not a bracket opener at all).
-    // Neither was suspended, so the chain finalized (losing its
-    // indeterminate state) right before the atom/tag, and the following
-    // `+ "two words"` looked like a fresh, unpoisoned chain whose own
-    // multi-word content wrongly forced a break.
-    const options = { indent: 2, inlineLeafContainers: true };
-    // Bare atom (integer) continuation.
-    expect(CBOR.format('<<... + 1 + "two words">>', options)).toBe(
-      '<<... + 1 + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + 1 + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 1 + \\"two words\\">>"');
-    // Tag continuation — distinguished from a bare integer only by the
-    // token *after* it (`LPAREN` vs. anything else).
-    expect(CBOR.format('<<... + 100("a") + "two words">>', options)).toBe(
-      '<<... + 100("a") + "two words">>'
-    );
-    expect(
-      CBOR.format('"<<... + 100(\\"a\\") + \\"two words\\">>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 100(\\"a\\") + \\"two words\\">>"');
-    // A chain ending right after a bare atom/tag, with no further `+`,
-    // still correctly finalizes (rather than getting stuck "awaiting").
-    expect(CBOR.format('<<... + 1>>', options)).toBe('<<... + 1>>');
-    expect(CBOR.format('<<... + 100("a")>>', options)).toBe(
-      '<<... + 100("a")>>'
+    for (const part of ['<<"a">>', 'zz<<"a", 1>>', "zz'a'", "b1<<'a'>>_1"]) {
+      const chain = part.startsWith('b1')
+        ? `<<... + ${part} + 'two words'>>`
+        : `<<... + ${part} + "two words">>`;
+      expect(CBOR.format(chain, options)).toBe(chain);
+      const string = JSON.stringify(chain);
+      expect(CBOR.format(string, { ...options, splitCdn: true })).toBe(string);
+      // Neither does it if nothing follows
+      const short = `<<... + ${part}>>`;
+      expect(CBOR.format(short, options)).toBe(short);
+    }
+    // The brackets have an effect of their own on a strict parent
+    expect(CBOR.format('"[... + <<1>>]"', { ...options, splitCdn: true })).toBe(
+      '"[" +\n    "... + <<1>>" +\n  "]"'
     );
   });
 
-  test("splitCdn: a bracketed continuation's own content still gets its own, ordinary multi-word tracking", () => {
-    // Rounds 13/14 suspended chain tracking entirely while inside a
-    // bracketed/tag continuation of an ellipsis-led chain — correctly
-    // freezing the *outer* chain, but as a side effect also skipping the
-    // multi-word tracking that continuation's *own* content needs for
-    // itself: `["two words"]`'s own entry never got checked, so the array
-    // never picked up its own entryForcedBreak, and neither did the outer
-    // `<<...>>` (whose own break depends on the entry's rendering
-    // containing one). Fixed by pushing the outer chain onto a stack and
-    // resetting to a *fresh* chain for the bracket's content — restored
-    // when the bracket closes — rather than freezing tracking altogether.
+  test("splitCdn: the brackets of a continuation have an ordinary multi-word tracking of what's in them", () => {
     const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + ["two words"]>>', options)).toBe(
-      '<<\n  ... + [\n    "two words"\n  ]\n>>'
+    const split = (text: string) =>
+      CBOR.format(JSON.stringify(text), { ...options, splitCdn: true });
+    expect(CBOR.format('<<... + <<"two words">>>>', options)).toBe(
+      '<<\n  ... + <<\n    "two words"\n  >>\n>>'
     );
-    expect(
-      CBOR.format('"<<... + [\\"two words\\"]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "\\"two words\\"" +\n    "]" +\n  ">>"'
+    expect(split('<<... + <<"two words">>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "\\"two words\\"" +\n    ">>" +\n  ">>"'
     );
-    // A single-word entry inside the same shape stays inline — confirms
-    // this is real word-count tracking, not just "always break".
-    expect(CBOR.format('<<... + ["a"]>>', options)).toBe('<<... + ["a"]>>');
-    expect(
-      CBOR.format('"<<... + [\\"a\\"]>>"', { ...options, splitCdn: true })
-    ).toBe('"<<... + [\\"a\\"]>>"');
-    // A plain (non-ellipsis) `+`-chain inside the continuation array is
-    // also tracked correctly on its own — merges to "one word", one word,
-    // but a further check with two genuinely separate words confirms the
-    // merge-then-check still runs inside the pushed context too.
-    expect(
-      CBOR.format('"<<... + [\\"one \\" + \\"word\\"]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "\\"one \\" + \\"word\\"" +\n    "]" +\n  ">>"'
+    // A single word stays inline, also if it is a chain itself
+    for (const text of ['<<... + <<"a">>>>', '<<... + <<["a"]>>>>']) {
+      expect(CBOR.format(text, options)).toBe(text);
+      expect(split(text)).toBe(JSON.stringify(text));
+    }
+    expect(split('<<... + <<"one " + "word">>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "\\"one \\" + \\"word\\"" +\n    ">>" +\n  ">>"'
     );
-  });
-
-  test("splitCdn: a tag continuation's semantic multi-word content must not leak past the ellipsis it belongs to", () => {
-    // Round 15's fix let a bracketed continuation's own content be tracked
-    // normally against its own frame — correct for a container (array/map/
-    // indefinite-length group), which genuinely collapses/expands based on
-    // its entries' word count, producing a *real* newline that should
-    // propagate. But a *tag* never collapses/expands based on content word
-    // count at all (CborTag always renders `tagNum(content)` on one
-    // physical line, deferring entirely to the content's own rendering),
-    // and CborEllipsis's own rendering never delegates to a fragment's
-    // semantic multi-word-ness either — it only ever joins each fragment's
-    // *actual* rendered text. So `100("two words")`'s own semantic
-    // multi-word-ness (which correctly disqualifies a *real* strict
-    // parent, e.g. `[100("two words")]`) must not leak past the ellipsis
-    // when the tag is itself one of its continuation values.
-    const options = { indent: 2, inlineLeafContainers: true };
-    expect(CBOR.format('<<... + 100("two words")>>', options)).toBe(
-      '<<... + 100("two words")>>'
-    );
-    expect(
-      CBOR.format('"<<... + 100(\\"two words\\")>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe('"<<... + 100(\\"two words\\")>>"');
-    // A plain (non-ellipsis) tag with multi-word content is unaffected —
-    // still correctly disqualifies a real strict array...
+    // A tag is transparent, both within a chain and without one
     expect(CBOR.format('[100("two words")]', options)).toBe(
       '[\n  100("two words")\n]'
     );
-    expect(
-      CBOR.format('"[100(\\"two words\\")]"', { ...options, splitCdn: true })
-    ).toBe('"[" +\n    "100(\\"two words\\")" +\n  "]"');
-    // ...and a plain (non-ellipsis) tag directly inside `<<...>>` — since
-    // that check isn't gated on strict/loose either.
+    expect(split('[100("two words")]')).toBe(
+      '"[" +\n    "100(\\"two words\\")" +\n  "]"'
+    );
     expect(CBOR.format('<<100("two words")>>', options)).toBe(
       '<<\n  100("two words")\n>>'
     );
-    expect(
-      CBOR.format('"<<100(\\"two words\\")>>"', { ...options, splitCdn: true })
-    ).toBe('"<<" +\n    "100(\\"two words\\")" +\n  ">>"');
-    // A tag *nested inside* an ellipsis's array-continuation still
-    // disqualifies that array normally (isChainContinuationRoot only ever
-    // applies to the outermost bracket/tag of the continuation, not
-    // anything nested deeper within it) — the array's own genuine
-    // collapse/expand decision produces a real newline, which correctly
-    // still propagates all the way out.
-    expect(CBOR.format('<<... + [100("two words")]>>', options)).toBe(
-      '<<\n  ... + [\n    100("two words")\n  ]\n>>'
+    expect(split('<<100("two words")>>')).toBe(
+      '"<<" +\n    "100(\\"two words\\")" +\n  ">>"'
     );
-    expect(
-      CBOR.format('"<<... + [100(\\"two words\\")]>>"', {
-        ...options,
-        splitCdn: true,
-      })
-    ).toBe(
-      '"<<" +\n    "... + [" +\n      "100(\\"two words\\")" +\n    "]" +\n  ">>"'
+    expect(CBOR.format('<<... + <<[100("two words")]>>>>', options)).toBe(
+      '<<\n  ... + <<\n    [\n      100("two words")\n    ]\n  >>\n>>'
     );
+    expect(split('<<... + <<[100("two words")]>>>>')).toBe(
+      '"<<" +\n    "... + <<" +\n      "[" +\n        "100(\\"two words\\")" +\n      "]" +\n    ">>" +\n  ">>"'
+    );
+  });
+
+  test("splitCdn: a string with a value that a chain can't have is not CDN", () => {
+    for (const part of ['1', '["two words"]', '100("a")', '(_ "a")']) {
+      const string = JSON.stringify(`[... + ${part}]`);
+      expect(CBOR.format(string, { indent: 2, splitCdn: true })).toBe(string);
+    }
   });
 
   test('splitCdn: <<...>> collapses without inlineLeafContainers; indefinite-length string groups do not', () => {

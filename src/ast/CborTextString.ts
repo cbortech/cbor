@@ -610,33 +610,12 @@ function collectCdnBreakpoints(
   interface CdnFrame {
     kind: TokenType;
     isTagParen: boolean;
-    // `true` for the one frame pushed immediately after `pushChainSuspend`
-    // — the outermost bracket/tag of an ellipsis-led chain's own
-    // continuation value (`... + (_ "a")`, `... + 100("a")`, ...). Used
-    // only to decide, when *this exact* frame closes and is a tag-paren,
-    // whether a purely semantic multi-word signal from its content may
-    // propagate outward — see `entryForcedBreakStructural` and the
-    // `CLOSE_TOKENS` handling below.
-    isChainContinuationRoot: boolean;
     openOffset: number;
     ownCandidates: StringBreakpoint[];
     childCandidates: StringBreakpoint[];
     entryHasContainer: boolean;
     entryForcedBreak: boolean;
     anyForcedBreak: boolean;
-    // Mirrors `entryForcedBreak`/`anyForcedBreak`, but only for a
-    // *structural* reason (a real embedded newline, or an actual forwarded
-    // breakpoint from a nested container that genuinely expanded) — never
-    // for the purely semantic "this content is multi-word" reason. A tag
-    // never collapses/expands based on its content's word count the way a
-    // real container does, and `CborEllipsis`'s own rendering never
-    // delegates to a fragment's semantic multi-word-ness either (it only
-    // ever joins each fragment's *actual* rendered text) — so when an
-    // `isChainContinuationRoot` tag-paren closes, only this structural
-    // signal (not the ordinary one) may propagate to the chain state it's
-    // about to restore.
-    entryForcedBreakStructural: boolean;
-    anyForcedBreakStructural: boolean;
     allOk: boolean;
   }
   const stack: CdnFrame[] = [];
@@ -684,11 +663,8 @@ function collectCdnBreakpoints(
       : !frame.entryHasContainer && !frame.entryForcedBreak;
     frame.allOk = frame.allOk && ok;
     frame.anyForcedBreak = frame.anyForcedBreak || frame.entryForcedBreak;
-    frame.anyForcedBreakStructural =
-      frame.anyForcedBreakStructural || frame.entryForcedBreakStructural;
     frame.entryHasContainer = false;
     frame.entryForcedBreak = false;
-    frame.entryForcedBreakStructural = false;
   };
 
   // Chain-aware multi-word tracking for `+`-concatenation, mirroring
@@ -718,21 +694,11 @@ function collectCdnBreakpoints(
   let chainBroken = false;
   // Whether the chain currently in progress has seen at least one
   // `ELLIPSIS` link and at least one real `+` — i.e. it's a genuine elision
-  // *chain* (`"a" + ...`, `... + h'00'`, `... + (_ "a")`, ...), not a bare
+  // *chain* (`"a" + ...`, `... + h'00'`, `... + <<1>>`, ...), not a bare
   // standalone `...` with nothing to concatenate at all. See `finalizeChain`
   // for why that distinction matters.
   let chainHasEllipsis = false;
   let chainSawPlus = false;
-  // `true` right after an `INTEGER` was seen as an ellipsis-led chain's
-  // continuation start — `parseValue()` accepts a bare integer *or* a tag
-  // (`INTEGER [ENCODING_INDICATOR] LPAREN ... RPAREN`) there, and the two
-  // aren't distinguishable until the token right after the integer (and its
-  // own possible encoding indicator) is seen: `LPAREN` means it's a tag
-  // (pushes into bracket tracking, same as any other bracketed
-  // continuation, below); anything else means it was just a bare integer,
-  // and that token is re-resolved as an ordinary chain-continuation check
-  // instead.
-  let chainAwaitingTagCheck = false;
 
   interface SavedChainState {
     depth: number;
@@ -741,31 +707,25 @@ function collectCdnBreakpoints(
     broken: boolean;
     hasEllipsis: boolean;
     sawPlus: boolean;
-    awaitingTagCheck: boolean;
   }
   // A stack of *saved* (outer) chain states, one per bracketed value
   // currently being scanned as a continuation of an ellipsis-led chain
-  // (`... + (_ "a")`, `... + [1, 2]`, ...) — only an ellipsis-led chain's
-  // continuations can be arbitrary value shapes at all (the restricted
-  // string/byte-literal-led grammar never allows one), matching
+  // (`... + <<1, 2>>`, `... + t1<<"a">>`, ...) — only an ellipsis-led chain's
+  // continuations can have brackets at all (the parser takes only literals
+  // after a string/byte literal), matching
   // consumeOneItem's recursive handling in multiWord.ts. Pushing
   // saves the outer chain exactly as it was and resets the live
   // `chainKind`/etc. variables to a *fresh*, empty chain — the bracket's own
   // content is scanned completely normally against that fresh chain (its
   // own entries need their own, ordinary multi-word tracking; suspending
   // that entirely, an earlier version of this fix's bug, silently dropped
-  // e.g. `["two words"]`'s own multi-word check). Each entry's `depth` is
+  // e.g. `<<"two words">>`'s own multi-word check). Each entry's `depth` is
   // the `nesting` level from *before* that bracket opened, so its own
   // matching close (nesting back down to this value) can be recognized
   // regardless of further brackets nested inside it — popping then restores
   // the outer chain exactly as it was, so a further `+` after the bracket
   // resumes the *same* chain rather than starting a new one.
   const chainSuspendStack: SavedChainState[] = [];
-  // One-shot: set by `pushChainSuspend`, consumed by the very next
-  // `OPEN_TOKENS` push (which is always the bracket/tag that triggered the
-  // suspend, in the same iteration) to mark that frame
-  // `isChainContinuationRoot`.
-  let nextFrameIsChainContinuationRoot = false;
 
   const pushChainSuspend = (depth: number): void => {
     chainSuspendStack.push({
@@ -775,15 +735,12 @@ function collectCdnBreakpoints(
       broken: chainBroken,
       hasEllipsis: chainHasEllipsis,
       sawPlus: chainSawPlus,
-      awaitingTagCheck: chainAwaitingTagCheck,
     });
     chainKind = 'none';
     chainTexts = [];
     chainBroken = false;
     chainHasEllipsis = false;
     chainSawPlus = false;
-    chainAwaitingTagCheck = false;
-    nextFrameIsChainContinuationRoot = true;
   };
 
   const popChainSuspendIfDepthMatches = (): void => {
@@ -795,7 +752,6 @@ function collectCdnBreakpoints(
       chainBroken = saved.broken;
       chainHasEllipsis = saved.hasEllipsis;
       chainSawPlus = saved.sawPlus;
-      chainAwaitingTagCheck = saved.awaitingTagCheck;
     }
   };
 
@@ -832,7 +788,6 @@ function collectCdnBreakpoints(
     chainBroken = false;
     chainHasEllipsis = false;
     chainSawPlus = false;
-    chainAwaitingTagCheck = false;
   };
 
   for (;;) {
@@ -847,76 +802,43 @@ function collectCdnBreakpoints(
     // `ENCODING_INDICATOR` trailing an individual part, straight into the
     // next chained literal or elision-chain `...` link, or (for an
     // ellipsis-led chain specifically, whose continuations aren't
-    // restricted to string/byte literals at all — `parseValue()` in
-    // src/cdn/parsing/items.ts accepts *any* value there) into a bracketed value,
-    // a tag, or a bare atom — anything else means it's over, and must be
+    // restricted to string/byte literals — see `isString1Token()` in
+    // src/cdn/parsing/strings.ts) into `<<...>>`, `prefix<<...>>` or
+    // `prefix'...'` — anything else means it's over, and must be
     // resolved before this token's own handling (e.g. a closing bracket
     // popping the frame the chain's break belongs on). This always
     // operates on whatever the *current* chain is — the outer one, or (see
     // `chainSuspendStack`) a bracketed continuation's own fresh one, once
     // pushed — never anything that needs its own suspension.
-    let chainContinuationResolved = false;
-    if (chainAwaitingTagCheck) {
-      if (token.type === 'ENCODING_INDICATOR') {
-        // Still deciding — this is the integer's own encoding indicator;
-        // wait for what follows it.
-        chainContinuationResolved = true;
-      } else if (token.type === 'LPAREN' && !tokenizer.parenStartsChunks()) {
-        // It's a tag after all (`100(...)`, `100_1(...)`): push into the
-        // same bracket tracking as any other bracketed continuation —
-        // `nesting` is incremented for this same `LPAREN` by the ordinary
-        // `OPEN_TOKENS` handling below, in this same iteration.
-        chainAwaitingTagCheck = false;
-        pushChainSuspend(nesting);
-        chainContinuationResolved = true;
+    const chainCanContinueHere =
+      token.type === 'PLUS' ||
+      token.type === 'ENCODING_INDICATOR' ||
+      (prevType === 'PLUS' &&
+        (STRINGISH_CHAIN_TYPES.has(token.type) || token.type === 'ELLIPSIS'));
+    if (chainKind !== 'none' && !chainCanContinueHere) {
+      if (prevType === 'PLUS' && chainHasEllipsis) {
+        if (OPEN_TOKENS.has(token.type)) {
+          // An ellipsis-led chain's continuation may itself have brackets
+          // (`... + <<1, 2>>`, `... + t1<<"a">>`, ...) — push a fresh chain
+          // for this bracket's own content (handled entirely normally below,
+          // on its own frame, exactly like a standalone entry — it needs its
+          // *own* ordinary multi-word tracking, e.g. `<<"two words">>`'s own
+          // entry, not a suspension that would silently skip it) rather than
+          // finalizing the outer one.
+          pushChainSuspend(nesting);
+        }
+        // Otherwise this is `prefix'...'`: the continuation is exactly this
+        // one token (plus an optional trailing encoding indicator, already
+        // deferred by the unconditional `ENCODING_INDICATOR` clause above),
+        // so just don't finalize here, and let the *next* token's own check
+        // (this token's type becomes the new `prevType`, not `PLUS`) decide
+        // normally whether the chain continues (`+`) or ends.
       } else {
-        // Just a bare integer after all — fall through to the ordinary
-        // check below for this same token, as if nothing special had
-        // intervened (mirrors consumeOneItem's own "not a tag, return
-        // p" — the integer's own extent already ended).
-        chainAwaitingTagCheck = false;
+        finalizeChain();
       }
     }
-    if (!chainContinuationResolved) {
-      const chainCanContinueHere =
-        token.type === 'PLUS' ||
-        token.type === 'ENCODING_INDICATOR' ||
-        (prevType === 'PLUS' &&
-          (STRINGISH_CHAIN_TYPES.has(token.type) || token.type === 'ELLIPSIS'));
-      if (chainKind !== 'none' && !chainCanContinueHere) {
-        if (prevType === 'PLUS' && chainHasEllipsis) {
-          if (OPEN_TOKENS.has(token.type)) {
-            // An ellipsis-led chain's continuation may itself be an
-            // arbitrary bracketed value (`... + (_ "a")`, `... + [1, 2]`,
-            // ...) — push a fresh chain for this bracket's own content
-            // (handled entirely normally below, on its own frame, exactly
-            // like a standalone entry — it needs its *own* ordinary
-            // multi-word tracking, e.g. `["two words"]`'s own entry, not a
-            // suspension that would silently skip it) rather than
-            // finalizing the outer one.
-            pushChainSuspend(nesting);
-          } else if (token.type === 'INTEGER') {
-            // Could be a bare integer continuation, or the start of a tag
-            // (`100(...)`) — not distinguishable yet; resolved on the next
-            // token, above.
-            chainAwaitingTagCheck = true;
-          }
-          // Any other bare atom (a float, a simple value, ...): the
-          // continuation is exactly this one token (plus an optional
-          // trailing encoding indicator, already deferred by the
-          // unconditional `ENCODING_INDICATOR` clause above) — nothing to
-          // track, since none of the chain-state-mutating branches below
-          // match any of these token types anyway; just don't finalize
-          // here, and let the *next* token's own check (this token's type
-          // becomes the new `prevType`, not `PLUS`) decide normally
-          // whether the chain continues (`+`) or ends.
-        } else {
-          finalizeChain();
-        }
-      }
-      if (token.type === 'PLUS' && chainKind !== 'none') {
-        chainSawPlus = true;
-      }
+    if (token.type === 'PLUS' && chainKind !== 'none') {
+      chainSawPlus = true;
     }
 
     if (!sawToken) {
@@ -969,18 +891,14 @@ function collectCdnBreakpoints(
           token.type === 'LPAREN' &&
           prevType === 'INTEGER' &&
           !tokenizer.parenStartsChunks(),
-        isChainContinuationRoot: nextFrameIsChainContinuationRoot,
         openOffset: token.offset,
         ownCandidates: [],
         childCandidates: [],
         entryHasContainer: false,
         entryForcedBreak: false,
         anyForcedBreak: false,
-        entryForcedBreakStructural: false,
-        anyForcedBreakStructural: false,
         allOk: true,
       });
-      nextFrameIsChainContinuationRoot = false;
     } else if (CLOSE_TOKENS.has(token.type)) {
       nesting = Math.max(0, nesting - 1);
       // If this closes the bracket that pushed a fresh chain for an
@@ -1040,28 +958,9 @@ function collectCdnBreakpoints(
           // Even when nothing here produced a breakpoint of its own to
           // carry forward (a suppressed tag paren whose content still had
           // a forced break somewhere inside it), the break itself still
-          // happened and still needs to reach the parent — *unless* this
-          // frame is the outermost bracket/tag of an ellipsis-led chain's
-          // continuation (`isChainContinuationRoot`) and a tag-paren
-          // specifically: closing it is about to restore the chain state
-          // it was pushed to protect, and only a *structural* reason (a
-          // real newline, or an actual forwarded breakpoint) should reach
-          // that restored chain — a purely semantic "my content is
-          // multi-word" signal has no real analogue there (see
-          // `entryForcedBreakStructural`'s doc; `CborEllipsis`'s own
-          // rendering never delegates to a fragment's semantic
-          // multi-word-ness, only its actual rendered text).
-          const hasStructuralBreak =
-            forwarded.length > 0 || frame.anyForcedBreakStructural;
-          const shouldPropagate =
-            frame.isChainContinuationRoot && frame.isTagParen
-              ? hasStructuralBreak
-              : forwarded.length > 0 || frame.anyForcedBreak;
-          if (shouldPropagate) {
+          // happened and still needs to reach the parent.
+          if (forwarded.length > 0 || frame.anyForcedBreak) {
             parent.entryForcedBreak = true;
-          }
-          if (hasStructuralBreak) {
-            parent.entryForcedBreakStructural = true;
           }
         } else {
           for (const candidate of forwarded) {
@@ -1101,11 +1000,6 @@ function collectCdnBreakpoints(
         const top = stack[stack.length - 1];
         if (top) {
           top.entryForcedBreak = true;
-          // A real, literal newline — unlike the multi-word check just
-          // below — is a genuinely structural fact that would show up in
-          // the actual rendered text regardless of what wraps it; see
-          // `entryForcedBreakStructural`'s doc.
-          top.entryForcedBreakStructural = true;
         }
       }
       // Multi-word-ness (mirrors serializeContainer's `entryIsMultiWordText`
@@ -1115,7 +1009,7 @@ function collectCdnBreakpoints(
       // Always operates on whichever chain is *current* (see
       // `chainSuspendStack`) — a bracketed continuation's own fresh chain
       // needs this exact same tracking for its own entries (e.g. a plain
-      // `"two words"` inside `... + ["two words"]`), not a suspension that
+      // `"two words"` inside `... + <<["two words"]>>`), not a suspension that
       // would silently skip it.
       if (prevType === 'PLUS' && chainKind === 'text') {
         chainTexts.push(token.value);

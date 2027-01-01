@@ -16,8 +16,12 @@ import { CborByteString, type CborByteStringPart } from './CborByteString';
 import { CborTextString } from './CborTextString';
 import { CborSimple } from './CborSimple';
 import { CborAppSeqResult } from './CborAppSeqResult';
+import { CborEmbeddedCBOR } from './CborEmbeddedCBOR';
 import { CborIndefiniteString } from './CborIndefiniteString';
-import type { CborItem } from './CborItem';
+import { needsCdnItemDispatch, type CborItem } from './CborItem';
+import { CborMap } from './CborMap';
+import { CborNint } from './CborNint';
+import { CborUint } from './CborUint';
 import { copyBytes, matchesAt, type BytesCopy, ownValue } from './source-check';
 import { bytesToHex } from '../utils/hex';
 import {
@@ -30,6 +34,7 @@ import {
   resolveCommentStyle,
   ADDED_COMMENTS,
   IN_CHAIN,
+  IN_RETRY,
   type AddedComments,
   type RenderedCdn,
 } from '../cdn/serializing/comments';
@@ -254,6 +259,52 @@ function needsTagNotation(
 /** The start of a literal that can be a part of a chain of strings. */
 const STRING_LITERAL = /^(?:h|b64)?["'`]/;
 
+/**
+ * The start of what can follow `... +`: `...`, a string literal, `<<...>>`,
+ * `prefix'...'` or `prefix<<...>>`.
+ */
+const CHAIN_PART =
+  /^(?:\.\.\.|"|(?:[a-z][a-z\d-]*|[A-Z][A-Z\d-]*)?(?:['`]|<<))/;
+
+/**
+ * Whether `item` is written as something that can follow `... +`, or
+ * `undefined` if only the text shows that. This doesn't render anything: with
+ * nested elisions, each level would double the time, and an `itemOptions`
+ * callback would be called without the path.
+ */
+function isChainPart(
+  item: CborItem,
+  options: ToCDNOptions | undefined
+): boolean | undefined {
+  if (
+    isPlaceholder(item) ||
+    isText(item) ||
+    isBytes(item) ||
+    item instanceof CborEmbeddedCBOR
+  )
+    return true;
+  // Within a chain, another elision is written as `888([...])`
+  if (item instanceof CborEllipsis) return false;
+  if (item instanceof CborAppSeqResult) {
+    if (!item._sourceEligible(options)) return isChainPart(item.inner, options);
+    return needsCdnItemDispatch(options)
+      ? undefined
+      : CHAIN_PART.test(item.ednSource);
+  }
+  if (item instanceof CborIndefiniteString) return item._isChainPart(options);
+  // Unlike these, a subclass can be written as `prefix'...'` or the like, such
+  // as those of the extensions
+  const prototype: unknown = Object.getPrototypeOf(item);
+  return prototype === CborUint.prototype ||
+    prototype === CborNint.prototype ||
+    prototype === CborSimple.prototype ||
+    prototype === CborArray.prototype ||
+    prototype === CborMap.prototype ||
+    prototype === CborTag.prototype
+    ? false
+    : undefined;
+}
+
 /** What `t1<<...>>` or the like stands for. */
 function withoutAppSeq(item: CborItem): CborItem {
   while (item instanceof CborAppSeqResult) item = item.inner;
@@ -292,7 +343,7 @@ function joinedString(
 
 /**
  * Where the chain of strings starts, which goes on to the end, or -1. After a
- * leading `... +`, there can be any other values before it.
+ * leading `... +`, there can be others before it that aren't literals.
  */
 function chainStart(
   items: readonly CborItem[],
@@ -347,7 +398,7 @@ function fitsConcatenation(
   const [first, ...rest] = items;
   if (first === undefined) return false;
   if (isPlaceholder(first)) {
-    // Any value can follow a leading `... +`
+    // `isChainPart` tells which values can follow a leading `... +`
     const start = chainStart(items, options);
     if (start === -1 || start === items.length - 1) return true;
     return fitsConcatenation(
@@ -528,6 +579,23 @@ export class CborEllipsis extends CborTag {
               this._showsCommentsInLiterals(options))
         );
       }
+      const { items } = this.content;
+      if (items[0] !== undefined && isPlaceholder(items[0])) {
+        const isRetry = !!options && IN_RETRY in options;
+        if (
+          items.some((item) => {
+            const isPart = isChainPart(item, options);
+            return isPart === false || (isRetry && isPart === undefined);
+          })
+        )
+          return this._asTag(options, depth, path);
+      }
+      const retryAsTag = () =>
+        this._asTag(
+          { ...options, [IN_RETRY]: true } as ToCDNOptions,
+          depth,
+          path
+        );
       const preserveConcat = !!options?.preserveConcatenation;
       if (
         preserveConcat ||
@@ -538,9 +606,9 @@ export class CborEllipsis extends CborTag {
         // `...` is positioned) was spelled — see `realBoundary`. With no
         // real boundary at all, this is just the one literal's own spelling.
         const preserved = this._renderPreservedBytesElision(options, depth);
+        if (preserved === null) return retryAsTag();
         if (preserved !== undefined) return preserved;
       }
-      const { items } = this.content;
       if (
         this._showsCommentsInLiterals(options) &&
         this._commentsInElided().size > 0
@@ -592,12 +660,13 @@ export class CborEllipsis extends CborTag {
           boundaryComments(items[i]!, item, preserveComments, style)
         );
       const start = options?.modernConcat ? -1 : chainStart(items, options);
+      let leftByLast: readonly CborComment[] = [];
       const parts = items.map((item, i) => {
         const { text: part, unwritten: left } = preserveConcat
           ? this._renderFragment(item, partOptions(item, options), depth)
           : item._render(partOptions(item, options), depth);
         // `_commentPlacement` has ruled out all that can be known in advance
-        if (i === items.length - 1) pushAll(unwritten, left);
+        if (i === items.length - 1) leftByLast = left;
         else if (preserveComments)
           gapComments[i] = [
             ...left.map((c) => convertCommentText(c, style)),
@@ -610,6 +679,10 @@ export class CborEllipsis extends CborTag {
           ? chainableBytes(part, item.value, options)
           : part;
       });
+      if (!options?.modernConcat && !parts.every((p) => CHAIN_PART.test(p)))
+        return retryAsTag();
+      // Not before, as the tag notation has a place for them itself
+      pushAll(unwritten, leftByLast);
       if (options?.modernConcat) {
         // A group already collapsed to the compact `h'xx...yy'` form (via
         // `_compactHexElided`) never reaches here — only a byte fragment
@@ -922,18 +995,19 @@ export class CborEllipsis extends CborTag {
    * `+`-joined literals (`ednParts.length > 1`, always a real boundary
    * internally — see the parser) is further split at each of those parts.
    *
-   * Between a leading `... +` and the byte strings, there can be any values,
-   * also byte strings with an encoding indicator.
+   * Between a leading `... +` and the byte strings, there can be other values,
+   * e.g. `ip'...'`, and byte strings with an encoding indicator.
    *
    * Returns `undefined` when there's no `realBoundary` to work from, or an
    * item is anything else (e.g. text elision), so the caller falls back to
    * the compact literal or the simpler per-fragment `frag + ... + frag`
-   * rendering.
+   * rendering. Returns `null` if a value is written as something that can't be
+   * in a chain, see `isChainPart`.
    */
   private _renderPreservedBytesElision(
     options: ToCDNOptions | undefined,
     depth: number
-  ): string | undefined {
+  ): string | null | undefined {
     const boundary = this.realBoundary;
     const items = (this.content as CborArray).items;
     if (boundary?.length !== items.length || !items.some(isPlaceholder))
@@ -1219,6 +1293,10 @@ export class CborEllipsis extends CborTag {
         .join('');
       return `h'${hex}'`;
     });
+    if (
+      groups.some(([s], i) => 'value' in s! && !CHAIN_PART.test(rendered[i]!))
+    )
+      return null;
     // By itself, `...` is `888(null)`
     if (groups.length === 1 && rendered[0] === '...') rendered[0] = "h'...'";
     // `groups.length === 1` (nothing to concatenate — this method can also

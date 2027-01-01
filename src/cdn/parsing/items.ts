@@ -70,10 +70,11 @@ import {
 } from './notation';
 import { parseBigInt, parseFloatToken, parseIntegerRaw } from './numbers';
 import { errorAt, positioned } from './positions';
-import { ParserState } from './state';
+import { NOT_AN_ITEM, ParserState } from './state';
 import {
   decodeBytesToken,
-  isBytesToken,
+  isString1Token,
+  isStringLiteralToken,
   parseBytesConcat,
   parseHexElidedConcat,
   parseString,
@@ -267,7 +268,7 @@ export class CDNParser {
     return this._callersItems.size > 0 &&
       (this._drops > 0 ||
         this._hasDropped ||
-        this.state.hasIgnoredIndicatorSince(first))
+        this.state.hasStaleSourceSince(first))
       ? this._avoidUnreadable(result)
       : result;
   }
@@ -686,7 +687,7 @@ export class CDNParser {
               ext,
               this._nodesWithSource.length
             );
-      if (this.state.hasIgnoredIndicatorSince(tok)) appStrEiRaw = '';
+      if (this.state.hasStaleSourceSince(tok)) appStrEiRaw = '';
       const literal = tok.raw + appStrEiRaw;
       if (result instanceof CborByteString) {
         // The extension may have left the indicator out of the source
@@ -803,7 +804,7 @@ export class CDNParser {
     }
     this.state.expect('GT_GT');
     const bracketsEnd = this.t.lastEndOffset;
-    const isStale = this.state.hasIgnoredIndicatorSince(tok);
+    const isStale = this.state.hasStaleSourceSince(tok);
     let seqEw: EncodingWidth | undefined;
     let seqEiTok: Token | undefined;
     if (this.t.peek().type === 'ENCODING_INDICATOR') {
@@ -848,7 +849,7 @@ export class CDNParser {
             );
       // Comments before the indicator are not part of the notation
       let rawSource = this.t.source.slice(tok.offset, bracketsEnd);
-      if (seqEiTok && !this.state.hasIgnoredIndicatorSince(seqEiTok))
+      if (seqEiTok && !this.state.hasStaleSourceSince(seqEiTok))
         rawSource += seqEiTok.raw;
       if (!isStale) this._mayKeepSource(result, rawSource);
       if (seqExt.preserveAppSeqSource === 'optional') {
@@ -909,10 +910,7 @@ export class CDNParser {
         this.state.warn(e instanceof Error ? e.message : String(e), tok);
       const result = this._unresolved(tok, items, seqEw, seqEiTok);
       // The extension may not fail for what is written of it
-      if (
-        this.state.hasIgnoredIndicatorSince(tok) ||
-        this._drops > dropsBefore
-      ) {
+      if (this.state.hasStaleSourceSince(tok) || this._drops > dropsBefore) {
         this._dropExposedSources(firstNode);
         result._writeAsTag();
       } else if (!isOwnExtension(seqExt)) {
@@ -1057,7 +1055,7 @@ export class CDNParser {
         )
           result = undefined;
         if (result !== undefined) {
-          const isStale = this.state.hasIgnoredIndicatorSince(tok);
+          const isStale = this.state.hasStaleSourceSince(tok);
           if (isStale) this._dropExposedSources(firstNode);
           if (result instanceof CborTag) {
             if (
@@ -1172,7 +1170,9 @@ export class CDNParser {
    * Parse what follows a leading `...` up to the end of the `+` chain. A string
    * literal takes the rest of the chain with it, by the rules for its kind, and
    * its fragments become those of this elision: `... + "a" + ...` has three.
-   * Besides that, any value is accepted, e.g. `... + [1]`.
+   * Other notations that can stand for a string, e.g. `ip'...'`, are parts of
+   * their own. Any other value, e.g. `... + 1`, is an error, but is taken as a
+   * part as well if not strict.
    */
   private _parseChainAfterEllipsis(first: Token): CborEllipsis {
     const items: CborItem[] = [];
@@ -1199,14 +1199,11 @@ export class CDNParser {
         this.state.moveWarningsTo(ellipsis);
         continue;
       }
-      const isLiteral =
-        next.type === 'TSTR' ||
-        next.type === 'RAWSTRING' ||
-        next.type === 'BYTES_HEX_ELIDED' ||
-        isBytesToken(next.type);
+      const notAString = this._reportNotAString(next);
       const node = this.parseValue();
+      if (notAString) (node.warnings ??= []).unshift(notAString);
       if (
-        isLiteral &&
+        isStringLiteralToken(next.type) &&
         node instanceof CborEllipsis &&
         node.content instanceof CborArray
       ) {
@@ -1222,6 +1219,26 @@ export class CDNParser {
     }
     pushAll(this.state.pendingWarnings, warnings);
     return new CborEllipsis(items, realBoundary);
+  }
+
+  /**
+   * Report `next`, the token after a `+`, if it starts a value that can't be
+   * joined. The warning is returned, for the node of the whole value: otherwise
+   * it would be on the first item within that. What isn't the start of a value
+   * at all is left to `parseValue()`.
+   *
+   * The source of what contains this isn't used any more, as it can't be read
+   * again without `strict: false`.
+   */
+  private _reportNotAString(next: Token): ParseWarning | undefined {
+    if (isString1Token(next.type) || NOT_AN_ITEM.has(next.type))
+      return undefined;
+    this.state.staleSourceOffset = next.offset;
+    this.state.warnOrFail(
+      `expected string or byte string after +, got ${JSON.stringify(next.value)}`,
+      next
+    );
+    return this.state.pendingWarnings.pop();
   }
 
   private parseSimple(): CborSimple {

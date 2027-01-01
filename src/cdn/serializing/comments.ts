@@ -21,6 +21,13 @@ export const ADDED_COMMENTS: unique symbol = Symbol('addedComments');
 /** Option for an elision that has to be written in tag notation, only itself. */
 export const IN_CHAIN: unique symbol = Symbol('inChain');
 
+/**
+ * Option for what is within an elision that turned out to need tag notation
+ * only once its parts were rendered. Elisions in it are not to find that out in
+ * the same way, as each level would double the time.
+ */
+export const IN_RETRY: unique symbol = Symbol('inRetry');
+
 export type AddedComments = ReadonlyMap<
   Commented,
   { leading: CborComment[]; trailing: CborComment[] }
