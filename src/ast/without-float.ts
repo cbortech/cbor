@@ -93,6 +93,12 @@ export class InputSources {
   indicatorOf(node: CborItem): string | undefined {
     return this.indicators.get(nodeBehind(node));
   }
+
+  /** To be called for a `copy` of `node`, without what was dropped. */
+  addCopy(node: CborItem, copy: CborItem): void {
+    for (const source of this.texts.get(nodeBehind(node)) ?? [])
+      if (this.has(node, source)) this.add(copy, source);
+  }
 }
 
 function addTo(

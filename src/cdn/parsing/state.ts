@@ -1,6 +1,8 @@
 import { CborArray } from '../../ast/CborArray';
 import { CborByteString } from '../../ast/CborByteString';
+import { CborEmbeddedCBOR } from '../../ast/CborEmbeddedCBOR';
 import { CborFloat, type FloatPrecision } from '../../ast/CborFloat';
+import { CborIndefiniteString } from '../../ast/CborIndefiniteString';
 import type { CborItem } from '../../ast/CborItem';
 import { CborMap } from '../../ast/CborMap';
 import { CborNint } from '../../ast/CborNint';
@@ -14,7 +16,7 @@ import {
   tooDeepMessage,
 } from '../../ast/nesting';
 import { maxForEncodingWidth, type EncodingWidth } from '../../cbor/encode';
-import type { KnownLengths } from '../../cbor/length';
+import { isLongerThan, type KnownLengths } from '../../cbor/length';
 import {
   isDefaultExtension,
   resolveBuiltinExtensions,
@@ -218,7 +220,7 @@ export class ParserState {
   skipBareUnderscore(): void {
     if (this.t.peek().type !== 'UNDERSCORE') return;
     const tok = this.t.consume();
-    this.warnOrFail(
+    this.ignoreIndicator(
       'bare _ is not a valid encoding indicator; use _0, _1, _2, _3, or _i',
       tok
     );
@@ -334,7 +336,7 @@ export class ParserState {
               ? 'double'
               : undefined;
       if (targetPrec === undefined) {
-        this.warnOrFail(
+        this.ignoreIndicator(
           `encoding indicator _${ew} is not valid for a float; use _1, _2, or _3`,
           tok
         );
@@ -405,8 +407,18 @@ export class ParserState {
         const ewv = this.validateEncodingFit(result.tag, ew, tok);
         if (ewv !== undefined) result.encodingWidth = ewv;
       }
+    } else if (result instanceof CborEmbeddedCBOR) {
+      if (
+        result.encodingWidth === undefined &&
+        this.fitsEmbedded(result.items, ew, tok)
+      )
+        result.encodingWidth = ew;
+    } else if (result instanceof CborIndefiniteString) {
+      // It has no length that could be encoded with that width. As in
+      // `same<<[_ 1]>>_1`, that it is indefinite takes precedence; draft-27
+      // §3.6 calls an indicator after `ilbs<<...>>` pointless, not invalid.
     } else {
-      this.warnOrFail(
+      this.ignoreIndicator(
         `encoding indicator _${ew} is not applicable to this app-string result type`,
         tok
       );
@@ -428,21 +440,41 @@ export class ParserState {
     if (storedValue <= max) return ew;
     const label = ew === 'i' ? '_i (max 23)' : `_${ew} (max ${max})`;
     const msg = `value ${storedValue} does not fit in encoding indicator ${label}`;
-    this.warnOrFail(msg, tok);
+    this.ignoreIndicator(msg, tok);
     return undefined;
+  }
+
+  /** `validateEncodingFit()` for the length of `<<...>>` with `items`. */
+  fitsEmbedded(
+    items: readonly CborItem[],
+    width: EncodingWidth,
+    eiTok: Token
+  ): boolean {
+    // No text is long enough for 4 GiB, but what an extension returns can be.
+    // More than `_3` allows can't be encoded at all.
+    if (width === 3 || (width === 2 && this.hasOnlyDefaultExtensions))
+      return true;
+    const max = Number(maxForEncodingWidth(width));
+    const known = (this.knownLengths ??= new WeakMap());
+    if (!isLongerThan(items, max, known)) return true;
+    this.ignoreIndicator(
+      `content of more than ${max} bytes does not fit in encoding indicator _${width}`,
+      eiTok
+    );
+    return false;
   }
 
   resolveEncodingWidth(raw: string, tok: Token): EncodingWidth | undefined {
     if (raw === '4' || raw === '5' || raw === '6') {
       const ai = Number(raw) + 24; // 28, 29, or 30 — reserved in RFC 8949
       const msg = `encoding indicator _${raw} (AI ${ai}) is reserved and not valid`;
-      this.warnOrFail(msg, tok);
+      this.ignoreIndicator(msg, tok);
       return undefined;
     }
     if (raw === '7') {
       const msg =
         'indefinite-length encoding (_7) is not valid here; use [_ ...] or {_ ...} for indefinite collections';
-      this.warnOrFail(msg, tok);
+      this.ignoreIndicator(msg, tok);
       return undefined;
     }
     if (raw === 'i') return 'i';

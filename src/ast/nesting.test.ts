@@ -3,6 +3,7 @@ import { CBOR } from '../cbor';
 import { CDDL } from '../cddl/index';
 import { CddlMismatchError, CddlSyntaxError } from '../cddl/errors';
 import { CdnSyntaxError } from '../cdn/errors';
+import { CborAppSeqResult } from './CborAppSeqResult';
 import { CborArray } from './CborArray';
 import { CborTag } from './CborTag';
 import { CborUint } from './CborUint';
@@ -445,6 +446,34 @@ describe('an item in more than one place', () => {
     expect(() => CBOR.fromCDN("self''", { extensions: [self] })).toThrow(
       TOO_DEEP
     );
+  });
+  test('wrappers within themselves take linear time', () => {
+    const readsFor = (size: number, maxDepth: number) => {
+      let reads = 0;
+      const wrappers = Array.from(
+        { length: size },
+        () => new CborAppSeqResult(one, 'x')
+      );
+      wrappers.forEach((wrapper, i) => {
+        const get = () => {
+          reads++;
+          return wrappers[(i + 1) % size];
+        };
+        Object.defineProperty(wrapper, 'inner', { get });
+      });
+      wrappers[0]!.start = 3;
+      const root = new CborArray([new CborArray([one]), ...wrappers]);
+      root.start = 0;
+      expect(isTooDeep(wrappers[0]!, maxDepth)).toBe(true);
+      expect(isTooDeep(root, maxDepth)).toBe(true);
+      expect(findTooDeep(root, maxDepth, [])).toBe(3);
+      return reads;
+    };
+    for (const maxDepth of [3, 512, 2 ** 54]) {
+      const reads = readsFor(100, maxDepth);
+      expect(reads).toBeLessThan(1000);
+      expect(readsFor(400, maxDepth)).toBe(4 * reads);
+    }
   });
 });
 

@@ -100,8 +100,14 @@ export function mayBeTooDeep(
   return hasCustomItems || depth + 4 > maxDepthOf(options);
 }
 
+/** The result is only a wrapper if that is within itself. */
 function unwrap(item: CborItem): CborItem {
-  while (item instanceof CborAppSeqResult) item = item.inner;
+  if (!(item instanceof CborAppSeqResult)) return item;
+  const visited = new Set<CborItem>();
+  while (item instanceof CborAppSeqResult && !visited.has(item)) {
+    visited.add(item);
+    item = item.inner;
+  }
   return item;
 }
 
@@ -118,7 +124,8 @@ function childrenOf(item: CborItem): readonly CborItem[] | undefined {
  * How many levels each container within `root` has, including itself. What a
  * custom extension has made can have the same item in many places, or even
  * within itself, for which the number is infinite. So each one is only looked
- * at once. Not recursive.
+ * at once. If there is a wrapper within itself, it ends there: that has an
+ * infinite number, as do all around it. Not recursive.
  */
 function countLevels(root: CborItem): Map<CborItem, number> {
   const levels = new Map<CborItem, number>();
@@ -133,6 +140,11 @@ function countLevels(root: CborItem): Map<CborItem, number> {
     const known = levels.get(item);
     if (known !== undefined) {
       inner = Math.max(inner, known);
+      return;
+    }
+    if (item instanceof CborAppSeqResult) {
+      levels.set(item, Infinity);
+      open.length = 0;
       return;
     }
     const children = childrenOf(item);
