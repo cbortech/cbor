@@ -113,7 +113,7 @@ export type AppSeqRenderDecision =
  * - `'adjusted'`: for an app-string/-sequence source, strip whatever
  *   *outer* indicator suffix is already at the end of `appSeqSource` (or,
  *   under `'never'`, also an *inner* one immediately before `<<...>>`'s
- *   closing `>>` — the app-sequence's sole item's own indicator) and let
+ *   closing `>>`, or behind another item — the items' own indicators) and let
  *   the caller append one recomputed via `resolveEiSuffix`/`floatSuffix`
  *   for the current mode via `adjustAppSeqIndicator` — correct in every
  *   mode, without losing the source's notation family. (An inner indicator
@@ -130,7 +130,7 @@ export type AppSeqRenderDecision =
  *   Verbatim raw-tag text inherently contains the nested literal spelling.
  * - `'normal'`: fall through to the class's own notation regeneration
  *   (`prefix'...'`), unaffected by `preserveAppPrefix`. For `<<...>>`,
- *   this is also used when replaying its sole inner item would defeat an
+ *   this is also used when replaying its inner items would defeat an
  *   explicitly disabled, relevant literal-preservation option.
  *
  * `editsComplete` (from `CborItem.appSeqEncodingEditsComplete`, raw-tag
@@ -234,34 +234,6 @@ function stripCommentReplacement(before: string, after: string): string {
   return needsSeparator(before) && needsSeparator(after) ? ' ' : '';
 }
 
-function rewriteAppSeqComments(
-  appSeqSource: string,
-  options: ToCDNOptions | undefined,
-  comments: readonly CborComment[] | undefined,
-  removedAt?: number
-): string {
-  if (!hasExplicitCommentRequest(options) || !comments?.length)
-    return appSeqSource;
-  const stripComments =
-    wantsCommentsStripped(options) || resolveIndent(options) === null;
-  const style = requestedCommentStyle(options);
-  if (!stripComments && style === undefined) return appSeqSource;
-  return applySourceEdits(
-    appSeqSource,
-    comments.map((comment) => {
-      const shift =
-        removedAt !== undefined && comment.start >= removedAt ? -2 : 0;
-      return {
-        start: comment.start + shift,
-        end: comment.end + shift,
-        replacement: stripComments
-          ? stripCommentReplacement
-          : convertCommentText(comment, style),
-      };
-    })
-  );
-}
-
 interface SourceEdit {
   start: number;
   end: number;
@@ -298,7 +270,10 @@ function applySourceEdits(source: string, edits: SourceEdit[]): string {
   return pieces.reverse().join('');
 }
 
-/** Apply comment/EI options directly to a preserved raw-tag source. */
+/**
+ * Apply comment/EI options directly to a preserved source. Edits are given for
+ * a raw tag, and in `adjustAppSeqIndicator()`.
+ */
 export function adjustRawAppSeqSource(
   appSeqSource: string,
   options: ToCDNOptions | undefined,
@@ -332,41 +307,53 @@ export function adjustRawAppSeqSource(
 }
 
 /**
+ * The edits for the indicators of the items in a `prefix<<item, ...>>` source.
+ * `itemEnds` (see `CborItem.appSeqInnerEnd`) tells where these can be. They
+ * can only be removed: where an item has none, its width isn't known here.
+ */
+export function innerIndicatorEdits(
+  source: string,
+  itemEnds: number | readonly number[] | undefined
+): AppSeqEncodingEdit[] {
+  if (itemEnds === undefined) return [];
+  const edits: AppSeqEncodingEdit[] = [];
+  for (const end of typeof itemEnds === 'number' ? [itemEnds] : itemEnds) {
+    const start = end - 2;
+    const indicator = source.slice(Math.max(0, start), end);
+    if (/^_[0-3i]$/.test(indicator))
+      edits.push({ start, end, always: indicator, never: '' });
+  }
+  return edits;
+}
+
+/**
  * Adjust an `'adjusted'` app-string/-sequence source: apply requested comment
  * conversion/removal by captured source span, strip the existing
  * encoding-indicator suffix(es), then append `newSuffix` (the outer/wrapper
  * indicator recomputed for the current mode) — see
  * `decideTaggedAppSeqRendering`.
  *
- * Under `encodingIndicators: 'never'`, an inner (item-level) indicator is
- * also stripped, using
- * `innerItemEnd` (see `CborItem.appSeqInnerEnd`) to find it by its actual
- * parsed position rather than by pattern-matching text near the closing
- * `>>` — whitespace, a trailing comma, and/or a comment can all separate
- * the two, in any combination, so a position-based cut is the only fully
- * reliable way to locate it.
+ * Under `encodingIndicators: 'never'`, the inner indicators, which are those
+ * of the items, are also stripped, using `innerItemEnd` (see
+ * `CborItem.appSeqInnerEnd`) to find them by their actual parsed positions
+ * rather than by pattern-matching text near the closing `>>` — whitespace, a
+ * trailing comma, and/or a comment can all separate the two, in any
+ * combination, so a position-based cut is the only fully reliable way to
+ * locate them.
  */
 export function adjustAppSeqIndicator(
   appSeqSource: string,
   newSuffix: string,
   options: ToCDNOptions | undefined,
-  innerItemEnd: number | undefined,
+  innerItemEnd: number | readonly number[] | undefined,
   comments: readonly CborComment[] | undefined
 ): string {
-  let text = appSeqSource;
-  let removedInnerAt: number | undefined;
-  if (
-    (options?.encodingIndicators ?? 'auto') === 'never' &&
-    innerItemEnd !== undefined
-  ) {
-    const beforeInner = text.slice(0, innerItemEnd);
-    if (/_[0-3i]$/.test(beforeInner)) {
-      removedInnerAt = innerItemEnd - 2;
-      text = beforeInner.slice(0, -2) + text.slice(innerItemEnd);
-    }
-  }
-
-  text = rewriteAppSeqComments(text, options, comments, removedInnerAt);
+  const text = adjustRawAppSeqSource(
+    appSeqSource,
+    options,
+    comments,
+    innerIndicatorEdits(appSeqSource, innerItemEnd)
+  );
   return text.replace(/_[0-3i]$/, '') + newSuffix;
 }
 

@@ -24,6 +24,7 @@ import { nodeBehind } from '../../ast/without-float';
 import { autoSelectFloatPrecision } from '../../cbor/encode';
 import type { CborComment } from '../../types';
 import { textEncoder } from '../../utils/utf8';
+import { innerIndicatorEdits } from '../serializing/appSeqSource';
 import { canonicalEncodingWidth } from '../serializing/indicators';
 import { Tokenizer, type EdnComment } from '../tokenizer';
 
@@ -102,6 +103,13 @@ export class LiteralFeatures {
       features = addFeatures(features, this.of(child, depth + 1));
     if (isSuspicious || this.count - start > FEW_ITEMS)
       this.remember(item, features);
+    return features;
+  }
+
+  /** Those of any of the `items`, in an object of its own. */
+  ofAll(items: readonly CborItem[]): AppSeqSourceFeatures | undefined {
+    let features: AppSeqSourceFeatures | undefined;
+    for (const item of items) features = addFeatures(features, this.of(item));
     return features;
   }
 
@@ -400,19 +408,20 @@ interface EditContext {
 /** Returns `false` if there is something that no edit is known for. */
 function addEncodingEdits(context: EditContext, node: CborItem): boolean {
   if (!addOwnEncodingEdits(context, node)) return false;
-  // `ip<<'192.0.2.1'_1>>`: as in `adjustAppSeqIndicator`, the indicator of the
-  // item in there can be removed, but is not known to be added
+  // `ip<<'192.0.2.1'_1>>`: as in `adjustAppSeqIndicator`, the indicators of the
+  // items in there can be removed, but are not known to be added
   const span = sourceSpanOf(node);
-  if (span && node.appSeqInnerEnd !== undefined) {
+  if (span) {
     const { source, sourceStart, edits } = context;
-    const end = span.start + node.appSeqInnerEnd;
-    const indicator = source.slice(end - 2, end);
-    if (/^_[0-3i]$/.test(indicator))
+    const shift = span.start - sourceStart;
+    for (const edit of innerIndicatorEdits(
+      source.slice(span.start, span.end),
+      node.appSeqInnerEnd
+    ))
       edits.push({
-        start: end - 2 - sourceStart,
-        end: end - sourceStart,
-        always: indicator,
-        never: '',
+        ...edit,
+        start: edit.start + shift,
+        end: edit.end + shift,
       });
   }
   return true;

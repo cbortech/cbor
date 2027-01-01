@@ -54,8 +54,8 @@ export interface AppSeqEncodingEdit {
 }
 
 /**
- * Original literal features used by the sole item inside a preserved
- * `prefix<<item>>` source. They let serialization honour an explicitly
+ * Original literal features used by the items inside a preserved
+ * `prefix<<item, ...>>` source. They let serialization honour an explicitly
  * disabled sibling `preserve*` option instead of replaying that literal
  * verbatim through `preserveAppPrefix`.
  */
@@ -710,19 +710,20 @@ export abstract class CborItem {
 
   /**
    * For an `appSeqSource` parsed from `prefix<<item>>` notation: the offset
-   * within `appSeqSource`, relative to its own start, where the sole inner
+   * within `appSeqSource`, relative to its own start, where the inner
    * item's own consumption ends — i.e. right after its own encoding
-   * indicator, if it had one. Lets `adjustAppSeqIndicator` locate and strip
-   * that inner indicator exactly, regardless of what (whitespace, a
-   * trailing comma, a comment) separates it from the closing `>>`, rather
+   * indicator, if it had one. With several items, the offsets for all of
+   * them, in order. Lets `adjustAppSeqIndicator` locate and strip
+   * the inner indicators exactly, regardless of what (whitespace, a
+   * trailing comma, a comment) separates them from the closing `>>`, rather
    * than pattern-matching text near `>>`. `undefined` when `appSeqSource`
-   * isn't `<<...>>` notation, or wasn't captured with a single inner item.
+   * isn't `<<...>>` notation, or has no items.
    */
-  appSeqInnerEnd?: number;
+  appSeqInnerEnd?: number | readonly number[];
 
   /**
-   * Literal-preservation features present in the sole item of a captured
-   * `prefix<<item>>` source. Used to resolve explicitly disabled
+   * Literal-preservation features present in the items of a captured
+   * `prefix<<item, ...>>` source. Used to resolve explicitly disabled
    * `preserve*` options without treating unrelated options as conflicts.
    */
   appSeqSourceFeatures?: AppSeqSourceFeatures;
