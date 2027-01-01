@@ -183,6 +183,11 @@ export class CborTag extends CborItem {
       (this._implicit && options?.implicitTags !== false)
     )
       return value;
-    return Tag.set(value, this.tag);
+    // Bytes can be the `value` of the content node itself, which is not to get
+    // the tag. The new object is a view of the same memory, not a copy.
+    return Tag.set(
+      value instanceof Uint8Array ? value.subarray() : value,
+      this.tag
+    );
   }
 }
