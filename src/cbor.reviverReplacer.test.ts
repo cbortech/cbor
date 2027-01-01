@@ -319,6 +319,113 @@ describe('replacer — array replacer semantics', () => {
 
 // ─── replacer — __proto__ key ─────────────────────────────────────────────────
 
+describe('replacer — sparse arrays', () => {
+  test('a function gets undefined for a hole', () => {
+    const calls: [unknown, unknown][] = [];
+    const replacer = (key: unknown, value: unknown) => {
+      calls.push([key, value]);
+      return value;
+    };
+    const value = [, 1];
+    expect(CBOR.stringify(value, replacer)).toBe('[undefined,1]');
+    expect(calls).toStrictEqual([
+      ['', value],
+      ['0', undefined],
+      ['1', 1],
+    ]);
+    expect(CBOR.stringify(value, { replacer, undefinedOmits: true })).toBe(
+      JSON.stringify(value)
+    );
+  });
+
+  test('a function that changes the length of the array it is in', () => {
+    // As for JSON.stringify(), it is the length at the start that counts
+    const shrink = function (this: unknown, key: unknown, value: unknown) {
+      if (key === '0') (this as unknown[]).length = 1;
+      return value;
+    };
+    const grow = function (this: unknown, key: unknown, value: unknown) {
+      if (key !== '') (this as unknown[]).push(0);
+      return value;
+    };
+    expect(CBOR.stringify([1, 2], shrink)).toBe('[1,undefined]');
+    expect(CBOR.stringify([1, 2], grow)).toBe('[1,2]');
+  });
+
+  test('an array of keys', () => {
+    expect(CBOR.stringify([, { a: 1, b: [,] }], ['b'])).toBe(
+      '[undefined,{"b":[undefined]}]'
+    );
+  });
+});
+
+describe('replacer — an array of a class that an extension converts', () => {
+  class Vector extends Array<number> {}
+  const extension: CborExtension = {
+    isJSType: (value) => value instanceof Vector,
+    fromJS: (value) =>
+      value instanceof Vector
+        ? CBOR.fromJS(CBOR.Tag.set([...value], 100n))
+        : undefined,
+  };
+
+  test.each([
+    ['none', undefined],
+    ['a function', (_: unknown, value: unknown) => value],
+    ['an array of keys', ['a']],
+  ])('%s', (_, replacer) => {
+    const options = { extensions: [extension], replacer };
+    const value = new Vector(1, 2);
+    expect(CBOR.stringify(value, options)).toBe('100([1,2])');
+    expect(CBOR.stringify([{ a: value }], options)).toBe('[{"a":100([1,2])}]');
+  });
+
+  test('a function gets it, but not what is in it', () => {
+    const value = new Vector(1, 2);
+    const keys: unknown[] = [];
+    const replacer = (key: unknown, v: unknown) => (keys.push(key), v);
+    CBOR.stringify({ a: value }, { extensions: [extension], replacer });
+    expect(keys).toEqual(['', 'a']);
+  });
+
+  test('also with options that are not enumerable', () => {
+    // Or else neither the replacer nor the extension would get 'secret'
+    class Names extends Array<string> {}
+    const names: CborExtension = {
+      isJSType: (value) => value instanceof Names,
+      fromJS: (value) =>
+        value instanceof Names ? CBOR.fromJS(value.length) : undefined,
+    };
+    const options: FromJSOptions = Object.defineProperty(
+      {
+        replacer: (_: unknown, v: unknown) =>
+          typeof v === 'string' ? '***' : v,
+      },
+      'extensions',
+      { value: [names] }
+    );
+    const value = Names.of('secret');
+    expect(CBOR.stringify(value, options)).toBe('1');
+    expect(CBOR.fromJS(value, options).toCDN()).toBe('1');
+    expect([...CBOR.encode(value, options)]).toEqual([1]);
+  });
+
+  test('isJSType() is not called for what is converted without it', () => {
+    const isJSType = vi.fn(() => false);
+    const values = [
+      new Uint8Array([1]),
+      new ArrayBuffer(1),
+      new Number(1),
+      Tag.set({ a: 1 }, 100n),
+      MapEntries.from([[1, 2]]),
+    ];
+    for (const replacer of [(_: unknown, v: unknown) => v, ['a']])
+      for (const value of values)
+        CBOR.stringify(value, { extensions: [{ isJSType }], replacer });
+    expect(isJSType).not.toHaveBeenCalled();
+  });
+});
+
 describe('replacer — own __proto__ key', () => {
   const identity = (_key: unknown, value: unknown): unknown => value;
   const parse = (json: string) => JSON.parse(json) as unknown;

@@ -142,7 +142,8 @@ export interface CborExtension {
   /**
    * Returns `true` if the given JS value is of a type that this extension's
    * `fromJS()` converts.  When `true`, the replacer pipeline passes the value
-   * through as-is instead of decomposing it with `Object.keys()` traversal.
+   * through as-is instead of decomposing it with `Object.keys()` traversal, or
+   * element by element if it is an array.
    *
    * Implement this alongside `fromJS` for any class instance type (e.g.
    * `Date`) that must survive the replacer pipeline intact so that `fromJS`

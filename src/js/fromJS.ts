@@ -176,6 +176,8 @@ function resolveExtensions(
 /** Numbers from here on, and below its negative, don't fit major type 0 / 1. */
 const TWO_TO_64 = 2 ** 64;
 
+const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
+
 /**
  * Convert a plain JavaScript value to a CborItem AST node.
  *
@@ -190,7 +192,7 @@ const TWO_TO_64 = 2 ** 64;
  *   Tag.Null / Tag.Undefined              → CborSimple.NULL / UNDEFINED
  *   ArrayBuffer / SharedArrayBuffer            → CborByteString
  *   ArrayBufferView (TypedArray, DataView, …)  → CborByteString (Uint8Array respects uint8ArrayAs)
- *   Array                        → CborArray (recursive)
+ *   Array                        → CborArray (recursive; a hole is `undefined`)
  *   MapEntries / Map             → CborMap (keys also converted recursively)
  *   Set / Date                   → TypeError, as only an extension can convert it
  *   other object                 → CborMap (string keys → CborTextString)
@@ -555,18 +557,15 @@ function _convert(
     // `toJS()` → `fromJS()` round trip converts back exactly the names it
     // labeled (see `cddl/eRefScope.ts`'s `ERefArrayScope`).
     const inner = enterContainer(depth, options);
-    return new CborArray(
-      value.map((item, i) =>
-        _fromJS(
-          item,
-          options,
-          true,
-          exts,
-          elementActiveScope(eRefScope, i, value.length),
-          inner
-        )
-      )
-    );
+    const length = lengthOf(value);
+    const items: CborItem[] = [];
+    // Not with `map()`: that leaves holes in the result, which are `undefined`
+    // here as for `JSON.stringify()`, and takes more of the stack
+    for (let i = 0; i < length; i++) {
+      const scope = elementActiveScope(eRefScope, i, length);
+      items.push(_fromJS(value[i], options, true, exts, scope, inner));
+    }
+    return new CborArray(items);
   }
 
   if (builtin && !exts.allowsAnyObject) failForBuiltin(builtin.name);
@@ -619,6 +618,16 @@ function failForBuiltin(name: BuiltinObject['name']): never {
   throw new TypeError(
     `fromJS: a ${name} requires an extension that is not enabled; ${hint}`
   );
+}
+
+/**
+ * The `length` of `array` as `array.map()` reads it. That of a `Proxy` can be
+ * anything, and must not lead to a loop that doesn't end.
+ */
+function lengthOf(array: readonly unknown[]): number {
+  const length = Math.max(Math.trunc(array.length) || 0, 0);
+  if (length > MAX_ARRAY_LENGTH) throw new RangeError('Invalid array length');
+  return length;
 }
 
 /**
@@ -707,6 +716,11 @@ export function _applyReplacer(
     ...resolveBuiltinExtensions(builtinExtensions),
   ].filter((ext) => ext.isJSType !== undefined);
 
+  /** True for a value that the `fromJS()` of an extension converts. */
+  function isExtensionOwned(v: unknown): boolean {
+    return jsTypeExts.some((ext) => ext.isJSType!(v));
+  }
+
   /** True when a replacer/reviver result should cause the entry to be dropped. */
   function _omits(v: unknown): boolean {
     return v === CBOR_OMIT || (undefinedOmits === true && v === undefined);
@@ -727,8 +741,16 @@ export function _applyReplacer(
           ([k, val]) => [k, filterKeys(val, inner)] as [unknown, unknown]
         );
       }
-      if (Array.isArray(v))
-        return v.map((item) => filterKeys(item, enterContainer(depth, limit)));
+      if (Array.isArray(v)) {
+        // Also an array can be of a class that an extension converts
+        if (isExtensionOwned(v)) return v;
+        const inner = enterContainer(depth, limit);
+        const length = lengthOf(v);
+        const result: unknown[] = [];
+        // Not with `map()`, which leaves holes in the result
+        for (let i = 0; i < length; i++) result.push(filterKeys(v[i], inner));
+        return result;
+      }
       // Tagged objects, except for a Map, pass through so fromJS can encode the
       // tag natively.
       const isTagged = Tag.symbol in (v as object);
@@ -736,7 +758,7 @@ export function _applyReplacer(
       // Built-in types pass through so fromJS can handle them natively.
       if (_isNativelyHandled(v as object)) return v;
       // Extension-owned values pass through so fromJS can handle them natively.
-      if (jsTypeExts.some((ext) => ext.isJSType!(v))) return v;
+      if (isExtensionOwned(v)) return v;
       const enter = () => enterMap(isTagged, depth, limit);
       const builtin = builtinObjectOf(v, enter);
       if (builtin?.readEntries) {
@@ -812,17 +834,23 @@ export function _applyReplacer(
         return result;
       }
       if (Array.isArray(val)) {
+        // Also an array can be of a class that an extension converts
+        if (isExtensionOwned(val)) return val;
         const inner = enterContainer(depth, limit);
-        return (val as unknown[]).map((v, i) => {
-          const child = applyFn(v, String(i), val, inner);
+        const length = lengthOf(val);
+        const result: unknown[] = [];
+        // Not with `map()`, which leaves out holes: `fn` gets `undefined` for them
+        for (let i = 0; i < length; i++) {
+          const child = applyFn(val[i], String(i), val, inner);
           // CBOR.OMIT / undefined-omits in arrays → null (matches JSON.stringify).
-          return _omits(child) ? null : child;
-        });
+          result.push(_omits(child) ? null : child);
+        }
+        return result;
       }
       // Built-in types pass through to fromJS unchanged.
       if (_isNativelyHandled(val as object)) return val;
       // Extension-owned values pass through so fromJS can handle them natively.
-      if (jsTypeExts.some((ext) => ext.isJSType!(val))) return val;
+      if (isExtensionOwned(val)) return val;
       const enter = () => enterMap(isTagged, depth, limit);
       const builtin = builtinObjectOf(val, enter);
       if (builtin?.readEntries) {
