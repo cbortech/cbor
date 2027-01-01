@@ -1279,7 +1279,10 @@ the first rule by default; pass `rule` to select another non-generic type rule.
 Options also include `features`, `maxDepth`, and `maxSteps`. `maxDepth` (256 by
 default) is how deep validation goes into types, separate from the option of the
 same name for [reading items](#limit-the-nesting-depth); high values can use up
-the call stack. Anything but a non-negative integer throws a `RangeError`.
+the call stack. `maxSteps` (1,000,000 by default) limits the work that one
+validation can take. `Infinity` turns this limit off, but validation can then
+take very long with some schemas, even for small items. Anything but a
+non-negative integer, or `Infinity` for `maxSteps`, throws a `RangeError`.
 
 All control operators from
 [RFC 8610](https://www.rfc-editor.org/rfc/rfc8610) are implemented, along with

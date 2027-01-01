@@ -12,6 +12,7 @@ import type { CddlSchema } from '../schema';
 import { TypeIds } from '../typeIds';
 import type { NestedMatch } from './matchOnce';
 import {
+  maxStepsOf,
   maxTypeDepthOf,
   type ItemValidateOptions,
   type TagRecord,
@@ -114,7 +115,7 @@ export class Ctx {
     options: ItemValidateOptions | undefined
   ) {
     this.maxDepth = maxTypeDepthOf(options);
-    this.maxSteps = options?.maxSteps ?? 1_000_000;
+    this.maxSteps = maxStepsOf(options);
     this.features = new Set(options?.features);
     this.maxContentDepth = maxUnusedDepthOf({
       maxDepth: options?.maxItemDepth,

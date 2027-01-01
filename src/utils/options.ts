@@ -177,10 +177,14 @@ export function ownOptions<T extends object | undefined>(
   const proto: object | null = Object.getPrototypeOf(options);
   if (proto === null || isObjectPrototype(proto)) return options;
 
+  // Elsewhere, `maxSteps` isn't an option, but can be a method for extensions
+  const hasMaxSteps = names.includes(OPTION_NAMES.cddlValidate);
+  const isMethod = (key: PropertyKey) =>
+    !NOT_METHODS.has(key as string) && !(hasMaxSteps && key === 'maxSteps');
   const own: Record<PropertyKey, unknown> = {};
   const add = (key: PropertyKey, value: unknown) => {
     own[key] =
-      typeof value === 'function' && !NOT_METHODS.has(key as string)
+      typeof value === 'function' && isMethod(key)
         ? value.bind(options)
         : value;
   };
