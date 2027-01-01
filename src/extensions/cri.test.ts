@@ -1143,7 +1143,7 @@ describe('cri — the structure of draft-ietf-core-href-30', () => {
     return buffer;
   }
 
-  // RFC 3986 §5.4, except for those with dot segments in the middle
+  // RFC 3986 §5.4
   test.each([
     ['g', 'http://a/b/c/g'],
     ['./g', 'http://a/b/c/g'],
@@ -1167,6 +1167,21 @@ describe('cri — the structure of draft-ietf-core-href-30', () => {
     ['../../', 'http://a/'],
     ['../../g', 'http://a/g'],
     ['../../../g', 'http://a/g'],
+    ['../../../../g', 'http://a/g'],
+    ['/./g', 'http://a/g'],
+    ['/../g', 'http://a/g'],
+    ['g.', 'http://a/b/c/g.'],
+    ['.g', 'http://a/b/c/.g'],
+    ['g..', 'http://a/b/c/g..'],
+    ['..g', 'http://a/b/c/..g'],
+    ['./../g', 'http://a/b/g'],
+    ['./g/.', 'http://a/b/c/g/'],
+    ['g/./h', 'http://a/b/c/g/h'],
+    ['g/../h', 'http://a/b/c/h'],
+    ['g;x=1/./y', 'http://a/b/c/g;x=1/y'],
+    ['g;x=1/../y', 'http://a/b/c/y'],
+    ['g?y/../x', 'http://a/b/c/g?y/../x'],
+    ['g#s/./x', 'http://a/b/c/g#s/./x'],
     ['g?y/./x', 'http://a/b/c/g?y/./x'],
     ['g#s/../x', 'http://a/b/c/g#s/../x'],
   ])('%j resolves to %s', (reference, target) => {
@@ -1176,6 +1191,210 @@ describe('cri — the structure of draft-ietf-core-href-30', () => {
       path: expected.path ?? [],
       query: expected.query ?? [],
     });
+  });
+});
+
+// ─── Dot segments ─────────────────────────────────────────────────────────────
+
+describe('cri — dot segments (RFC 3986 §5.2.4)', () => {
+  test.each([
+    // Paths that start with a "/"
+    ['/a/../b', '/b', '[true, ["b"]]'],
+    ['/a/./b', '/a/b', '[true, ["a", "b"]]'],
+    ['/a/b/c/./../../g', '/a/g', '[true, ["a", "g"]]'],
+    ['/a/..', '/', '[true, [""]]'],
+    ['/a/b/..', '/a/', '[true, ["a", ""]]'],
+    ['/a/.', '/a/', '[true, ["a", ""]]'],
+    ['/a/./', '/a/', '[true, ["a", ""]]'],
+    ['/..', '/', '[true, [""]]'],
+    ['/../../a', '/a', '[true, ["a"]]'],
+    ['/a//../b', '/a/b', '[true, ["a", "b"]]'],
+    [
+      '/a/../b?x/../y#z/../w',
+      '/b?x/../y#z/../w',
+      '[true, ["b"], ["x/../y"], "z/../w"]',
+    ],
+    ['https://h/a/../b', 'https://h/b', '[-4, ["h"], ["b"]]'],
+    ['https://h/..', 'https://h/', '[-4, ["h"], [""]]'],
+    ['https://h/a/..//b', 'https://h//b', '[-4, ["h"], ["", "b"]]'],
+    ['//h/a/../b', '//h/b', '[null, ["h"], ["b"]]'],
+    ['foo:/a/../b', 'foo:/b', '["foo", null, ["b"]]'],
+    // Relative-path references: what can't be resolved is the discard count
+    ['a/../b', 'b', '[1, ["b"]]'],
+    ['a/../../b', '../b', '[2, ["b"]]'],
+    ['../a/../../b', '../../b', '[3, ["b"]]'],
+    ['.././../b', '../../b', '[3, ["b"]]'],
+    ['././a', 'a', '[1, ["a"]]'],
+    ['a/..', './', '[1, [""]]'],
+    ['a/b/..', 'a/', '[1, ["a", ""]]'],
+    ['a/../..', '../', '[2, [""]]'],
+    ['a/..//b', './/b', '[1, ["", "b"]]'],
+    ['..//../a', '../a', '[2, ["a"]]'],
+    ['a/../b:c', './b:c', '[1, ["b:c"]]'],
+    // No "/" after the scheme
+    ['foo:a/b/../c', 'foo:a/c', '["foo", true, ["a", "c"]]'],
+    ['foo:a/.', 'foo:a/', '["foo", true, ["a", ""]]'],
+    ['foo:./a', 'foo:a', '["foo", true, ["a"]]'],
+    ['foo:../../a', 'foo:a', '["foo", true, ["a"]]'],
+    ['foo:a/../b', 'foo:/b', '["foo", null, ["b"]]'],
+    ['foo:a/..', 'foo:/', '["foo", null, [""]]'],
+    ['foo:a//../../../b', 'foo:/b', '["foo", null, ["b"]]'],
+    ['foo:.//b', 'foo:/b', '["foo", null, ["b"]]'],
+    ['foo:..', 'foo:', '["foo"]'],
+    ['foo:./?q', 'foo:?q', '["foo", null, [], ["q"]]'],
+    // Percent-encoded
+    ['/a/%2e%2E/b', '/b', '[true, ["b"]]'],
+    ['/a/.%2e/%2E/b', '/b', '[true, ["b"]]'],
+    ['%2e%2e/b', '../b', '[2, ["b"]]'],
+    ['foo:%2e/a', 'foo:a', '["foo", true, ["a"]]'],
+    // Not dot segments
+    ['/a/.../b', '/a/.../b', '[true, ["a", "...", "b"]]'],
+    ['/a/..;/b', '/a/..;/b', '[true, ["a", "..;", "b"]]'],
+    ['/a/..%2Fb', '/a/..%2Fb', '[true, ["a", "../b"]]'],
+    ['/a/%252e%252e/b', '/a/%252e%252e/b', '[true, ["a", "%2e%2e", "b"]]'],
+    ['/a/..%FF/b', '/a/..%FF/b', `[true, ["a", ["..", h'ff'], "b"]]`],
+  ])('%j is %s, %s', (uri, normalized, array) => {
+    const node = CBOR.fromCDN(`cri'${uri}'`);
+    expect(node.toCBOR()).toEqual(CBOR.fromCDN(array).toCBOR());
+    expect(node.toCDN()).toBe(`cri'${normalized}'`);
+    expect(CBOR.fromCDN(node.toCDN()).toCBOR()).toEqual(node.toCBOR());
+  });
+
+  test.each([
+    '/.//b',
+    '/a/..//b',
+    '/..//',
+    'foo:/.//b',
+    'foo:a/..//b',
+    'foo:.///b',
+  ])(
+    'a path that would start with "//" without an authority is an error: %j',
+    (uri) => {
+      expect(() => CBOR.fromCDN(`cri'${uri}'`)).toThrow(/must not start with/);
+    }
+  );
+
+  describe('the discard count is at most 127 (§5.1)', () => {
+    const UP = '../';
+    const forms: [string, (excess: number) => string][] = [
+      ['at the start', (n) => UP.repeat(n) + 'x'],
+      ['after a segment', (n) => 'a/../' + UP.repeat(n) + 'x'],
+      ['percent-encoded', (n) => '%2e%2E/'.repeat(n) + 'x'],
+      ['after a percent-encoded one', (n) => 'a/%2e%2e/' + UP.repeat(n) + 'x'],
+    ];
+
+    describe.each(forms)('%s', (_, uri) => {
+      test.each(['cri', 'CRI'])('%s', (prefix) => {
+        const array = (cdn: string) => (prefix === 'CRI' ? `99(${cdn})` : cdn);
+        const node = CBOR.fromCDN(`${prefix}'${uri(126)}'`);
+        expect(node.toCBOR()).toEqual(
+          CBOR.fromCDN(array('[127,["x"]]')).toCBOR()
+        );
+        expect(node.toCDN()).toBe(`${prefix}'${UP.repeat(126)}x'`);
+
+        const text = `${prefix}'${uri(127)}'`;
+        const message = 'cri: discard count 128 exceeds 127';
+        expect(() => CBOR.fromCDN(text)).toThrow(message);
+        const warnings: string[] = [];
+        const unresolved = CBOR.fromCDN(text, {
+          strict: false,
+          onWarning: (warning) => warnings.push(warning.message),
+        });
+        expect(warnings).toEqual([message]);
+        expect((unresolved as CborTag).tag).toBe(999n);
+        expect(unresolved.toCDN()).toBe(text);
+      });
+    });
+
+    test('ending with ".."', () => {
+      const uri = (excess: number) => UP.repeat(excess - 1) + '..';
+      expect(CBOR.fromCDN(`cri'${uri(126)}'`).toJS()).toEqual([127, ['']]);
+      expect(() => CBOR.fromCDN(`cri'${uri(127)}'`)).toThrow(/exceeds 127/);
+    });
+
+    test('".." that removes a segment does not count', () => {
+      const uri = 'a/'.repeat(200) + UP.repeat(200) + 'x';
+      expect(CBOR.fromCDN(`cri'${uri}'`).toJS()).toEqual([1, ['x']]);
+    });
+
+    test.each([
+      ['/', '[true,["x"]]'],
+      ['//h/', '[null,["h"],["x"]]'],
+      ['https://h/', '[-4,["h"],["x"]]'],
+      ['foo:/', '["foo",null,["x"]]'],
+      ['foo:', '["foo",true,["x"]]'],
+    ])('excess ".." after %j has no effect', (start, array) => {
+      const expected = CBOR.fromCDN(array).toCBOR();
+      for (const up of [UP, '%2e%2e/'])
+        expect(
+          CBOR.fromCDN(`cri'${start}${up.repeat(200)}x'`).toCBOR()
+        ).toEqual(expected);
+    });
+  });
+
+  test.each([
+    '[-4,["a"],["x","..","b"]]',
+    '[-4,["a"],["."]]',
+    '[true,["x",".."]]',
+    '[1,["x","..","b"]]',
+    `[-4,["a"],[['..']]]`,
+  ])('an array with dot segments stays an array: %s', (array) => {
+    const bytes = CBOR.fromCDN(`99(${array})`).toCBOR();
+    expect(CBOR.fromCBOR(bytes).toCDN()).toBe(`99(${array})`);
+  });
+
+  /** RFC 3986 §5.2.4, as it is written there. */
+  function removeDotSegments(input: string): string {
+    let output = '';
+    while (input !== '') {
+      if (/^\.\.?\//.test(input)) input = input.replace(/^\.\.?\//, '');
+      else if (/^\/\.(\/|$)/.test(input))
+        input = input.replace(/^\/\.(\/|$)/, '/');
+      else if (/^\/\.\.(\/|$)/.test(input)) {
+        input = input.replace(/^\/\.\.(\/|$)/, '/');
+        output = output.replace(/\/?[^/]*$/, '');
+      } else if (input === '.' || input === '..') input = '';
+      else {
+        const [segment] = /^\/?[^/]*/.exec(input)!;
+        output += segment;
+        input = input.slice(segment.length);
+      }
+    }
+    return output;
+  }
+
+  test('all short paths give what remove_dot_segments does', () => {
+    const bytes = (uri: string) => CBOR.fromCDN(`cri'${uri}'`).toCBOR();
+    let paths = [''];
+    let count = 0;
+    for (let length = 1; length <= 5; length++) {
+      paths = paths.flatMap((path) =>
+        ['a', 'b', '', '.', '..'].map((s) => (length > 1 ? `${path}/${s}` : s))
+      );
+      for (const path of paths) {
+        count++;
+        const rooted = removeDotSegments('/' + path);
+        expect(bytes(`foo://h/${path}`)).toEqual(bytes(`foo://h${rooted}`));
+        // The start of an authority, or an absolute-path reference
+        if (path.startsWith('/')) continue;
+        const rootless = removeDotSegments(path);
+        if (rootless.startsWith('//'))
+          expect(() => bytes(`foo:${path}`)).toThrow(SyntaxError);
+        else expect(bytes(`foo:${path}`)).toEqual(bytes(`foo:${rootless}`));
+        if (path === '') continue;
+        // §5.3, with a base that has enough segments to discard
+        const base = Array.from({ length: 9 }, (_, i) => String(i));
+        const [discard, segments] = CBOR.fromCDN(`cri'${path}'`).toJS() as [
+          number,
+          string[],
+        ];
+        const target = [...base.slice(0, -discard), ...segments].join('/');
+        expect('/' + target).toBe(
+          removeDotSegments(`/${base.slice(0, -1).join('/')}/${path}`)
+        );
+      }
+    }
+    expect(count).toBe(5 + 25 + 125 + 625 + 3125);
   });
 });
 

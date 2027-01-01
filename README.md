@@ -431,6 +431,8 @@ Percent-encoded bytes in a URI that are not UTF-8 become byte strings in that
 array (`text-or-pet` in draft-ietf-core-href): `cri'/a%FF'` is
 `[true, [["a", h'ff']]]`. So do escaped delimiters next to them: `cri'/%FF%3B'`
 is `[true, [[h'ff3b']]]`, unlike `cri'/%FF;'`.
+`.` and `..` segments in the path of a URI are resolved, as a CRI can't contain
+them: `cri'/a/../b'` is `[true, ["b"]]`, and `cri'a/../../b'` is `[2, ["b"]]`.
 A bignum is written as a decimal integer only in its shortest encoding;
 otherwise it stays `2(...)`/`3(...)`.
 
